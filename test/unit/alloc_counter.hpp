@@ -64,6 +64,19 @@ extern thread_local bool alloc_fail;
 inline bool
 alloc_counter_is_live(char const* suite) noexcept
 {
+#if defined(_WIN32) &&                                                  \
+    (defined(BOOST_COROSIO_DYN_LINK) || defined(BOOST_ALL_DYN_LINK)) && \
+    !defined(BOOST_COROSIO_STATIC_LINK)
+    // A PE module binds operator new at link time, so the probe below
+    // would count its own allocation and report the counter live while
+    // a corosio DLL allocates unseen.
+    std::fprintf(
+        stderr,
+        "%s: corosio is a DLL, whose allocations this executable's "
+        "operator new cannot count; skipping this suite\n",
+        suite);
+    return false;
+#else
     // Called through a volatile pointer so the probe allocation
     // cannot be elided.
     void* (*volatile op_new)(std::size_t) = &::operator new;
@@ -79,6 +92,7 @@ alloc_counter_is_live(char const* suite) noexcept
         "so allocation counts are unobservable; skipping this suite\n",
         suite);
     return false;
+#endif
 }
 #endif
 
