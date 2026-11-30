@@ -10,8 +10,8 @@
 #include "benchmarks.hpp"
 
 #include <boost/corosio/io_context.hpp>
-#include <boost/corosio/native/native_tcp_socket.hpp>
-#include <boost/corosio/native/native_tcp_acceptor.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
@@ -59,15 +59,15 @@ template<auto Backend>
 void
 bench_throughput(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     auto chunk_size              = static_cast<std::size_t>(state.range(0));
     state.counters["chunk_size"] = static_cast<double>(chunk_size);
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     auto [writer, reader] = bench::must(
         corosio::test::make_socket_pair<
-            socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+            socket_type, corosio::tcp_acceptor>(ioc));
 
     set_nodelay(writer);
     set_nodelay(reader);
@@ -124,15 +124,15 @@ template<auto Backend>
 void
 bench_bidirectional_throughput(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     auto chunk_size              = static_cast<std::size_t>(state.range(0));
     state.counters["chunk_size"] = static_cast<double>(chunk_size);
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     auto [sock1, sock2] = bench::must(
         corosio::test::make_socket_pair<
-            socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+            socket_type, corosio::tcp_acceptor>(ioc));
 
     set_nodelay(sock1);
     set_nodelay(sock2);
@@ -215,7 +215,7 @@ bench_bidirectional_throughput(bench::state& state)
 template<auto Backend>
 capy::task<>
 mt_write_coro(
-    corosio::native_tcp_socket<Backend>& sock,
+    corosio::tcp_socket& sock,
     std::vector<char>& wbuf,
     std::size_t chunk_size,
     std::atomic<bool>& running)
@@ -233,7 +233,7 @@ mt_write_coro(
 template<auto Backend>
 capy::task<>
 mt_read_coro(
-    corosio::native_tcp_socket<Backend>& sock,
+    corosio::tcp_socket& sock,
     std::size_t chunk_size,
     bench::state& state)
 {
@@ -252,17 +252,17 @@ template<auto Backend>
 void
 bench_throughput_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     auto chunk_size              = static_cast<std::size_t>(state.range(0));
     state.counters["chunk_size"] = static_cast<double>(chunk_size);
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     auto [writer, reader] = bench::must(
         corosio::test::make_socket_pair<
-            socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+            socket_type, corosio::tcp_acceptor>(ioc));
 
     set_nodelay(writer);
     set_nodelay(reader);
@@ -319,17 +319,17 @@ template<auto Backend>
 void
 bench_bidirectional_throughput_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     auto chunk_size              = static_cast<std::size_t>(state.range(0));
     state.counters["chunk_size"] = static_cast<double>(chunk_size);
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     auto [sock1, sock2] = bench::must(
         corosio::test::make_socket_pair<
-            socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+            socket_type, corosio::tcp_acceptor>(ioc));
 
     set_nodelay(sock1);
     set_nodelay(sock2);
@@ -413,7 +413,7 @@ template<auto Backend>
 void
 bench_multithread_throughput(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int num_threads     = static_cast<int>(state.range(0));
     int num_connections = 32;
@@ -423,7 +423,7 @@ bench_multithread_throughput(bench::state& state)
     state.counters["connections"] = num_connections;
     state.counters["chunk_size"]  = static_cast<double>(chunk_size);
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
 
     struct pair_bufs
     {
@@ -443,7 +443,7 @@ bench_multithread_throughput(bench::state& state)
     {
         auto [s1, s2] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         set_nodelay(s1);
         set_nodelay(s2);
         sock1s.push_back(std::move(s1));

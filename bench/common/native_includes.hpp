@@ -10,9 +10,10 @@
 #ifndef BOOST_COROSIO_PERF_NATIVE_INCLUDES_HPP
 #define BOOST_COROSIO_PERF_NATIVE_INCLUDES_HPP
 
-#include <boost/corosio/native/native_tcp_socket.hpp>
-#include <boost/corosio/native/native_tcp_acceptor.hpp>
-#include <boost/corosio/native/native_io_context.hpp>
+#include <boost/corosio/backend.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
+#include <boost/corosio/io_context.hpp>
 
 // Suite factory instantiation — returns benchmark_suite by value
 #if BOOST_COROSIO_HAS_EPOLL

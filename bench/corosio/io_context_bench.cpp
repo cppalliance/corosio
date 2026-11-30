@@ -44,7 +44,7 @@ template<auto Backend>
 void
 bench_single_threaded_post(bench::state& state)
 {
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     auto ex                  = ioc.get_executor();
     int64_t counter          = 0;
     int constexpr batch_size = 1000;
@@ -74,7 +74,7 @@ bench_multithreaded_scaling(bench::state& state)
 {
     int max_threads = static_cast<int>(state.range(0));
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     auto ex = ioc.get_executor();
     std::atomic<bool> running{true};
     std::atomic<int64_t> counter{0};
@@ -125,7 +125,7 @@ bench_interleaved_post_run(bench::state& state)
 {
     int handlers_per_iteration = 100;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     auto ex         = ioc.get_executor();
     int64_t counter = 0;
 
@@ -154,7 +154,7 @@ bench_concurrent_post_run(bench::state& state)
 {
     int num_threads = static_cast<int>(state.range(0));
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     auto ex = ioc.get_executor();
     std::atomic<bool> running{true};
     std::atomic<int64_t> counter{0};
@@ -201,7 +201,7 @@ bench_high_inline_budget(bench::state& state)
     corosio::io_context_options opts;
     opts.inline_budget_max = 64;
 
-    corosio::native_io_context<Backend> ioc(opts);
+    corosio::io_context ioc(Backend, opts);
     auto ex                  = ioc.get_executor();
     int64_t counter          = 0;
     int constexpr batch_size = 1000;
@@ -233,7 +233,7 @@ bench_large_event_buffer(bench::state& state)
     corosio::io_context_options opts;
     opts.max_events_per_poll = 512;
 
-    corosio::native_io_context<Backend> ioc(opts);
+    corosio::io_context ioc(Backend, opts);
     auto ex                  = ioc.get_executor();
     int64_t counter          = 0;
     int constexpr batch_size = 1000;
@@ -265,7 +265,7 @@ bench_single_threaded_lockless(bench::state& state)
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
 
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     auto ex                  = ioc.get_executor();
     int64_t counter          = 0;
     int constexpr batch_size = 1000;
@@ -299,7 +299,7 @@ bench_interleaved_lockless(bench::state& state)
 
     int handlers_per_iteration = 100;
 
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     auto ex         = ioc.get_executor();
     int64_t counter = 0;
 

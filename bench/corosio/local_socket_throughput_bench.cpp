@@ -16,8 +16,8 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/local_connect_pair.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
-#include <boost/corosio/native/native_local_stream_acceptor.hpp>
-#include <boost/corosio/native/native_local_stream_socket.hpp>
+#include <boost/corosio/local_stream_acceptor.hpp>
+#include <boost/corosio/local_stream_socket.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
@@ -39,12 +39,12 @@ template<auto Backend>
 void
 bench_unix_throughput(bench::state& state)
 {
-    using socket_type = corosio::native_local_stream_socket<Backend>;
+    using socket_type = corosio::local_stream_socket;
 
     auto chunk_size              = static_cast<std::size_t>(state.range(0));
     state.counters["chunk_size"] = static_cast<double>(chunk_size);
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     socket_type writer(ioc), reader(ioc);
     if (auto ec = corosio::connect_pair(writer, reader))
         throw std::system_error(ec, "connect_pair");
@@ -102,12 +102,12 @@ template<auto Backend>
 void
 bench_unix_bidirectional_throughput(bench::state& state)
 {
-    using socket_type = corosio::native_local_stream_socket<Backend>;
+    using socket_type = corosio::local_stream_socket;
 
     auto chunk_size              = static_cast<std::size_t>(state.range(0));
     state.counters["chunk_size"] = static_cast<double>(chunk_size);
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     socket_type sock1(ioc), sock2(ioc);
     if (auto ec = corosio::connect_pair(sock1, sock2))
         throw std::system_error(ec, "connect_pair");
@@ -193,14 +193,14 @@ template<auto Backend>
 void
 bench_unix_throughput_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_local_stream_socket<Backend>;
+    using socket_type = corosio::local_stream_socket;
 
     auto chunk_size              = static_cast<std::size_t>(state.range(0));
     state.counters["chunk_size"] = static_cast<double>(chunk_size);
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     socket_type writer(ioc), reader(ioc);
     if (auto ec = corosio::connect_pair(writer, reader))
         throw std::system_error(ec, "connect_pair");
@@ -258,14 +258,14 @@ template<auto Backend>
 void
 bench_unix_bidirectional_throughput_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_local_stream_socket<Backend>;
+    using socket_type = corosio::local_stream_socket;
 
     auto chunk_size              = static_cast<std::size_t>(state.range(0));
     state.counters["chunk_size"] = static_cast<double>(chunk_size);
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     socket_type sock1(ioc), sock2(ioc);
     if (auto ec = corosio::connect_pair(sock1, sock2))
         throw std::system_error(ec, "connect_pair");

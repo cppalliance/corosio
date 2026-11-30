@@ -10,9 +10,9 @@
 #include "benchmarks.hpp"
 
 #include <boost/corosio/io_context.hpp>
-#include <boost/corosio/native/native_tcp_acceptor.hpp>
-#include <boost/corosio/native/native_tcp_socket.hpp>
-#include <boost/corosio/native/native_socket_option.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/socket_option.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/read.hpp>
@@ -40,11 +40,11 @@ static void
 configure_churn_socket(corosio::tcp_socket& s)
 {
     bench::must_ok(
-        s.set_option(corosio::native_socket_option::send_buffer_size(1024)));
+        s.set_option(corosio::socket_option::send_buffer_size(1024)));
     bench::must_ok(
-        s.set_option(corosio::native_socket_option::receive_buffer_size(1024)));
+        s.set_option(corosio::socket_option::receive_buffer_size(1024)));
     bench::must_ok(
-        s.set_option(corosio::native_socket_option::linger(true, 0)));
+        s.set_option(corosio::socket_option::linger(true, 0)));
 }
 
 // Accepted sockets inherit buffer sizes and linger from the listener,
@@ -54,11 +54,11 @@ static void
 configure_churn_acceptor(Acceptor& acc)
 {
     bench::must_ok(
-        acc.set_option(corosio::native_socket_option::send_buffer_size(1024)));
+        acc.set_option(corosio::socket_option::send_buffer_size(1024)));
     bench::must_ok(acc.set_option(
-        corosio::native_socket_option::receive_buffer_size(1024)));
+        corosio::socket_option::receive_buffer_size(1024)));
     bench::must_ok(
-        acc.set_option(corosio::native_socket_option::linger(true, 0)));
+        acc.set_option(corosio::socket_option::linger(true, 0)));
 }
 
 // Single connect/accept/1-byte-exchange/close loop
@@ -66,14 +66,14 @@ template<auto Backend>
 void
 bench_sequential_churn(bench::state& state)
 {
-    using socket_type   = corosio::native_tcp_socket<Backend>;
-    using acceptor_type = corosio::native_tcp_acceptor<Backend>;
+    using socket_type   = corosio::tcp_socket;
+    using acceptor_type = corosio::tcp_acceptor;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     acceptor_type acc(ioc);
     std::ignore = acc.open();
     bench::must_ok(
-        acc.set_option(corosio::native_socket_option::reuse_address(true)));
+        acc.set_option(corosio::socket_option::reuse_address(true)));
     configure_churn_acceptor(acc);
 
     if (auto ec =
@@ -149,16 +149,16 @@ template<auto Backend>
 void
 bench_sequential_churn_lockless(bench::state& state)
 {
-    using socket_type   = corosio::native_tcp_socket<Backend>;
-    using acceptor_type = corosio::native_tcp_acceptor<Backend>;
+    using socket_type   = corosio::tcp_socket;
+    using acceptor_type = corosio::tcp_acceptor;
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     acceptor_type acc(ioc);
     std::ignore = acc.open();
     bench::must_ok(
-        acc.set_option(corosio::native_socket_option::reuse_address(true)));
+        acc.set_option(corosio::socket_option::reuse_address(true)));
     configure_churn_acceptor(acc);
 
     if (auto ec =
@@ -235,13 +235,13 @@ template<auto Backend>
 void
 bench_concurrent_churn(bench::state& state)
 {
-    using socket_type   = corosio::native_tcp_socket<Backend>;
-    using acceptor_type = corosio::native_tcp_acceptor<Backend>;
+    using socket_type   = corosio::tcp_socket;
+    using acceptor_type = corosio::tcp_acceptor;
 
     int num_loops               = static_cast<int>(state.range(0));
     state.counters["num_loops"] = num_loops;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
 
     std::vector<acceptor_type> acceptors;
     acceptors.reserve(num_loops);
@@ -251,7 +251,7 @@ bench_concurrent_churn(bench::state& state)
         auto& acc   = acceptors.back();
         std::ignore = acc.open();
         bench::must_ok(
-            acc.set_option(corosio::native_socket_option::reuse_address(true)));
+            acc.set_option(corosio::socket_option::reuse_address(true)));
         configure_churn_acceptor(acc);
         if (auto ec = acc.bind(
                 corosio::endpoint(corosio::ipv4_address::loopback(), 0)))
@@ -331,17 +331,17 @@ template<auto Backend>
 void
 bench_burst_churn(bench::state& state)
 {
-    using socket_type   = corosio::native_tcp_socket<Backend>;
-    using acceptor_type = corosio::native_tcp_acceptor<Backend>;
+    using socket_type   = corosio::tcp_socket;
+    using acceptor_type = corosio::tcp_acceptor;
 
     int burst_size               = static_cast<int>(state.range(0));
     state.counters["burst_size"] = burst_size;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     acceptor_type acc(ioc);
     std::ignore = acc.open();
     bench::must_ok(
-        acc.set_option(corosio::native_socket_option::reuse_address(true)));
+        acc.set_option(corosio::socket_option::reuse_address(true)));
     configure_churn_acceptor(acc);
 
     if (auto ec =
@@ -417,19 +417,19 @@ template<auto Backend>
 void
 bench_burst_churn_lockless(bench::state& state)
 {
-    using socket_type   = corosio::native_tcp_socket<Backend>;
-    using acceptor_type = corosio::native_tcp_acceptor<Backend>;
+    using socket_type   = corosio::tcp_socket;
+    using acceptor_type = corosio::tcp_acceptor;
 
     int burst_size               = static_cast<int>(state.range(0));
     state.counters["burst_size"] = burst_size;
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     acceptor_type acc(ioc);
     std::ignore = acc.open();
     bench::must_ok(
-        acc.set_option(corosio::native_socket_option::reuse_address(true)));
+        acc.set_option(corosio::socket_option::reuse_address(true)));
     configure_churn_acceptor(acc);
 
     if (auto ec =

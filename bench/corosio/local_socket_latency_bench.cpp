@@ -16,8 +16,8 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/local_connect_pair.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
-#include <boost/corosio/native/native_local_stream_acceptor.hpp>
-#include <boost/corosio/native/native_local_stream_socket.hpp>
+#include <boost/corosio/local_stream_acceptor.hpp>
+#include <boost/corosio/local_stream_socket.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/read.hpp>
@@ -40,8 +40,8 @@ namespace {
 template<auto Backend>
 capy::task<>
 unix_pingpong_client_task(
-    corosio::native_local_stream_socket<Backend>& client,
-    corosio::native_local_stream_socket<Backend>& server,
+    corosio::local_stream_socket& client,
+    corosio::local_stream_socket& server,
     std::size_t message_size,
     bench::state& state)
 {
@@ -80,12 +80,12 @@ template<auto Backend>
 void
 bench_unix_pingpong_latency(bench::state& state)
 {
-    using socket_type = corosio::native_local_stream_socket<Backend>;
+    using socket_type = corosio::local_stream_socket;
 
     auto message_size              = static_cast<std::size_t>(state.range(0));
     state.counters["message_size"] = static_cast<double>(message_size);
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     socket_type client(ioc), server(ioc);
     if (auto ec = corosio::connect_pair(client, server))
         throw std::system_error(ec, "connect_pair");
@@ -112,12 +112,12 @@ template<auto Backend>
 void
 bench_unix_concurrent_latency(bench::state& state)
 {
-    using socket_type = corosio::native_local_stream_socket<Backend>;
+    using socket_type = corosio::local_stream_socket;
 
     int num_pairs               = static_cast<int>(state.range(0));
     state.counters["num_pairs"] = num_pairs;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -162,14 +162,14 @@ template<auto Backend>
 void
 bench_unix_pingpong_latency_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_local_stream_socket<Backend>;
+    using socket_type = corosio::local_stream_socket;
 
     auto message_size              = static_cast<std::size_t>(state.range(0));
     state.counters["message_size"] = static_cast<double>(message_size);
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     socket_type client(ioc), server(ioc);
     if (auto ec = corosio::connect_pair(client, server))
         throw std::system_error(ec, "connect_pair");
@@ -196,14 +196,14 @@ template<auto Backend>
 void
 bench_unix_concurrent_latency_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_local_stream_socket<Backend>;
+    using socket_type = corosio::local_stream_socket;
 
     int num_pairs               = static_cast<int>(state.range(0));
     state.counters["num_pairs"] = num_pairs;
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;

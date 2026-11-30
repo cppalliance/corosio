@@ -10,10 +10,10 @@
 #include "benchmarks.hpp"
 
 #include <boost/corosio/io_context.hpp>
-#include <boost/corosio/native/native_tcp_socket.hpp>
-#include <boost/corosio/native/native_tcp_acceptor.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
-#include <boost/corosio/native/native_socket_option.hpp>
+#include <boost/corosio/socket_option.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/async_waker.hpp>
 #include <boost/capy/ex/run_async.hpp>
@@ -37,7 +37,7 @@ namespace {
 
 template<auto Backend>
 capy::task<>
-echo_server(corosio::native_tcp_socket<Backend>& sock)
+echo_server(corosio::tcp_socket& sock)
 {
     char buf[64];
     for (;;)
@@ -74,7 +74,7 @@ struct fan_out_latch
 
 template<auto Backend>
 capy::task<>
-sub_request(corosio::native_tcp_socket<Backend>& client, fan_out_latch& latch)
+sub_request(corosio::tcp_socket& client, fan_out_latch& latch)
 {
     char send_buf[64] = {};
     char recv_buf[64];
@@ -97,12 +97,12 @@ template<auto Backend>
 void
 bench_fork_join(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int fan_out               = static_cast<int>(state.range(0));
     state.counters["fan_out"] = fan_out;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -113,11 +113,11 @@ bench_fork_join(bench::state& state)
     {
         auto [c, s] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         bench::must_ok(
-            c.set_option(corosio::native_socket_option::no_delay(true)));
+            c.set_option(corosio::socket_option::no_delay(true)));
         bench::must_ok(
-            s.set_option(corosio::native_socket_option::no_delay(true)));
+            s.set_option(corosio::socket_option::no_delay(true)));
         clients.push_back(std::move(c));
         servers.push_back(std::move(s));
     }
@@ -165,7 +165,7 @@ template<auto Backend>
 void
 bench_nested(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int groups         = static_cast<int>(state.range(0));
     int subs_per_group = 4;
@@ -174,7 +174,7 @@ bench_nested(bench::state& state)
     state.counters["groups"]         = groups;
     state.counters["subs_per_group"] = subs_per_group;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -185,11 +185,11 @@ bench_nested(bench::state& state)
     {
         auto [c, s] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         bench::must_ok(
-            c.set_option(corosio::native_socket_option::no_delay(true)));
+            c.set_option(corosio::socket_option::no_delay(true)));
         bench::must_ok(
-            s.set_option(corosio::native_socket_option::no_delay(true)));
+            s.set_option(corosio::socket_option::no_delay(true)));
         clients.push_back(std::move(c));
         servers.push_back(std::move(s));
     }
@@ -249,7 +249,7 @@ template<auto Backend>
 void
 bench_concurrent_parents(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int num_parents = static_cast<int>(state.range(0));
     int fan_out     = 16;
@@ -258,7 +258,7 @@ bench_concurrent_parents(bench::state& state)
     state.counters["num_parents"] = num_parents;
     state.counters["fan_out"]     = fan_out;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -269,11 +269,11 @@ bench_concurrent_parents(bench::state& state)
     {
         auto [c, s] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         bench::must_ok(
-            c.set_option(corosio::native_socket_option::no_delay(true)));
+            c.set_option(corosio::socket_option::no_delay(true)));
         bench::must_ok(
-            s.set_option(corosio::native_socket_option::no_delay(true)));
+            s.set_option(corosio::socket_option::no_delay(true)));
         clients.push_back(std::move(c));
         servers.push_back(std::move(s));
     }
@@ -329,14 +329,14 @@ template<auto Backend>
 void
 bench_fork_join_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int fan_out               = static_cast<int>(state.range(0));
     state.counters["fan_out"] = fan_out;
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -347,11 +347,11 @@ bench_fork_join_lockless(bench::state& state)
     {
         auto [c, s] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         bench::must_ok(
-            c.set_option(corosio::native_socket_option::no_delay(true)));
+            c.set_option(corosio::socket_option::no_delay(true)));
         bench::must_ok(
-            s.set_option(corosio::native_socket_option::no_delay(true)));
+            s.set_option(corosio::socket_option::no_delay(true)));
         clients.push_back(std::move(c));
         servers.push_back(std::move(s));
     }
@@ -398,7 +398,7 @@ template<auto Backend>
 void
 bench_nested_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int groups         = static_cast<int>(state.range(0));
     int subs_per_group = 4;
@@ -409,7 +409,7 @@ bench_nested_lockless(bench::state& state)
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -420,11 +420,11 @@ bench_nested_lockless(bench::state& state)
     {
         auto [c, s] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         bench::must_ok(
-            c.set_option(corosio::native_socket_option::no_delay(true)));
+            c.set_option(corosio::socket_option::no_delay(true)));
         bench::must_ok(
-            s.set_option(corosio::native_socket_option::no_delay(true)));
+            s.set_option(corosio::socket_option::no_delay(true)));
         clients.push_back(std::move(c));
         servers.push_back(std::move(s));
     }
@@ -483,7 +483,7 @@ template<auto Backend>
 void
 bench_concurrent_parents_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int num_parents = static_cast<int>(state.range(0));
     int fan_out     = 16;
@@ -494,7 +494,7 @@ bench_concurrent_parents_lockless(bench::state& state)
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -505,11 +505,11 @@ bench_concurrent_parents_lockless(bench::state& state)
     {
         auto [c, s] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         bench::must_ok(
-            c.set_option(corosio::native_socket_option::no_delay(true)));
+            c.set_option(corosio::socket_option::no_delay(true)));
         bench::must_ok(
-            s.set_option(corosio::native_socket_option::no_delay(true)));
+            s.set_option(corosio::socket_option::no_delay(true)));
         clients.push_back(std::move(c));
         servers.push_back(std::move(s));
     }

@@ -10,10 +10,10 @@
 #include "benchmarks.hpp"
 
 #include <boost/corosio/io_context.hpp>
-#include <boost/corosio/native/native_tcp_socket.hpp>
-#include <boost/corosio/native/native_tcp_acceptor.hpp>
+#include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
-#include <boost/corosio/native/native_socket_option.hpp>
+#include <boost/corosio/socket_option.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/read.hpp>
@@ -38,8 +38,8 @@ namespace {
 template<auto Backend>
 capy::task<>
 pingpong_client_task(
-    corosio::native_tcp_socket<Backend>& client,
-    corosio::native_tcp_socket<Backend>& server,
+    corosio::tcp_socket& client,
+    corosio::tcp_socket& server,
     std::size_t message_size,
     bench::state& state)
 {
@@ -78,20 +78,20 @@ template<auto Backend>
 void
 bench_pingpong_latency(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     auto message_size              = static_cast<std::size_t>(state.range(0));
     state.counters["message_size"] = static_cast<double>(message_size);
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
     auto [client, server] = bench::must(
         corosio::test::make_socket_pair<
-            socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+            socket_type, corosio::tcp_acceptor>(ioc));
 
     bench::must_ok(
-        client.set_option(corosio::native_socket_option::no_delay(true)));
+        client.set_option(corosio::socket_option::no_delay(true)));
     bench::must_ok(
-        server.set_option(corosio::native_socket_option::no_delay(true)));
+        server.set_option(corosio::socket_option::no_delay(true)));
 
     capy::run_async(ioc.get_executor())(
         pingpong_client_task<Backend>(client, server, message_size, state));
@@ -115,12 +115,12 @@ template<auto Backend>
 void
 bench_concurrent_latency(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int num_pairs               = static_cast<int>(state.range(0));
     state.counters["num_pairs"] = num_pairs;
 
-    corosio::native_io_context<Backend> ioc;
+    corosio::io_context ioc(Backend);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -132,11 +132,11 @@ bench_concurrent_latency(bench::state& state)
     {
         auto [c, s] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         bench::must_ok(
-            c.set_option(corosio::native_socket_option::no_delay(true)));
+            c.set_option(corosio::socket_option::no_delay(true)));
         bench::must_ok(
-            s.set_option(corosio::native_socket_option::no_delay(true)));
+            s.set_option(corosio::socket_option::no_delay(true)));
         clients.push_back(std::move(c));
         servers.push_back(std::move(s));
     }
@@ -169,22 +169,22 @@ template<auto Backend>
 void
 bench_pingpong_latency_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     auto message_size              = static_cast<std::size_t>(state.range(0));
     state.counters["message_size"] = static_cast<double>(message_size);
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
     auto [client, server] = bench::must(
         corosio::test::make_socket_pair<
-            socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+            socket_type, corosio::tcp_acceptor>(ioc));
 
     bench::must_ok(
-        client.set_option(corosio::native_socket_option::no_delay(true)));
+        client.set_option(corosio::socket_option::no_delay(true)));
     bench::must_ok(
-        server.set_option(corosio::native_socket_option::no_delay(true)));
+        server.set_option(corosio::socket_option::no_delay(true)));
 
     capy::run_async(ioc.get_executor())(
         pingpong_client_task<Backend>(client, server, message_size, state));
@@ -208,14 +208,14 @@ template<auto Backend>
 void
 bench_concurrent_latency_lockless(bench::state& state)
 {
-    using socket_type = corosio::native_tcp_socket<Backend>;
+    using socket_type = corosio::tcp_socket;
 
     int num_pairs               = static_cast<int>(state.range(0));
     state.counters["num_pairs"] = num_pairs;
 
     corosio::io_context_options opts;
     opts.locking = corosio::locking_mode::unsafe;
-    corosio::native_io_context<Backend> ioc(opts, 1);
+    corosio::io_context ioc(Backend, opts, 1);
 
     std::vector<socket_type> clients;
     std::vector<socket_type> servers;
@@ -227,11 +227,11 @@ bench_concurrent_latency_lockless(bench::state& state)
     {
         auto [c, s] = bench::must(
             corosio::test::make_socket_pair<
-                socket_type, corosio::native_tcp_acceptor<Backend>>(ioc));
+                socket_type, corosio::tcp_acceptor>(ioc));
         bench::must_ok(
-            c.set_option(corosio::native_socket_option::no_delay(true)));
+            c.set_option(corosio::socket_option::no_delay(true)));
         bench::must_ok(
-            s.set_option(corosio::native_socket_option::no_delay(true)));
+            s.set_option(corosio::socket_option::no_delay(true)));
         clients.push_back(std::move(c));
         servers.push_back(std::move(s));
     }
