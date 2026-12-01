@@ -98,23 +98,12 @@ struct buffer_param_test
         check_copy(arr, {{data1, 3}, {data2, 3}, {data3, 5}});
     }
 
-    void testCArray()
-    {
-        char const data1[]        = "One";
-        char const data2[]        = "Two";
-        char const data3[]        = "Three";
-        capy::const_buffer arr[3] = {
-            capy::const_buffer(data1, 3), capy::const_buffer(data2, 3),
-            capy::const_buffer(data3, 5)};
-        check_copy(arr, {{data1, 3}, {data2, 3}, {data3, 5}});
-    }
-
     void testLimitedCopy()
     {
         char const data1[]        = "One";
         char const data2[]        = "Two";
         char const data3[]        = "Three";
-        capy::const_buffer arr[3] = {
+        std::array arr = {
             capy::const_buffer(data1, 3), capy::const_buffer(data2, 3),
             capy::const_buffer(data3, 5)};
 
@@ -150,7 +139,7 @@ struct buffer_param_test
         // Multiple zero-byte buffers should still return 0
         char const data1[]        = "Hello";
         char const data2[]        = "World";
-        capy::const_buffer arr[3] = {
+        std::array arr = {
             capy::const_buffer(data1, 0), capy::const_buffer(data2, 0),
             capy::const_buffer(nullptr, 0)};
         check_empty(arr);
@@ -172,7 +161,7 @@ struct buffer_param_test
         // Zero-size buffers are skipped, only non-zero returned
         char const data1[]        = "Hello";
         char const data2[]        = "World";
-        capy::const_buffer arr[3] = {
+        std::array arr = {
             capy::const_buffer(data1, 0), capy::const_buffer(data2, 5),
             capy::const_buffer(nullptr, 0)};
         check_copy(arr, {{data2, 5}});
@@ -284,7 +273,6 @@ struct buffer_param_test
         testMutableBufferPair();
         testSpan();
         testArray();
-        testCArray();
         testLimitedCopy();
         testEmptySequence();
         testZeroByteConstBuffer();
