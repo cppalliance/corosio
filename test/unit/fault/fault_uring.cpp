@@ -141,6 +141,28 @@ scan_pending_sqes(io_uring* ring) noexcept
     }
 }
 
+// Corrupt the first pending SQE matching the armed opcode. Runs where
+// scan_pending_sqes does, before the kernel can read the entry.
+void
+corrupt_pending_sqes(io_uring* ring) noexcept
+{
+    auto& c = tls_sqe;
+    if (!c.armed)
+        return;
+    for (unsigned i = ring->sq.sqe_head; i != ring->sq.sqe_tail; ++i)
+    {
+        auto& sqe = ring->sq.sqes[i & ring->sq.ring_mask];
+        if (int(sqe.opcode) != c.opcode)
+            continue;
+        sqe.ioprio |= c.ioprio_or;
+        if (c.replace_fd)
+            sqe.fd = c.fd;
+        c.fired = true;
+        c.armed = false;
+        return;
+    }
+}
+
 // A multishot CQE rewritten as terminal leaves the kernel arming live,
 // which a real termination never does. corosio may free the op once
 // it sees the fake terminal, so the arming's real terminal CQE, which
@@ -250,6 +272,7 @@ io_uring_submit(io_uring* ring) LIBURING_NOEXCEPT
         return 0;
     }
     scan_pending_sqes(ring);
+    corrupt_pending_sqes(ring);
     apply_sq_fill(ring);
     if (sq_filled(ring))
     {
@@ -285,6 +308,7 @@ io_uring_submit_and_wait_timeout(
     if (uring_fail(sys::io_uring_submit_and_wait_timeout, rc))
         return rc;
     scan_pending_sqes(ring);
+    corrupt_pending_sqes(ring);
     apply_sq_fill(ring);
     if (sq_filled(ring))
     {
@@ -304,6 +328,7 @@ io_uring_submit_and_get_events(io_uring* ring) LIBURING_NOEXCEPT
     if (uring_fail(sys::io_uring_submit_and_get_events, rc))
         return rc;
     scan_pending_sqes(ring);
+    corrupt_pending_sqes(ring);
     apply_sq_fill(ring);
     if (sq_filled(ring))
     {

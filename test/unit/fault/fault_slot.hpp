@@ -107,6 +107,22 @@ struct cqe_slot
 
 extern thread_local cqe_slot tls_cqe;
 
+// Submission-side counterpart of cqe_slot: corrupts the first
+// unsubmitted SQE carrying `opcode` so the kernel fails it itself.
+struct sqe_slot
+{
+    int opcode               = -1;
+    int fd                   = 0;
+    bool replace_fd          = false;
+    unsigned short ioprio_or = 0;
+    bool fired               = false;
+    bool armed               = false;
+    // See cqe_slot::owned.
+    bool owned = false;
+};
+
+extern thread_local sqe_slot tls_sqe;
+
 #if defined(_WIN32)
 // The IOCP twin of cqe_slot: a completion carries no fd or opcode to
 // match on, only its ordinal among the dequeues that produced an
@@ -130,7 +146,7 @@ bool completion_should_fail(unsigned long& err) noexcept;
 #endif
 
 // Claim the one completion-side slot of its kind for a scope, or die
-// naming `who`. Shared by cqe_fault_scope and completion_fault_scope,
+// naming `who`. Shared by the cqe, sqe and completion fault scopes,
 // whose slots hold different things but reserve them by the same rule.
 template<class Slot>
 void
