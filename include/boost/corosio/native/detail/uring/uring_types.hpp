@@ -718,9 +718,8 @@ class BOOST_COROSIO_DECL uring_tcp_acceptor final
         uring_tcp_service,
         uring_tcp_acceptor_service>;
 
-    // Readiness-wait slot. The multishot accept op delivers accepted
-    // fds, but `wait()` reports raw poll readiness on the listening fd
-    // without consuming a connection — see the wait() override.
+    // Error-wait slot; read waits complete from the delivery queue.
+    // See the wait() override.
     uring_wait_op wait_op_;
 
 public:
@@ -778,9 +777,9 @@ public:
             this->sched_->post(op);
             return std::noop_coroutine();
         }
-        // Multishot accepting drains the kernel queue as connections
-        // arrive, so a poll on the listener never reports it
-        // readable; read waits complete from the delivery queue.
+        // A live arming drains the kernel queue as connections
+        // arrive, so a poll on the listener would miss them; read
+        // waits complete from the delivery queue.
         if (w == wait_type::read)
         {
             this->park_read_wait(cont, ex, token, ec);
@@ -972,8 +971,6 @@ public:
                 nfd, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
             acc.local_endpoint_ = sockaddr_to_endpoint(local);
 
-        if (fd_is_listening(nfd))
-            acc.start_multishot();
         return {};
     }
 
@@ -1000,10 +997,10 @@ public:
         return {};
     }
 
-    /** Start listening and submit the multishot accept SQE.
+    /** Start listening.
 
-        Calls `::listen(2)` then arms the io_uring multishot accept
-        operation that delivers one CQE per accepted connection.
+        Connections wait in the kernel backlog until an accept asks
+        for one.
 
         @param impl    The acceptor implementation to listen on.
         @param backlog Maximum pending-connection queue length.
@@ -1015,8 +1012,7 @@ public:
         auto& acc = static_cast<uring_tcp_acceptor&>(impl);
         if (::listen(acc.fd_, backlog) < 0)
             return make_err(errno);
-        if (acc.prepare_listen_arm())
-            acc.start_multishot();
+        acc.prepare_listen();
         return {};
     }
 
@@ -1596,7 +1592,7 @@ class BOOST_COROSIO_DECL uring_local_stream_acceptor final
         uring_local_stream_service,
         uring_local_stream_acceptor_service>;
 
-    // Readiness-wait slot. See uring_tcp_acceptor::wait_op_.
+    // Error-wait slot. See uring_tcp_acceptor::wait_op_.
     uring_wait_op wait_op_;
 
 public:
@@ -1654,9 +1650,9 @@ public:
             this->sched_->post(op);
             return std::noop_coroutine();
         }
-        // Multishot accepting drains the kernel queue as connections
-        // arrive, so a poll on the listener never reports it
-        // readable; read waits complete from the delivery queue.
+        // A live arming drains the kernel queue as connections
+        // arrive, so a poll on the listener would miss them; read
+        // waits complete from the delivery queue.
         if (w == wait_type::read)
         {
             this->park_read_wait(cont, ex, token, ec);
@@ -1839,8 +1835,6 @@ public:
                 nfd, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
             acc.local_endpoint_ = sockaddr_to_local_endpoint(local, local_len);
 
-        if (fd_is_listening(nfd))
-            acc.start_multishot();
         return {};
     }
 
@@ -1868,10 +1862,10 @@ public:
         return {};
     }
 
-    /** Start listening and submit the multishot accept SQE.
+    /** Start listening.
 
-        Calls `::listen(2)` then arms the io_uring multishot accept
-        operation that delivers one CQE per accepted connection.
+        Connections wait in the kernel backlog until an accept asks
+        for one.
 
         @param impl    The acceptor implementation to listen on.
         @param backlog Maximum pending-connection queue length.
@@ -1883,8 +1877,7 @@ public:
         auto& acc = static_cast<uring_local_stream_acceptor&>(impl);
         if (::listen(acc.fd_, backlog) < 0)
             return make_err(errno);
-        if (acc.prepare_listen_arm())
-            acc.start_multishot();
+        acc.prepare_listen();
         return {};
     }
 

@@ -35,7 +35,8 @@ namespace boost::corosio::detail {
 
     The kernel produces a CQE for each accepted connection, carrying
     the new fd in `res` (>= 0) or a negative errno. Every CQE but the
-    last sets `IORING_CQE_F_MORE`; the last ends the arming.
+    last sets `IORING_CQE_F_MORE`; the last ends the arming. A
+    single-shot arming (`multishot` false) ends with its first CQE.
 
     While armed, the op is owned by the kernel: it holds a reference on
     its acceptor (`object_ref_`) and the acceptor only remembers it by
@@ -53,6 +54,10 @@ struct uring_multi_accept_op
     sockaddr_storage peer_storage{};
     socklen_t peer_len = sizeof(peer_storage);
     int listen_fd      = -1;
+
+    /// False to take a single connection per arming, for kernels
+    /// that refuse multishot accept.
+    bool multishot = true;
 
     /// The acceptor that armed this op.
     void* acceptor_impl = nullptr;
@@ -90,10 +95,15 @@ struct uring_multi_accept_op
     static void do_prep(uring_op* base, ::io_uring_sqe* sqe) noexcept
     {
         auto* self = static_cast<uring_multi_accept_op*>(base);
-        ::io_uring_prep_multishot_accept(
-            sqe, self->listen_fd,
-            reinterpret_cast<sockaddr*>(&self->peer_storage), &self->peer_len,
-            SOCK_NONBLOCK | SOCK_CLOEXEC);
+        auto* peer = reinterpret_cast<sockaddr*>(&self->peer_storage);
+        if (self->multishot)
+            ::io_uring_prep_multishot_accept(
+                sqe, self->listen_fd, peer, &self->peer_len,
+                SOCK_NONBLOCK | SOCK_CLOEXEC);
+        else
+            ::io_uring_prep_accept(
+                sqe, self->listen_fd, peer, &self->peer_len,
+                SOCK_NONBLOCK | SOCK_CLOEXEC);
     }
 
     static void

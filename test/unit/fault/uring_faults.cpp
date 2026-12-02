@@ -32,6 +32,7 @@
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
+#include <algorithm>
 #include <array>
 
 #include <poll.h>
@@ -45,6 +46,7 @@
 #include <system_error>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #if BOOST_COROSIO_HAS_URING
 
@@ -173,38 +175,133 @@ struct uring_faults
         }
     }
 
-    /* Multishot accept fails immediately on a socket that is not
-       listening, so an adopted descriptor is probed before it is
-       armed. A kernel that refuses the query is treated as reporting a
-       listener, which is what keeps adoption working on a platform
-       that has no SO_ACCEPTCONN.
+    /* A kernel that predates multishot accept refuses the arming with
+       EINVAL. On a listener that is no accept failure: the acceptor
+       falls back to single-shot accepts, and the parked accept still
+       gets a connection. A single-shot arming ends with its delivery,
+       so a connection that arrives with nobody waiting stays in the
+       backlog.
     */
-    void testAcceptorAssignProbeFails()
+    void testMultishotRefusedFallsBack()
     {
         io_context ioc(uring);
-        auto h = make_native_socket(AF_INET, SOCK_STREAM);
-        BOOST_TEST(static_cast<int>(h) >= 0);
-        make_native_adoptable(h);
+        tcp_acceptor acc(ioc, uring_loopback());
         sockaddr_in sa{};
         sa.sin_family      = AF_INET;
+        sa.sin_port        = htons(acc.local_endpoint().port());
         sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        BOOST_TEST_EQ(
-            ::bind(
-                static_cast<int>(h), reinterpret_cast<sockaddr*>(&sa),
-                sizeof(sa)),
-            0);
-        BOOST_TEST_EQ(::listen(static_cast<int>(h), 1), 0);
-        tcp_acceptor acc(ioc);
+        auto connect_raw   = [&] {
+            int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            BOOST_TEST_EQ(
+                ::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0);
+            return fd;
+        };
+
+        tcp_socket peer(ioc);
+        std::error_code aec;
+        bool done  = false;
+        bool fired = false;
         {
-            // 1 is the SO_TYPE query adoption validates with; 2 is the
-            // SO_ACCEPTCONN probe.
-            fault_scope f(sys::getsockopt, EBADF, 2);
-            BOOST_TEST(!acc.assign(h));
-            BOOST_TEST(f.fired());
-            BOOST_TEST_EQ(f.count(), 2u);
+            // An accept flag no kernel knows draws the same EINVAL.
+            sqe_fault_scope q(IORING_OP_ACCEPT, 0x8000);
+            capy::run_async(ioc.get_executor())(
+                [](tcp_acceptor& a, tcp_socket& p, std::error_code& out,
+                   bool& d) -> capy::task<> {
+                    auto [ec] = co_await a.accept(p);
+                    out       = ec;
+                    d         = true;
+                }(acc, peer, aec, done));
+            ioc.poll();
+            fired = q.fired();
         }
-        BOOST_TEST(acc.is_open());
+        int c1 = connect_raw();
+        ioc.restart();
+        std::ignore = ioc.run_for(std::chrono::seconds(2));
+        if (!done)
+        {
+            acc.close();
+            ioc.restart();
+            ioc.run();
+        }
+        BOOST_TEST(fired);
+        BOOST_TEST(done);
+        BOOST_TEST(!aec);
+        BOOST_TEST(peer.is_open());
+
+        int const before = open_fds();
+        int c2           = connect_raw();
+        for (int i = 0; i < 16; ++i)
+        {
+            capy::run_async(ioc.get_executor())(
+                []() -> capy::task<> { co_return; }());
+            ioc.restart();
+            ioc.poll();
+        }
+        BOOST_TEST_EQ(open_fds(), before + 1);
+
+        ::close(c1);
+        ::close(c2);
+    }
+
+    /* An accept still parked when an error ends the arming renews it.
+       A renewal that cannot get an SQE completes that accept with the
+       error rather than leaving it parked on an arming that never
+       reached the kernel.
+    */
+    void testRenewalSqFull()
+    {
+        io_context ioc(uring);
+        tcp_acceptor acc(ioc, uring_loopback());
+        auto [a, b] = must(test::make_socket_pair(ioc));
+
+        // A read in flight on `a`; closing it from the first accept's
+        // completion flushes the ring, which applies the fill before
+        // the arming's end is handled.
+        char buf[1];
+        capy::run_async(ioc.get_executor())(
+            [](tcp_socket& s, char* p) -> capy::task<> {
+                std::ignore = co_await s.read_some(capy::mutable_buffer(p, 1));
+            }(a, buf));
+
+        std::optional<fault_scope> fill;
+        tcp_socket p1(ioc), p2(ioc);
+        std::error_code e1, e2;
+        bool d1 = false, d2 = false;
+        auto first = [&]() -> capy::task<> {
+            auto [ec] = co_await acc.accept(p1);
+            e1        = ec;
+            d1        = true;
+            fill.emplace(sys::uring_sq_fill, 0);
+            a.close();
+        };
+        auto second = [&]() -> capy::task<> {
+            auto [ec] = co_await acc.accept(p2);
+            e2        = ec;
+            d2        = true;
+        };
+        {
+            // The kernel itself refuses the arming's descriptor.
+            sqe_fault_scope q(IORING_OP_ACCEPT, 0, -1);
+            capy::run_async(ioc.get_executor())(first());
+            capy::run_async(ioc.get_executor())(second());
+            for (int i = 0; i < 1000 && !d2; ++i)
+                std::ignore = ioc.run_one_for(std::chrono::milliseconds(10));
+            BOOST_TEST(q.fired());
+        }
+        bool const filled = fill.has_value() && fill->fired();
+        fill.reset();
+
+        BOOST_TEST(d1);
+        BOOST_TEST(e1 == std::errc::bad_file_descriptor);
+        BOOST_TEST(filled);
+        BOOST_TEST(d2);
+        BOOST_TEST(e2 == std::errc::resource_unavailable_try_again);
+        BOOST_TEST(!p2.is_open());
+
         acc.close();
+        b.close();
+        ioc.restart();
+        std::ignore = ioc.run_for(std::chrono::seconds(2));
     }
 
     /* A full submission queue does not hold a close.
@@ -824,9 +921,8 @@ struct uring_faults
         BOOST_TEST(c.is_open());
     }
 
-    // The multishot accept SQE is prepared by listen(), so the arm has
-    // to be in place before the listener is armed rather than before
-    // the accept call.
+    // The accept parks before its connection arrives, so the CQE that
+    // completes it comes from the arming it made.
     void testAcceptCqeRewrite()
     {
         io_context ioc(uring);
@@ -1090,59 +1186,61 @@ struct uring_faults
     */
     void testAcceptorArmSqFull()
     {
-        std::optional<fault_scope> f, g;
-        f.emplace(sys::uring_sqe_full, 0);
-        g.emplace(sys::io_uring_submit_and_get_events, EBADF);
         io_context ioc(uring);
-        // The listen inside the constructor is what arms the multishot
-        // accept, and it finds the one SQE already spent on the wakeup
-        // poll.
         tcp_acceptor acc(ioc, uring_loopback());
         tcp_socket s(ioc);
         std::error_code aec, wec;
-        auto body = [&]() -> capy::task<> {
+        bool fired = false;
+        bool done  = false;
+        auto body  = [&]() -> capy::task<> {
+            // The hop lets the run loop apply the fill, so the arm each
+            // parked operation makes finds the queue full.
+            fault_scope f(sys::uring_sq_fill, 0);
+            std::ignore = co_await corosio::delay(std::chrono::milliseconds(1));
             {
                 auto [ec] = co_await acc.accept(s);
                 aec       = ec;
             }
             {
                 // Readiness on this backend means a future delivery,
-                // which the failed arm has ruled out just as squarely.
+                // which needs an arming just as squarely.
                 auto [ec] = co_await acc.wait(wait_type::read);
                 wec       = ec;
             }
+            fired = f.fired();
+            done  = true;
         };
         capy::run_async(ioc.get_executor())(body());
-        ioc.run();
-        BOOST_TEST(f->fired());
-        // The deferred flush is failed too, so the SQ is still full
-        // when the arm makes its own retry.
-        BOOST_TEST(g->fired());
+        // A failed arm that never reaches the parked accept would hang
+        // a plain run(); the close turns that into a failed assertion.
+        std::ignore = ioc.run_for(std::chrono::seconds(10));
+        if (!done)
+        {
+            acc.close();
+            ioc.restart();
+            ioc.run();
+        }
+        BOOST_TEST(done);
+        BOOST_TEST(fired);
         BOOST_TEST(aec == std::errc::resource_unavailable_try_again);
         BOOST_TEST(wec == std::errc::resource_unavailable_try_again);
         BOOST_TEST(!s.is_open());
 
         // A failed arm has to be recoverable, or an acceptor that hit
         // a full SQ once would report EAGAIN for the rest of its life:
-        // the arming it is left holding covers nothing, so a re-listen
-        // must be allowed to replace it rather than being read as one
-        // already in place.
-        f.reset();
-        g.reset();
+        // the next accept to park arms again.
         ioc.restart();
-        BOOST_TEST(!acc.listen());
         tcp_socket c(ioc), s2(ioc);
         std::error_code cec, aec2;
+        bool accepted = false;
         // The accept goes first and finds nothing queued, so the
         // synchronous accept4 answers EAGAIN and the connection can
         // only reach it through the arming. That is what makes this an
-        // assertion about the arming rather than about accept4: with
-        // the failed arm still counted as one in place, listen() would
-        // not have replaced it and this accept would report EAGAIN
-        // instead of parking.
+        // assertion about the arming rather than about accept4.
         auto accept_body = [&]() -> capy::task<> {
             auto [ec] = co_await acc.accept(s2);
             aec2      = ec;
+            accepted  = true;
         };
         auto client_body = [&]() -> capy::task<> {
             auto [ec] = co_await c.connect(acc.local_endpoint());
@@ -1150,7 +1248,14 @@ struct uring_faults
         };
         capy::run_async(ioc.get_executor())(accept_body());
         capy::run_async(ioc.get_executor())(client_body());
-        ioc.run();
+        std::ignore = ioc.run_for(std::chrono::seconds(10));
+        if (!accepted)
+        {
+            acc.close();
+            ioc.restart();
+            ioc.run();
+        }
+        BOOST_TEST(accepted);
         BOOST_TEST(!cec);
         BOOST_TEST(!aec2);
         BOOST_TEST(s2.is_open());
@@ -1255,9 +1360,9 @@ struct uring_faults
         BOOST_TEST(!peer.is_open());
     }
 
-    // A multishot accept the kernel terminates on its own (F_MORE
-    // cleared, no fatal error) is re-armed, so later connections are
-    // still accepted.
+    // An arming the kernel ends with an error goes to the first parked
+    // accept; one still parked behind it renews the arming, so it still
+    // gets the next connection.
     void testMultishotRearmKeepsAccepting()
     {
         io_context ioc(uring);
@@ -1266,8 +1371,8 @@ struct uring_faults
         tcp_acceptor acc(ioc);
         BOOST_TEST(!acc.open(family::v4));
         BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
-        cqe_fault_scope q(-1, IORING_OP_ACCEPT, -EAGAIN, IORING_CQE_F_MORE);
         BOOST_TEST(!acc.listen());
+        cqe_fault_scope q(-1, IORING_OP_ACCEPT, -EAGAIN, IORING_CQE_F_MORE);
 
         sockaddr_in sa{};
         sa.sin_family      = AF_INET;
@@ -1280,97 +1385,218 @@ struct uring_faults
             return fd;
         };
 
+        tcp_socket p1(ioc), p2(ioc);
+        std::error_code e1, e2;
+        bool d1 = false, d2 = false;
+        auto accepter = [](tcp_acceptor& a, tcp_socket& p,
+                           std::error_code& ec_out,
+                           bool& done) -> capy::task<> {
+            auto [ec] = co_await a.accept(p);
+            ec_out    = ec;
+            done      = true;
+        };
+        capy::run_async(ex)(accepter(acc, p1, e1, d1));
+        capy::run_async(ex)(accepter(acc, p2, e2, d2));
+        ioc.poll();
+
         // The first connection provokes the rewritten terminal CQE.
         int c1 = connect_raw();
-        for (int i = 0; i < 10000 && !q.fired(); ++i)
+        for (int i = 0; i < 10000 && !d1; ++i)
         {
-            capy::run_async(ex)([]() -> capy::task<> { co_return; }());
             ioc.restart();
             ioc.poll();
         }
         BOOST_TEST(q.fired());
+        BOOST_TEST(d1);
+        BOOST_TEST(e1 == std::errc::resource_unavailable_try_again);
+        BOOST_TEST(!d2);
 
         int c2 = connect_raw();
-        tcp_socket peer(ioc);
-        bool accepted = false;
-        capy::run_async(ex)(
-            [](tcp_acceptor& a, tcp_socket& p, bool& done) -> capy::task<> {
-                auto [ec] = co_await a.accept(p);
-                done      = !ec;
-            }(acc, peer, accepted));
         ioc.restart();
         std::ignore = ioc.run_for(std::chrono::seconds(2));
-        if (!accepted)
+        if (!d2)
         {
             acc.close();
             ioc.restart();
             ioc.run();
         }
-        BOOST_TEST(accepted);
+        BOOST_TEST(d2);
+        BOOST_TEST(!e2);
 
         ::close(c1);
         ::close(c2);
     }
 
-    // A multishot accept the kernel terminates (F_MORE cleared, no
-    // fatal error) is re-armed; a re-arm that cannot get an SQE must
-    // drain the parked waiters with the error rather than strand them.
-    void testMultishotRearmFailureWithWaiter()
+    /* The cancel that stops an arming at its queue bound is issued
+       while completions are being reaped. A full submission queue
+       whose flush the kernel answers with EBUSY must not reap again
+       from inside that pass, or every completion before the cancel is
+       handled twice.
+    */
+    void testCapCancelDuringReap()
     {
         io_context ioc(uring);
-        auto ex = ioc.get_executor();
-
-        tcp_acceptor acc(ioc);
-        BOOST_TEST(!acc.open(family::v4));
-        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
-
-        // The multishot arms at listen(), so the scope watches before
-        // that: the arming SQE's CQE is rewritten to a spurious result
-        // with the termination bit cleared.
-        cqe_fault_scope q(-1, IORING_OP_ACCEPT, -EAGAIN, IORING_CQE_F_MORE);
-        BOOST_TEST(!acc.listen());
-
-        tcp_socket peer(ioc);
-        std::error_code aec;
-        bool done     = false;
-        auto accepter = [&]() -> capy::task<> {
-            auto [ec] = co_await acc.accept(peer);
-            aec       = ec;
-            done      = true;
-        };
-        auto trip = [&]() -> capy::task<> {
-            // Keep the queue full across the re-arm the rewritten CQE
-            // provokes; the raw connect generates that CQE.
-            fault_scope f(sys::uring_sq_fill, 0);
-            std::ignore = co_await corosio::delay(std::chrono::milliseconds(1));
-            int fd      = ::socket(AF_INET, SOCK_STREAM, 0);
-            BOOST_TEST_GE(fd, 0);
-            sockaddr_in sa{};
-            sa.sin_family      = AF_INET;
-            sa.sin_port        = htons(acc.local_endpoint().port());
-            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        tcp_acceptor acc(ioc, uring_loopback());
+        sockaddr_in sa{};
+        sa.sin_family      = AF_INET;
+        sa.sin_port        = htons(acc.local_endpoint().port());
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        auto connect_raw   = [&] {
+            int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
             BOOST_TEST_EQ(
                 ::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0);
-            // The rewritten CQE and the failed re-arm happen while the
-            // fill is held; the hop gives the run loop a chance to
-            // reach both.
-            std::ignore =
-                co_await corosio::delay(std::chrono::milliseconds(10));
-            ::close(fd);
+            return fd;
         };
-        capy::run_async(ex)(accepter());
-        capy::run_async(ex)(trip());
-        std::ignore = ioc.run_for(std::chrono::seconds(2));
-        if (!done)
-        {
-            acc.close();
-            ioc.restart();
-            ioc.run();
-        }
 
-        BOOST_TEST(done);
-        BOOST_TEST(q.fired());
-        BOOST_TEST(!!aec);
+        // A parked accept arms the listener.
+        tcp_socket first(ioc);
+        bool armed = false;
+        capy::run_async(ioc.get_executor())(
+            [](tcp_acceptor& a, tcp_socket& p, bool& done) -> capy::task<> {
+                auto [ec] = co_await a.accept(p);
+                done      = !ec;
+            }(acc, first, armed));
+        ioc.poll();
+        int c0 = connect_raw();
+        ioc.restart();
+        ioc.run();
+        BOOST_TEST(armed);
+
+        constexpr int n = 20;
+        std::vector<int> clients;
+        bool fired = false;
+        int taken  = 0;
+        auto trip  = [&]() -> capy::task<> {
+            // The hop applies the fill before any connection exists.
+            // The wait after the connects still enters the kernel and
+            // reaps them all in one pass, and the cancel then finds the
+            // queue full. That pass's own submit is the first one
+            // counted; the cancel's flush is the second.
+            fault_scope fill(sys::uring_sq_fill, 0);
+            std::ignore      = co_await delay(std::chrono::milliseconds(1));
+            int const before = open_fds();
+            for (int i = 0; i < n; ++i)
+                clients.push_back(connect_raw());
+            fault_scope busy(sys::io_uring_submit, EBUSY, 2);
+            std::ignore = co_await delay(std::chrono::milliseconds(20));
+            fired       = busy.fired();
+            // The cap was reached while the fill held: the cancel's
+            // flush is the only submit that could meet it.
+            taken = open_fds() - before - n;
+        };
+        capy::run_async(ioc.get_executor())(trip());
+        ioc.restart();
+        std::ignore = ioc.run_for(std::chrono::seconds(5));
+        ioc.restart();
+        BOOST_TEST(fired);
+        BOOST_TEST_GE(taken, 16);
+
+        std::vector<int> seen;
+        int accepted = 0;
+        capy::run_async(ioc.get_executor())(
+            [](tcp_acceptor& a, int count, int& done,
+               std::vector<int>& handles) -> capy::task<> {
+                std::vector<tcp_socket> held;
+                for (int i = 0; i < count; ++i)
+                {
+                    auto [ec, peer] = co_await a.accept();
+                    if (ec)
+                        co_return;
+                    handles.push_back(static_cast<int>(peer.native_handle()));
+                    held.push_back(std::move(peer));
+                    ++done;
+                }
+            }(acc, n, accepted, seen));
+        std::ignore = ioc.run_for(std::chrono::seconds(5));
+        BOOST_TEST_EQ(accepted, n);
+        std::sort(seen.begin(), seen.end());
+        BOOST_TEST(std::adjacent_find(seen.begin(), seen.end()) == seen.end());
+
+        ::close(c0);
+        for (int c : clients)
+            ::close(c);
+    }
+
+    /* Retrying a deferred cancel can flush, and a flush the kernel
+       answers with EBUSY reaps completions. A cap reached there defers
+       its own cancel while the earlier ones are being retried; that
+       cancel must survive the retry or the arming outlives its bound.
+    */
+    void testCapCancelDeferredDuringRetry()
+    {
+        io_context ioc(uring);
+        tcp_acceptor acc(ioc, uring_loopback());
+        sockaddr_in sa{};
+        sa.sin_family      = AF_INET;
+        sa.sin_port        = htons(acc.local_endpoint().port());
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        auto connect_raw   = [&] {
+            int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            BOOST_TEST_EQ(
+                ::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0);
+            return fd;
+        };
+
+        // A parked accept arms the listener.
+        tcp_socket first(ioc);
+        bool armed = false;
+        capy::run_async(ioc.get_executor())(
+            [](tcp_acceptor& a, tcp_socket& p, bool& done) -> capy::task<> {
+                auto [ec] = co_await a.accept(p);
+                done      = !ec;
+            }(acc, first, armed));
+        ioc.poll();
+        int c0 = connect_raw();
+        ioc.restart();
+        ioc.run();
+        BOOST_TEST(armed);
+
+        // A read the kernel holds, for a cancel to defer.
+        bool read_done = false;
+        capy::run_async(
+            ioc.get_executor())([](tcp_socket& s, bool& done) -> capy::task<> {
+            char buf[1];
+            std::ignore = co_await s.read_some(capy::mutable_buffer(buf, 1));
+            done        = true;
+        }(first, read_done));
+        ioc.restart();
+        ioc.poll();
+
+        constexpr int n = 20;
+        std::vector<int> clients;
+        bool fired = false;
+        auto trip  = [&]() -> capy::task<> {
+            fault_scope fill(sys::uring_sq_fill, 0);
+            std::ignore = co_await delay(std::chrono::milliseconds(1));
+            first.cancel();
+            for (int i = 0; i < n; ++i)
+                clients.push_back(connect_raw());
+            // The next submit is the deferred cancel's flush.
+            fault_scope busy(sys::io_uring_submit, EBUSY, 1);
+            std::ignore = co_await delay(std::chrono::milliseconds(20));
+            fired       = busy.fired();
+        };
+        capy::run_async(ioc.get_executor())(trip());
+        ioc.restart();
+        std::ignore = ioc.run_for(std::chrono::seconds(5));
+        BOOST_TEST(fired);
+        BOOST_TEST(read_done);
+
+        // With the cap's cancel delivered, the kernel takes no more.
+        int const before = open_fds();
+        constexpr int m  = 4;
+        for (int i = 0; i < m; ++i)
+            clients.push_back(connect_raw());
+        for (int i = 0; i < 100; ++i)
+        {
+            ioc.restart();
+            ioc.poll();
+        }
+        BOOST_TEST_EQ(open_fds(), before + m);
+
+        ::close(c0);
+        for (int c : clients)
+            ::close(c);
     }
 
     // The kernel may clear IORING_CQE_F_MORE on the wakeup eventfd's
@@ -1597,34 +1823,45 @@ struct uring_faults
         BOOST_TEST_EQ(writes.count(), 0u);
     }
 
-    // A live arming takes each connection as it lands, so an accept
-    // never finds one for accept4 to take.
+    // A live arming takes each connection as it lands, so once the
+    // first accept has parked and armed the listener, later accepts
+    // never look for one for accept4 to take.
     void testArmedAcceptSkipsDirectAccept()
     {
         io_context ioc(uring);
         tcp_acceptor acc(ioc, uring_loopback());
         endpoint const ep = acc.local_endpoint();
-        tcp_socket client(ioc);
-        tcp_socket server(ioc);
-        bool connected = false;
-        bool accepted  = false;
+        tcp_socket c1(ioc), c2(ioc), s1(ioc), s2(ioc);
+        int connected = 0;
+        int accepted  = 0;
         // Counts this thread's accept4 calls; the one it would fail is
         // never reached.
         fault_scope accepts(sys::accept4, EIO, 1u << 30);
         capy::run_async(ioc.get_executor())(
-            [](tcp_socket& c, endpoint ep, bool& done) -> capy::task<> {
-                auto [ec] = co_await c.connect(ep);
-                done      = !ec;
-            }(client, ep, connected));
+            [](tcp_acceptor& a, tcp_socket& x, tcp_socket& y,
+               int& done) -> capy::task<> {
+                for (auto* s : {&x, &y})
+                {
+                    auto [ec] = co_await a.accept(*s);
+                    if (!ec)
+                        ++done;
+                }
+            }(acc, s1, s2, accepted));
         capy::run_async(ioc.get_executor())(
-            [](tcp_acceptor& a, tcp_socket& s, bool& done) -> capy::task<> {
-                auto [ec] = co_await a.accept(s);
-                done      = !ec;
-            }(acc, server, accepted));
+            [](tcp_socket& x, tcp_socket& y, endpoint ep,
+               int& done) -> capy::task<> {
+                for (auto* c : {&x, &y})
+                {
+                    auto [ec] = co_await c->connect(ep);
+                    if (!ec)
+                        ++done;
+                }
+            }(c1, c2, ep, connected));
         ioc.run();
-        BOOST_TEST(connected);
-        BOOST_TEST(accepted);
-        BOOST_TEST_EQ(accepts.count(), 0u);
+        BOOST_TEST_EQ(connected, 2);
+        BOOST_TEST_EQ(accepted, 2);
+        // Only the accept that found the backlog empty and armed.
+        BOOST_TEST_EQ(accepts.count(), 1u);
     }
 
     void run()
@@ -1638,14 +1875,16 @@ struct uring_faults
         testCancelSqFullBestEffort();
         testMultishotArmFailure();
         testMultishotRearmKeepsAccepting();
-        testMultishotRearmFailureWithWaiter();
+        testCapCancelDuringReap();
+        testCapCancelDeferredDuringRetry();
+        testRenewalSqFull();
         testWakeupPollRearm();
         testSignalPipePollRearm();
         if (skip_under_valgrind())
             return;
         testRingInitFails();
         testObjectSurfaceErrors();
-        testAcceptorAssignProbeFails();
+        testMultishotRefusedFallsBack();
         testCancelSqFull();
         testWaitFails();
         testAcceptorCloseDoesNotWaitOnRing();
