@@ -106,7 +106,8 @@ reactor_acceptor_impl<
                 else
                 {
                     impl.set_endpoints(
-                        this->local_endpoint_,
+                        accepted_local_endpoint(
+                            accepted, this->local_endpoint_),
                         from_sockaddr_as(
                             peer_storage, peer_addrlen, Endpoint{}));
 

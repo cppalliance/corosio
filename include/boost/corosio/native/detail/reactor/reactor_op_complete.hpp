@@ -136,6 +136,29 @@ complete_connect_op(Op& op)
     coro_resume(&op);
 }
 
+/** Return the local endpoint of a descriptor accepted by an acceptor.
+
+    The acceptor's own endpoint is not a substitute: a wildcard-bound
+    acceptor takes connections on every local address, and a
+    transparent one takes them for addresses it is not bound to.
+
+    @param fd The accepted descriptor.
+    @param acceptor_ep The acceptor's cached local endpoint.
+
+    @return The local side of the accepted connection, or
+        `acceptor_ep` if the kernel cannot report it.
+*/
+template<class Endpoint>
+Endpoint
+accepted_local_endpoint(int fd, Endpoint const& acceptor_ep) noexcept
+{
+    sockaddr_storage storage{};
+    socklen_t len = sizeof(storage);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&storage), &len) != 0)
+        return acceptor_ep;
+    return from_sockaddr_as(storage, len, Endpoint{});
+}
+
 /** Construct and register a peer socket from an accepted fd.
 
     Creates a new socket impl via the acceptor's associated
@@ -193,7 +216,7 @@ setup_accepted_socket(
 
     using ep_type = decltype(acceptor_impl->local_endpoint());
     impl.set_endpoints(
-        acceptor_impl->local_endpoint(),
+        accepted_local_endpoint(accepted_fd, acceptor_impl->local_endpoint()),
         from_sockaddr_as(peer_storage, peer_addrlen, ep_type{}));
 
     if (impl_out)
