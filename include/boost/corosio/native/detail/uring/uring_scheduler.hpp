@@ -329,6 +329,19 @@ public:
     */
     void cancel_op_locked(uring_op* op) noexcept;
 
+    /** Cancel @p op by its user_data from inside a completion handler.
+
+        Never flushes: a flush that the kernel answers with `EBUSY`
+        reaps completions, and doing that from inside the pass already
+        reaping them would handle each one twice. A cancel that finds
+        the queue full is deferred to the next submission.
+
+        @pre `ring_mutex()` is held, as it is for every CQE handler.
+
+        @param op The operation to cancel.
+    */
+    void cancel_op_reaping_locked(uring_op* op) noexcept;
+
     /** Cancel each of @p ops the kernel may hold.
 
         Only these operations are cancelled, never another object's
@@ -523,6 +536,12 @@ private:
     /// Queue a cancel of @p op by user_data; return false if the SQ
     /// stays full. @pre ring_mutex_ is held.
     bool queue_cancel_locked(uring_op* op) noexcept;
+
+    /// Fill @p sqe with a cancel of @p target. @pre ring_mutex_ is held.
+    void prep_cancel_locked(io_uring_sqe* sqe, uring_op* target) noexcept;
+
+    /// Remember @p op for the next submission. @pre ring_mutex_ is held.
+    void defer_cancel_locked(uring_op* op) noexcept;
 
     /// Queue the deferred cancels; return false if one still cannot
     /// be. @pre ring_mutex_ is held.
@@ -1619,10 +1638,24 @@ uring_scheduler::queue_cancel_locked(uring_op* target) noexcept
     if (!sqe)
         return false;
 
+    prep_cancel_locked(sqe, target);
+    return true;
+}
+
+inline void
+uring_scheduler::prep_cancel_locked(
+    io_uring_sqe* sqe, uring_op* target) noexcept
+{
     io_uring_prep_cancel(sqe, target, 0);
     io_uring_sqe_set_data(sqe, &cancel_sentinel_);
     inflight_inc();
-    return true;
+}
+
+inline void
+uring_scheduler::defer_cancel_locked(uring_op* op) noexcept
+{
+    deferred_cancels_.push_back(op);
+    has_deferred_cancels_.store(true, std::memory_order_release);
 }
 
 inline void
@@ -1632,8 +1665,18 @@ uring_scheduler::cancel_op_locked(uring_op* op) noexcept
         return;
     if (queue_cancel_locked(op))
         return;
-    deferred_cancels_.push_back(op);
-    has_deferred_cancels_.store(true, std::memory_order_release);
+    defer_cancel_locked(op);
+}
+
+inline void
+uring_scheduler::cancel_op_reaping_locked(uring_op* op) noexcept
+{
+    if (!op->sqe_set.load(std::memory_order_acquire))
+        return;
+    if (auto* sqe = io_uring_get_sqe(&ring_))
+        prep_cancel_locked(sqe, op);
+    else
+        defer_cancel_locked(op);
 }
 
 inline void
@@ -1710,13 +1753,22 @@ uring_scheduler::submit_issued() noexcept
 inline bool
 uring_scheduler::queue_deferred_cancels() noexcept
 {
+    // A flush the kernel answers with EBUSY reaps completions, and a
+    // handler there can defer another cancel; it lands in the member,
+    // not in the batch being walked.
+    std::vector<uring_op*> batch;
+    batch.swap(deferred_cancels_);
     std::size_t kept = 0;
-    for (auto* op : deferred_cancels_)
+    for (auto* op : batch)
         if (!queue_cancel_locked(op))
-            deferred_cancels_[kept++] = op;
-    deferred_cancels_.resize(kept);
-    has_deferred_cancels_.store(kept != 0, std::memory_order_release);
-    return kept == 0;
+            batch[kept++] = op;
+    batch.resize(kept);
+    batch.insert(
+        batch.end(), deferred_cancels_.begin(), deferred_cancels_.end());
+    deferred_cancels_.swap(batch);
+    bool const empty = deferred_cancels_.empty();
+    has_deferred_cancels_.store(!empty, std::memory_order_release);
+    return empty;
 }
 
 inline ::io_uring_sqe*
