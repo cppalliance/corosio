@@ -346,6 +346,46 @@ public:
     cqe_fault_scope& operator=(cqe_fault_scope const&) = delete;
 };
 
+/** Corrupt one io_uring submission so the kernel fails it.
+
+    Matches the first unsubmitted SQE whose opcode (`IORING_OP_*`)
+    equals `opcode` and, before the kernel reads it, ORs `ioprio_or`
+    into its `ioprio` and optionally replaces its `fd`. Unlike a CQE
+    rewrite, the kernel really rejects the request, so nothing it
+    started is left running. Only meaningful with the io_uring
+    backend.
+
+    @par Preconditions
+    No other submission fault is armed on this thread.
+*/
+class sqe_fault_scope
+{
+public:
+    /// Destroy the scope, releasing the arm it claimed.
+    ~sqe_fault_scope();
+
+    /** Construct a scope that ORs bits into the matched SQE's `ioprio`.
+
+        @param opcode The `IORING_OP_*` the SQE carries.
+        @param ioprio_or Bits to set in the SQE's `ioprio`.
+    */
+    sqe_fault_scope(int opcode, unsigned short ioprio_or);
+
+    /** Construct a scope that replaces the matched SQE's `fd`.
+
+        @param opcode The `IORING_OP_*` the SQE carries.
+        @param ioprio_or Bits to set in the SQE's `ioprio`.
+        @param fd The descriptor the kernel is told to use.
+    */
+    sqe_fault_scope(int opcode, unsigned short ioprio_or, int fd);
+
+    /// Return true once an SQE has been corrupted.
+    bool fired() const noexcept;
+
+    sqe_fault_scope(sqe_fault_scope const&)            = delete;
+    sqe_fault_scope& operator=(sqe_fault_scope const&) = delete;
+};
+
 /** Fail one IOCP completion before corosio sees it.
 
     The `GetQueuedCompletionStatus` hook forwards, and for the `nth`
