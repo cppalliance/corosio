@@ -858,6 +858,80 @@ struct tcp_acceptor_test
         acc.close();
     }
 
+    // A wildcard-bound acceptor must report the address the peer
+    // reached, not the wildcard. accept_first parks the accept before
+    // the connection exists; otherwise waiting for readability first
+    // lets accept() complete inline.
+    void testAcceptedLocalEndpointOfWildcard(
+        ip_address bind_addr,
+        ip_address connect_addr,
+        ip_address expected,
+        bool accept_first)
+    {
+        io_context ioc(Backend);
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(bind_addr.is_v6() ? family::v6 : family::v4));
+        BOOST_TEST(!acc.bind(endpoint(bind_addr, 0)));
+        BOOST_TEST(!acc.listen());
+        auto const port = acc.local_endpoint().port();
+
+        tcp_socket peer(ioc);
+        tcp_socket client(ioc);
+        std::error_code accept_ec, connect_ec;
+        bool accepted = false;
+
+        auto do_accept = [&]() -> capy::task<> {
+            auto [ec] = co_await acc.accept(peer);
+            accept_ec = ec;
+            accepted  = true;
+        };
+        auto do_connect = [&]() -> capy::task<> {
+            auto [ec]  = co_await client.connect(endpoint(connect_addr, port));
+            connect_ec = ec;
+            if (accept_first || ec)
+                co_return;
+            auto [wec] = co_await acc.wait(wait_type::read);
+            if (!wec)
+                co_await do_accept();
+        };
+
+        auto ex = ioc.get_executor();
+        if (accept_first)
+            capy::run_async(ex)(do_accept());
+        capy::run_async(ex)(do_connect());
+        ioc.run();
+
+        BOOST_TEST(!connect_ec);
+        BOOST_TEST(accepted);
+        BOOST_TEST(!accept_ec);
+        BOOST_TEST(peer.local_endpoint() == endpoint(expected, port));
+    }
+
+    void testAcceptedLocalEndpointOfWildcard()
+    {
+        auto const v4_loopback = ip_address(ipv4_address::loopback());
+        auto const v6_loopback = ip_address(ipv6_address::loopback());
+        auto const v4_mapped_loopback =
+            ip_address(test::must(make_ipv6_address("::ffff:127.0.0.1")));
+        auto const v4_mapped_any =
+            ip_address(test::must(make_ipv6_address("::ffff:0.0.0.0")));
+
+        for (bool accept_first : {false, true})
+        {
+            testAcceptedLocalEndpointOfWildcard(
+                ipv4_address::any(), v4_loopback, v4_loopback, accept_first);
+            testAcceptedLocalEndpointOfWildcard(
+                ipv6_address::any(), v6_loopback, v6_loopback, accept_first);
+            testAcceptedLocalEndpointOfWildcard(
+                ipv6_address::any(), v4_loopback, v4_mapped_loopback,
+                accept_first);
+            testAcceptedLocalEndpointOfWildcard(
+                v4_mapped_any, v4_loopback, v4_mapped_loopback, accept_first);
+            testAcceptedLocalEndpointOfWildcard(
+                v4_loopback, v4_loopback, v4_loopback, accept_first);
+        }
+    }
+
     void testV6OnlyAccept()
     {
         io_context ioc(Backend);
@@ -2245,6 +2319,7 @@ struct tcp_acceptor_test
         // Dual-stack
         testDualStackAccept();
         testV6OnlyAccept();
+        testAcceptedLocalEndpointOfWildcard();
 
         // Fine-grained setup
         testOpenThenListen();
