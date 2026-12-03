@@ -17,6 +17,7 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/native/detail/select/select_traits.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
@@ -42,6 +43,9 @@ loopback()
 }
 
 } // namespace
+
+// The tests below check against FD_SETSIZE, the library against this.
+static_assert(corosio::detail::select_traits::max_descriptor == FD_SETSIZE);
 
 struct select_faults
 {

@@ -174,7 +174,7 @@ inline select_scheduler::select_scheduler(capy::execution_context&, int)
         detail::throw_system_error(make_err(errno), "pipe");
 
     // The read end goes into an fd_set.
-    if (pipe_fds_[0] >= FD_SETSIZE)
+    if (pipe_fds_[0] >= select_traits::max_descriptor)
     {
         ::close(pipe_fds_[0]);
         ::close(pipe_fds_[1]);
@@ -231,7 +231,7 @@ inline std::error_code
 select_scheduler::register_descriptor(
     int fd, reactor_descriptor_state* desc) const
 {
-    if (fd < 0 || fd >= FD_SETSIZE)
+    if (fd < 0 || fd >= select_traits::max_descriptor)
         return make_err(EMFILE);
 
     // A completion queued by an earlier registration of the same state
@@ -363,7 +363,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         reactor_descriptor_state* desc;
         std::uint32_t want;
     };
-    fd_entry snapshot[FD_SETSIZE];
+    fd_entry snapshot[select_traits::max_descriptor];
     int snapshot_count = 0;
 
     // The caller may have released the lock to hand queued work to a
@@ -373,7 +373,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
 
     for (auto& [fd, desc] : registered_descs_)
     {
-        if (snapshot_count < FD_SETSIZE)
+        if (snapshot_count < select_traits::max_descriptor)
         {
             conditionally_enabled_mutex::scoped_lock desc_lock(desc->mutex);
             snapshot[snapshot_count].fd   = fd;

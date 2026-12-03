@@ -135,7 +135,7 @@ struct select_traits
             if (new_fd < 0)
                 return new_fd;
 
-            if (new_fd >= FD_SETSIZE)
+            if (new_fd >= max_descriptor)
             {
                 ::close(new_fd);
                 errno = EMFILE;
@@ -206,7 +206,7 @@ struct select_traits
         if (::fcntl(fd, F_SETFD, FD_CLOEXEC) == -1)
             return make_err(errno);
 
-        if (fd >= FD_SETSIZE)
+        if (fd >= max_descriptor)
             return make_err(EMFILE);
 
 #ifdef SO_NOSIGPIPE
@@ -265,7 +265,7 @@ struct select_traits
     // front instead of letting FD_SET clobber unrelated memory.
     static std::error_code validate_assigned_fd(int fd) noexcept
     {
-        if (fd >= FD_SETSIZE)
+        if (fd >= max_descriptor)
             return make_err(EMFILE);
         return {};
     }
