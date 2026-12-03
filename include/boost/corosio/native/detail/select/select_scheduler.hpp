@@ -87,19 +87,6 @@ public:
     /// Shut down the scheduler, draining pending operations.
     void shutdown() override;
 
-    /** Return the maximum file descriptor value supported.
-
-        Returns FD_SETSIZE - 1, the maximum fd value that can be
-        monitored by select(). Operations with fd >= FD_SETSIZE
-        will fail with EINVAL.
-
-        @return The maximum supported file descriptor value.
-    */
-    static constexpr int max_fd() noexcept
-    {
-        return FD_SETSIZE - 1;
-    }
-
     /** Register a descriptor for persistent monitoring.
 
         The fd is added to the registered_descs_ map and will be
@@ -163,12 +150,10 @@ private:
     // Per-fd tracking for fd_set building
     mutable std::unordered_map<int, reactor_descriptor_state*>
         registered_descs_;
-    mutable int max_fd_ = -1;
 };
 
 inline select_scheduler::select_scheduler(capy::execution_context&, int)
     : pipe_fds_{-1, -1}
-    , max_fd_(-1)
 {
     if (::pipe(pipe_fds_) < 0)
         detail::throw_system_error(make_err(errno), "pipe");
@@ -262,8 +247,6 @@ select_scheduler::register_descriptor(
         {
             return make_err(ENOMEM);
         }
-        if (fd > max_fd_)
-            max_fd_ = fd;
     }
 
     interrupt_reactor();
@@ -280,16 +263,6 @@ select_scheduler::deregister_descriptor(int fd) const
         return;
 
     registered_descs_.erase(it);
-
-    if (fd == max_fd_)
-    {
-        max_fd_ = pipe_fds_[0];
-        for (auto& [registered_fd, state] : registered_descs_)
-        {
-            if (registered_fd > max_fd_)
-                max_fd_ = registered_fd;
-        }
-    }
 }
 
 inline void
