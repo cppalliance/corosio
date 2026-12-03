@@ -258,9 +258,24 @@ struct select_faults
        a number at or above FD_SETSIZE has nowhere to go and FD_SET on
        it would write past the set. Every entry point that can be
        handed such a number rejects it instead, and the rejection is
-       what these three tests drive: adoption (validate_assigned_fd),
-       creation (set_fd_options) and acceptance (accept_policy).
+       what these four tests drive: the self-pipe (select_scheduler),
+       adoption (validate_assigned_fd), creation (set_fd_options) and
+       acceptance (accept_policy).
     */
+    void testConstructAboveFdSetsize()
+    {
+        fd_wall wall;
+        if (!wall.ok())
+        {
+            skip_no_high_fd("testConstructAboveFdSetsize");
+            return;
+        }
+        int const before = open_fds();
+        expect_system_error(
+            [] { io_context ioc(select); }, std::errc::too_many_files_open);
+        BOOST_TEST_EQ(open_fds(), before);
+    }
+
     void testAssignAboveFdSetsize()
     {
         io_context ioc(select);
@@ -451,6 +466,7 @@ struct select_faults
 #endif
         testRunLoopFaults();
         testInterruptWriteFails();
+        testConstructAboveFdSetsize();
         testAssignAboveFdSetsize();
         testOpenAboveFdSetsize();
         testAcceptAboveFdSetsize();

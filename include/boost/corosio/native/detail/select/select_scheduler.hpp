@@ -73,6 +73,8 @@ public:
 
         @param ctx Reference to the owning execution_context.
         @param concurrency_hint Hint for expected thread count (unused).
+
+        @throws std::system_error if the self-pipe cannot be created.
     */
     select_scheduler(capy::execution_context& ctx, int concurrency_hint = -1);
 
@@ -170,6 +172,14 @@ inline select_scheduler::select_scheduler(capy::execution_context&, int)
 {
     if (::pipe(pipe_fds_) < 0)
         detail::throw_system_error(make_err(errno), "pipe");
+
+    // The read end goes into an fd_set.
+    if (pipe_fds_[0] >= FD_SETSIZE)
+    {
+        ::close(pipe_fds_[0]);
+        ::close(pipe_fds_[1]);
+        detail::throw_system_error(make_err(EMFILE), "pipe");
+    }
 
     for (int i = 0; i < 2; ++i)
     {
