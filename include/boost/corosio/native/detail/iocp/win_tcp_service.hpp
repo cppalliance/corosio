@@ -837,6 +837,10 @@ win_tcp_socket::close_socket() noexcept
     SOCKET const s = socket_.load(std::memory_order_relaxed);
     if (s != INVALID_SOCKET)
     {
+        // Cancel before closing. closesocket() aborts a connection that
+        // has a receive pending, so the peer would read a reset. And
+        // while the process holds a second handle to the socket, it
+        // leaves pending requests in the kernel.
         ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
         ::closesocket(s);
         socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
