@@ -805,6 +805,10 @@ win_tcp_socket::close_socket() noexcept
 
     if (socket_ != INVALID_SOCKET)
     {
+        // Cancel before closing. closesocket() aborts a connection that
+        // has a receive pending, so the peer would read a reset. And
+        // while the process holds a second handle to the socket, it
+        // leaves pending requests in the kernel.
         ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
         ::closesocket(socket_);
         socket_ = INVALID_SOCKET;
