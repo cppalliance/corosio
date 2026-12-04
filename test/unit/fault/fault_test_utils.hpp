@@ -415,8 +415,10 @@ dup_above_fd_setsize(int fd)
    backend reject a descriptor it cannot represent, since a descriptor
    number is not something a caller chooses.
 
-   Construct it after the io_context: the select scheduler's own
-   self-pipe has to be representable too.
+   Construct it after the io_context when the test needs a working
+   context: the select scheduler's own self-pipe has to be
+   representable too. Construct it before the io_context to watch the
+   constructor reject a self-pipe that lands at or above FD_SETSIZE.
 */
 class fd_wall
 {
