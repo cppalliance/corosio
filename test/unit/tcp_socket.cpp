@@ -861,6 +861,49 @@ struct tcp_socket_test
         s2.close();
     }
 
+    // Closing a socket with a read still pending must end the stream
+    // for the peer, as a close with nothing pending does, and not reset
+    // the connection.
+    void testCloseWhileReadingPeerSeesEof()
+    {
+        io_context ioc(Backend);
+        auto [s1, s2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        bool read_done = false;
+        std::error_code read_ec;
+        std::error_code peer_ec;
+        std::size_t peer_n = 1;
+
+        auto reader = [&]() -> capy::task<> {
+            char buf[32];
+            auto [ec, n] =
+                co_await s2.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+            read_ec   = ec;
+            read_done = true;
+        };
+        // Runs after the reader has suspended in its read.
+        auto closer = [&]() -> capy::task<> {
+            BOOST_TEST(!read_done);
+            s2.close();
+
+            char buf[32];
+            auto [ec, n] =
+                co_await s1.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+            peer_ec = ec;
+            peer_n  = n;
+        };
+        capy::run_async(ioc.get_executor())(reader());
+        capy::run_async(ioc.get_executor())(closer());
+
+        ioc.run();
+        BOOST_TEST(read_done);
+        BOOST_TEST(read_ec == capy::cond::canceled);
+        BOOST_TEST(peer_ec == capy::cond::eof);
+        BOOST_TEST_EQ(peer_n, 0u);
+        s1.close();
+    }
+
     void testStopTokenCancellation()
     {
         // Verifies that std::stop_token properly cancels pending I/O.
@@ -2014,6 +2057,7 @@ struct tcp_socket_test
         // Cancellation
         testCancelRead();
         testCloseWhileReading();
+        testCloseWhileReadingPeerSeesEof();
         testStopTokenCancellation();
         testWaitForErrorThenWait();
 

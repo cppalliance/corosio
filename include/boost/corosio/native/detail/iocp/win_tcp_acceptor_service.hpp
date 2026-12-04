@@ -33,6 +33,7 @@
 
 #include <ws2tcpip.h>
 
+#include <cstring>
 #include <system_error>
 
 namespace boost::corosio::detail {
@@ -120,6 +121,18 @@ acceptor_wait_op::do_cancel_impl(overlapped_op* base) noexcept
     op->acceptor.socket_service().scheduler().cancel_wait(op);
 }
 
+// Convert an address GetAcceptExSockaddrs found in the AcceptEx buffer;
+// one it could not find gives the default endpoint.
+inline endpoint
+accept_ex_endpoint(sockaddr const* sa, int len) noexcept
+{
+    sockaddr_storage storage{};
+    if (!sa || len <= 0 || len > static_cast<int>(sizeof(storage)))
+        return {};
+    std::memcpy(&storage, sa, static_cast<std::size_t>(len));
+    return from_sockaddr(storage);
+}
+
 // accept_op completion handler
 
 inline void
@@ -172,20 +185,17 @@ accept_op::do_complete(
 
         op->peer_wrapper->set_socket(op->accepted_socket);
 
-        sockaddr_storage local_storage{};
-        int local_len = sizeof(local_storage);
-        sockaddr_storage remote_storage{};
-        int remote_len = sizeof(remote_storage);
-
-        endpoint local_ep, remote_ep;
-        if (::getsockname(
-                op->accepted_socket,
-                reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-            local_ep = from_sockaddr(local_storage);
-        if (::getpeername(
-                op->accepted_socket,
-                reinterpret_cast<sockaddr*>(&remote_storage), &remote_len) == 0)
-            remote_ep = from_sockaddr(remote_storage);
+        // AcceptEx wrote both addresses into addr_buf, so reading them
+        // back takes no syscall.
+        sockaddr* local_sa  = nullptr;
+        sockaddr* remote_sa = nullptr;
+        int local_len       = 0;
+        int remote_len      = 0;
+        op->acceptor.socket_service().get_accept_ex_sockaddrs()(
+            op->addr_buf, 0, op->addr_len, op->addr_len, &local_sa,
+            &local_len, &remote_sa, &remote_len);
+        endpoint local_ep  = accept_ex_endpoint(local_sa, local_len);
+        endpoint remote_ep = accept_ex_endpoint(remote_sa, remote_len);
 
         op->peer_wrapper->set_endpoints(local_ep, remote_ep);
         op->accepted_socket = INVALID_SOCKET;
@@ -355,8 +365,10 @@ win_tcp_acceptor::accept(
     op.peer_wrapper    = &peer_wrapper;
     op.listen_socket   = socket_;
 
+    // The completion reads the endpoints with GetAcceptExSockaddrs, so
+    // an accept needs it as much as AcceptEx.
     auto accept_ex = svc_.accept_ex();
-    if (!accept_ex)
+    if (!accept_ex || !svc_.get_accept_ex_sockaddrs())
     {
         ::closesocket(accepted);
         svc_.destroy(&peer_wrapper);
@@ -369,6 +381,7 @@ win_tcp_acceptor::accept(
     // AcceptEx address buffer sizes must match the socket's address family
     DWORD addr_size = static_cast<DWORD>(
         (af == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)) + 16);
+    op.addr_len          = addr_size;
     DWORD bytes_received = 0;
 
     BOOL ok = accept_ex(
@@ -468,6 +481,9 @@ win_tcp_acceptor::close_socket() noexcept
 
     if (socket_ != INVALID_SOCKET)
     {
+        // Cancel before closing: while the process holds a second
+        // handle to the socket, closesocket() leaves a pending AcceptEx
+        // in the kernel.
         ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
         ::closesocket(socket_);
         socket_ = INVALID_SOCKET;

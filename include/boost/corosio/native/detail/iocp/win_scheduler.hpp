@@ -818,6 +818,10 @@ win_scheduler::update_timeout()
         return;
     if (timers_)
     {
+        // Read and arm under one lock. Two threads arming at once could
+        // otherwise set the timer in the opposite order of their reads
+        // and leave the later expiry armed.
+        std::lock_guard<win_mutex> lock(dispatch_mutex_);
         timers_->update_timeout(tsvc->nearest_expiry());
     }
     else
