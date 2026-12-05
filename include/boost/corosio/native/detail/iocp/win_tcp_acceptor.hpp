@@ -41,6 +41,7 @@ class win_tcp_acceptor;
 struct accept_op : overlapped_op
 {
     SOCKET accepted_socket       = INVALID_SOCKET;
+    int accepted_family          = AF_UNSPEC;
     win_tcp_socket* peer_wrapper = nullptr;
     win_tcp_acceptor& acceptor;
     SOCKET listen_socket                 = INVALID_SOCKET;

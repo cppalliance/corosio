@@ -439,9 +439,10 @@ win_tcp_socket::reuse() noexcept
 }
 
 inline void
-win_tcp_socket::set_socket(SOCKET s) noexcept
+win_tcp_socket::set_socket(SOCKET s, int family) noexcept
 {
     socket_ = s;
+    family_ = family;
 }
 
 inline void

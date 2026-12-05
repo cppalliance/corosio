@@ -170,7 +170,7 @@ accept_op::do_complete(
             op->accepted_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
             reinterpret_cast<char*>(&op->listen_socket), sizeof(SOCKET));
 
-        op->peer_wrapper->set_socket(op->accepted_socket);
+        op->peer_wrapper->set_socket(op->accepted_socket, op->accepted_family);
 
         sockaddr_storage local_storage{};
         int local_len = sizeof(local_storage);
@@ -317,6 +317,7 @@ win_tcp_acceptor::accept(
     // whatever stale pointer it finds here.
     op.peer_wrapper    = nullptr;
     op.accepted_socket = INVALID_SOCKET;
+    op.accepted_family = AF_UNSPEC;
     op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
@@ -325,8 +326,8 @@ win_tcp_acceptor::accept(
 
     svc_.work_started();
 
-    // Derive AF from the listening socket's cached local endpoint
-    int af = native_family(local_endpoint_.address().family());
+    // Derive AF from the listening socket's address family
+    int af = family_ == AF_INET6 ? AF_INET6 : AF_INET;
 
     // Create the accepted socket with matching address family
     SOCKET accepted = ::WSASocketW(
@@ -353,6 +354,7 @@ win_tcp_acceptor::accept(
 
     // Set up the accept operation
     op.accepted_socket = accepted;
+    op.accepted_family = af;
     op.peer_wrapper    = &peer_wrapper;
     op.listen_socket   = socket_;
 
