@@ -780,15 +780,13 @@ engine::reset()
     if (SSL_set_session(ssl_, nullptr) != 1)
         clear_failed_ = true;
 
-    // Drain stale data from the external BIO. Mirrors the driver's
-    // flush guard: a read failure here would otherwise spin the loop
-    // forever since the pending count never advances.
-    char drain[1024];
-    while (BIO_ctrl_pending(ext_bio_) > 0)
-    {
-        if (BIO_read(ext_bio_, drain, sizeof(drain)) <= 0)
-            break;
-    }
+    // Reset both halves of the BIO pair so neither unconsumed inbound
+    // wire bytes (ext_bio_ -> int_bio) nor unsent outbound ciphertext
+    // (int_bio -> ext_bio_) leak into the next session.
+    if (ext_bio_)
+        BIO_reset(ext_bio_);
+    if (BIO* int_bio = SSL_get_rbio(ssl_))
+        BIO_reset(int_bio);
 }
 
 bool

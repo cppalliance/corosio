@@ -517,6 +517,61 @@ struct openssl_engine_test
             BOOST_TEST(r.want == engine_want::done);
     }
 
+    void testResetDrainsStaleInputAndOutput()
+    {
+        auto client_ctx = test::make_client_context();
+        auto server_ctx = test::make_server_context();
+        ossl_engine client;
+        ossl_engine server;
+        BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+        BOOST_TEST(test::run_engine_handshake(client, server));
+
+        // Stage unconsumed outbound ciphertext on server (in int_bio -> ext_bio_).
+        std::string const msg = "unsent payload before reset";
+        auto rw               = server.perform(
+            engine_op::write, const_cast<char*>(msg.data()), msg.size());
+        BOOST_TEST(!rw.ec);
+        BOOST_TEST(server.pending_output() > 0);
+
+        // Stage unconsumed inbound wire bytes on server (in ext_bio_ -> int_bio).
+        unsigned char garbage[256];
+        for (std::size_t i = 0; i < sizeof(garbage); ++i)
+            garbage[i] = static_cast<unsigned char>(i * 37 + 11);
+        BOOST_TEST_EQ(
+            server.put_input(garbage, sizeof(garbage)), sizeof(garbage));
+        BOOST_TEST(BIO_ctrl_pending(SSL_get_rbio(server.native_handle())) > 0);
+
+        // Reset both engines: both BIO directions must be empty.
+        server.reset();
+        client.reset();
+        BOOST_TEST_EQ(server.pending_output(), 0u);
+        BOOST_TEST_EQ(
+            BIO_ctrl_pending(SSL_get_rbio(server.native_handle())), 0u);
+
+        // A fresh handshake and app data transfer must succeed cleanly
+        // without being corrupted by the pre-reset bytes.
+        BOOST_TEST(test::run_engine_handshake(client, server));
+        std::string got;
+        BOOST_TEST(test::engine_send(client, server, "after-reset"));
+        BOOST_TEST(test::engine_recv(server, client, got, 11));
+        BOOST_TEST(got == "after-reset");
+
+        // Also cover reset after a failed handshake that left trailing
+        // unconsumed garbage in the inbound BIO.
+        server.reset();
+        client.reset();
+        BOOST_TEST_EQ(
+            server.put_input(garbage, sizeof(garbage)), sizeof(garbage));
+        auto const rf = server.perform(engine_op::handshake_server, nullptr, 0);
+        BOOST_TEST(rf.ec);
+
+        server.reset();
+        BOOST_TEST_EQ(server.pending_output(), 0u);
+        BOOST_TEST_EQ(
+            BIO_ctrl_pending(SSL_get_rbio(server.native_handle())), 0u);
+        BOOST_TEST(test::run_engine_handshake(client, server));
+    }
+
     void run()
     {
         testConcurrentContextInit();
@@ -528,6 +583,7 @@ struct openssl_engine_test
         testRekeyWriteNeedsRead();
         testWriteWantWrite();
         testHandshakeFatalGarbageInput();
+        testResetDrainsStaleInputAndOutput();
         testTruncatedRecordWaitsForInput();
         testCorruptRecordMapsError();
         testPartialPutInputNoLoss();
