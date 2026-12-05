@@ -34,7 +34,9 @@
 
 #include <boost/capy/error.hpp>
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #include <tuple>
 
@@ -558,6 +560,7 @@ struct wolfssl_engine_test
 
     void run()
     {
+        testConcurrentContextInit();
         testHandshake();
         testAppDataBothDirections();
         testCloseNotifySequence();
@@ -719,6 +722,64 @@ struct wolfssl_engine_test
 
         wssl_engine eng;
         BOOST_TEST(!!eng.init(ctx, tls_role::server, std::string()));
+    }
+
+    // Concurrent lazy initialization of distinct tls_context instances
+    // must not race on the global verify ex_data index, and every
+    // context must still invoke its verify callback.
+    void testConcurrentContextInit()
+    {
+        // Pre-initialize WolfSSL so worker threads do not serialize on
+        // one-time library init before reaching verify_cd_ex_index.
+        wolfSSL_Init();
+
+        constexpr int num_threads = 8;
+        std::atomic<int> ready{0};
+
+        std::atomic<int> init_ok{0};
+        std::atomic<int> handshake_ok{0};
+        std::atomic<int> verify_called{0};
+
+        std::vector<std::thread> threads;
+        threads.reserve(num_threads);
+        for (int i = 0; i < num_threads; ++i)
+        {
+            threads.emplace_back([&] {
+                auto client_ctx = test::make_client_context();
+                auto server_ctx = test::make_server_context();
+                std::atomic<bool> this_verify{false};
+#if defined(WOLFSSL_ALWAYS_VERIFY_CB)
+                client_ctx.set_verify_callback(
+                    [&this_verify](bool preverified, verify_context&) -> bool {
+                        this_verify.store(true, std::memory_order_relaxed);
+                        return preverified;
+                    });
+#endif
+
+                ready.fetch_add(1, std::memory_order_relaxed);
+                while (ready.load(std::memory_order_relaxed) < num_threads)
+                    std::this_thread::yield();
+
+                wssl_engine client;
+                wssl_engine server;
+                if (init_pair(client, server, client_ctx, server_ctx))
+                {
+                    init_ok.fetch_add(1, std::memory_order_relaxed);
+                    if (test::run_engine_handshake(client, server))
+                        handshake_ok.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (this_verify.load(std::memory_order_relaxed))
+                    verify_called.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& t : threads)
+            t.join();
+
+        BOOST_TEST_EQ(init_ok.load(), num_threads);
+        BOOST_TEST_EQ(handshake_ok.load(), num_threads);
+#if defined(WOLFSSL_ALWAYS_VERIFY_CB)
+        BOOST_TEST_EQ(verify_called.load(), num_threads);
+#endif
     }
 
     // A TLS 1.3 ciphersuite string wolfSSL rejects must fail setup.

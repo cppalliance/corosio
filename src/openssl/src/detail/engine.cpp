@@ -157,7 +157,13 @@ openssl_category() noexcept
 
 namespace detail {
 
-static int sni_ctx_data_index = -1;
+static int
+sni_ctx_data_index() noexcept
+{
+    static int const idx =
+        SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return idx;
+}
 
 static int
 password_callback(char* buf, int size, int rwflag, void* userdata)
@@ -196,7 +202,7 @@ verify_callback_trampoline(int preverified, X509_STORE_CTX* store_ctx)
         return preverified; // LCOV_EXCL_LINE ex-data set before verify runs
 
     auto* cd = static_cast<tls_context_data const*>(
-        SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sni_ctx_data_index));
+        SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sni_ctx_data_index()));
     if (!cd)                // LCOV_EXCL_LINE set at context build
         return preverified; // LCOV_EXCL_LINE set at context build
 
@@ -294,7 +300,7 @@ sni_callback(SSL* ssl, int* /* alert */, void* /* arg */)
 
     SSL_CTX* ctx = SSL_get_SSL_CTX(ssl);
     auto* cd     = static_cast<tls_context_data const*>(
-        SSL_CTX_get_ex_data(ctx, sni_ctx_data_index));
+        SSL_CTX_get_ex_data(ctx, sni_ctx_data_index()));
 
     if (cd && cd->servername_callback)
     {
@@ -335,12 +341,8 @@ public:
         if (!ctx_)
             return;
 
-        if (sni_ctx_data_index < 0)
-            sni_ctx_data_index =
-                SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-
         SSL_CTX_set_ex_data(
-            ctx_, sni_ctx_data_index, const_cast<tls_context_data*>(&cd));
+            ctx_, sni_ctx_data_index(), const_cast<tls_context_data*>(&cd));
 
         if (cd.servername_callback)
             SSL_CTX_set_tlsext_servername_callback(ctx_, sni_callback);

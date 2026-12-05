@@ -161,9 +161,29 @@ wolfssl_crl_soft_fail_cb(
 #if defined(WOLFSSL_ALWAYS_VERIFY_CB)
 // WOLFSSL_CTX ex_data slot holding the portable tls_context_data pointer,
 // used to reach the user's verify callback from the trampoline. Allocated
-// dynamically (see apply_common_settings) rather than hardcoded, because
-// slot 0 is the OpenSSL-compat app-data slot.
-static int verify_cd_ex_index = -1;
+// once on first use rather than hardcoded, because slot 0 is the
+// OpenSSL-compat app-data slot.
+static int
+verify_cd_ex_index() noexcept
+{
+    static int const idx = [] {
+        int i = -1;
+#if defined(HAVE_EX_DATA_CRYPTO)
+        // Allocate a dedicated ex_data slot when the API is available.
+        i = wolfSSL_CTX_get_ex_new_index(
+            0, nullptr, nullptr, nullptr, nullptr);
+#endif
+        // wolfSSL_CTX_get_ex_new_index requires HAVE_EX_DATA_CRYPTO,
+        // which OPENSSL_EXTRA does not imply. Where it is unavailable
+        // (or returned slot 0, the OpenSSL-compat app-data slot),
+        // fall back to a fixed non-app-data slot. corosio stores no
+        // other ex_data on this WOLFSSL_CTX.
+        if (i <= 0)
+            i = 1;
+        return i;
+    }();
+    return idx;
+}
 
 // Trampoline installed via wolfSSL_CTX_set_verify.
 //
@@ -188,7 +208,7 @@ wolfssl_verify_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
 
     WOLFSSL_CTX* wctx = wolfSSL_get_SSL_CTX(ssl);
     auto* cd = wctx ? static_cast<tls_context_data const*>(
-                          wolfSSL_CTX_get_ex_data(wctx, verify_cd_ex_index))
+                          wolfSSL_CTX_get_ex_data(wctx, verify_cd_ex_index()))
                     : nullptr;
     if (!cd || !cd->verify_callback)
         return preverified;
@@ -284,23 +304,8 @@ public:
 #if defined(WOLFSSL_ALWAYS_VERIFY_CB)
         if (cd.verify_callback)
         {
-            if (verify_cd_ex_index < 0)
-            {
-#if defined(HAVE_EX_DATA_CRYPTO)
-                // Allocate a dedicated ex_data slot when the API is available.
-                verify_cd_ex_index = wolfSSL_CTX_get_ex_new_index(
-                    0, nullptr, nullptr, nullptr, nullptr);
-#endif
-                // wolfSSL_CTX_get_ex_new_index requires HAVE_EX_DATA_CRYPTO,
-                // which OPENSSL_EXTRA does not imply. Where it is unavailable
-                // (or returned slot 0, the OpenSSL-compat app-data slot),
-                // fall back to a fixed non-app-data slot. corosio stores no
-                // other ex_data on this WOLFSSL_CTX.
-                if (verify_cd_ex_index <= 0)
-                    verify_cd_ex_index = 1;
-            }
             wolfSSL_CTX_set_ex_data(
-                ctx, verify_cd_ex_index, const_cast<tls_context_data*>(&cd));
+                ctx, verify_cd_ex_index(), const_cast<tls_context_data*>(&cd));
             wolfSSL_CTX_set_verify(
                 ctx, verify_mode_flag, wolfssl_verify_callback);
         }

@@ -33,7 +33,9 @@
 
 #include <boost/capy/error.hpp>
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #include <tuple>
 
@@ -516,6 +518,7 @@ struct openssl_engine_test
 
     void run()
     {
+        testConcurrentContextInit();
         testHandshake();
         testAppDataBothDirections();
         testCloseNotifySequence();
@@ -761,6 +764,81 @@ struct openssl_engine_test
         ossl_engine eng;
         BOOST_TEST(!eng.init(ctx));
         BOOST_TEST(!!eng.check_context());
+    }
+
+    // Concurrent lazy initialization of distinct tls_context instances
+    // must not race on the global ex_data index, and every context must
+    // still invoke its verify callback and SNI callback.
+    void testConcurrentContextInit()
+    {
+#if defined(__SANITIZE_THREAD__)
+        return;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+        return;
+#endif
+#endif
+        // Pre-initialize OpenSSL so worker threads do not serialize on
+        // one-time library init before reaching sni_ctx_data_index.
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+        OPENSSL_init_ssl(0, nullptr);
+#endif
+
+        constexpr int num_threads = 8;
+        std::atomic<int> ready{0};
+
+        std::atomic<int> init_ok{0};
+        std::atomic<int> handshake_ok{0};
+        std::atomic<int> verify_called{0};
+        std::atomic<int> sni_called{0};
+
+        std::vector<std::thread> threads;
+        threads.reserve(num_threads);
+        for (int i = 0; i < num_threads; ++i)
+        {
+            threads.emplace_back([&] {
+                auto client_ctx = test::make_client_context();
+                auto server_ctx = test::make_server_context();
+                std::atomic<bool> this_verify{false};
+                std::atomic<bool> this_sni{false};
+                client_ctx.set_verify_callback(
+                    [&this_verify](bool preverified, verify_context&) -> bool {
+                        this_verify.store(true, std::memory_order_relaxed);
+                        return preverified;
+                    });
+                server_ctx.set_servername_callback(
+                    [&this_sni](std::string_view) -> bool {
+                        this_sni.store(true, std::memory_order_relaxed);
+                        return true;
+                    });
+
+                ready.fetch_add(1, std::memory_order_relaxed);
+                while (ready.load(std::memory_order_relaxed) < num_threads)
+                    std::this_thread::yield();
+
+                ossl_engine client;
+                ossl_engine server;
+                if (!client.prepare(
+                        client_ctx, tls_role::client, "www.example.com") &&
+                    !server.prepare(server_ctx, tls_role::server, {}))
+                {
+                    init_ok.fetch_add(1, std::memory_order_relaxed);
+                    if (test::run_engine_handshake(client, server))
+                        handshake_ok.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (this_verify.load(std::memory_order_relaxed))
+                    verify_called.fetch_add(1, std::memory_order_relaxed);
+                if (this_sni.load(std::memory_order_relaxed))
+                    sni_called.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& t : threads)
+            t.join();
+
+        BOOST_TEST_EQ(init_ok.load(), num_threads);
+        BOOST_TEST_EQ(handshake_ok.load(), num_threads);
+        BOOST_TEST_EQ(verify_called.load(), num_threads);
+        BOOST_TEST_EQ(sni_called.load(), num_threads);
     }
 
     // A TLS 1.3 ciphersuite string OpenSSL rejects must fail setup.
