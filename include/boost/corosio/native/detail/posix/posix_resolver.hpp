@@ -112,7 +112,7 @@ int flags_to_ni_flags(reverse_flags flags);
 std::vector<endpoint> convert_results(struct addrinfo* ai);
 
 // Convert getaddrinfo error codes to std::error_code
-std::error_code make_gai_error(int gai_err);
+std::error_code make_gai_error(int gai_err, int sys_errno = 0);
 
 } // namespace posix_resolver_detail
 
@@ -182,6 +182,7 @@ public:
         // Result storage (populated by worker thread)
         std::vector<endpoint> stored_results;
         int gai_error = 0;
+        int sys_errno = 0;
 
         resolve_op() = default;
 
@@ -208,6 +209,7 @@ public:
         std::string stored_host;
         std::string stored_service;
         int gai_error = 0;
+        int sys_errno = 0;
 
         reverse_resolve_op() = default;
 

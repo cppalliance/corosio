@@ -22,6 +22,9 @@
 #include <utility>
 
 #if BOOST_COROSIO_POSIX
+#include <boost/capy/coro_chain.hpp>
+#include <cerrno>
+#include <coroutine>
 #include <netdb.h>
 #endif
 
@@ -148,18 +151,141 @@ struct posix_resolver_gai_error_test
         check_mapped(EAI_SERVICE, std::errc::invalid_argument);
         check_mapped(EAI_SOCKTYPE, std::errc::not_supported);
 
-        // EAI_SYSTEM reads errno; force a known value first.
-        errno       = EINVAL;
-        auto sys_ec = detail::posix_resolver_detail::make_gai_error(EAI_SYSTEM);
+        // EAI_SYSTEM uses the saved errno passed from the worker thread,
+        // ignoring the calling thread's errno.
+        errno       = EAGAIN;
+        auto sys_ec = detail::posix_resolver_detail::make_gai_error(
+            EAI_SYSTEM, EINVAL);
         BOOST_TEST(sys_ec == std::errc::invalid_argument);
+
+        // EAI_SYSTEM with saved errno == 0 falls back to io_error rather
+        // than returning a falsy success error_code or reading errno.
+        errno          = EAGAIN;
+        auto zero_ec   = detail::posix_resolver_detail::make_gai_error(
+            EAI_SYSTEM, 0);
+        BOOST_TEST(zero_ec == std::errc::io_error);
 
         // Default arm: unknown gai value falls through to io_error.
         check_mapped(9999, std::errc::io_error);
     }
 
+    struct noop_executor
+    {
+        io_context* ctx_;
+
+        bool operator==(noop_executor const& o) const noexcept
+        {
+            return ctx_ == o.ctx_;
+        }
+
+        io_context& context() const noexcept
+        {
+            return *ctx_;
+        }
+
+        void on_work_started() const noexcept {}
+        void on_work_finished() const noexcept {}
+
+        std::coroutine_handle<> dispatch(capy::coro_chain&&) const noexcept
+        {
+            return std::noop_coroutine();
+        }
+
+        void post(capy::coro_chain&&) const noexcept {}
+    };
+
+    void testEaiSystemDoesNotReadSchedulerErrno()
+    {
+        // Reproduces #451: when resolve_op or reverse_resolve_op completes
+        // with EAI_SYSTEM on the scheduler thread while scheduler errno is 0,
+        // reading thread-local errno produces a falsy (success) error_code.
+        io_context ctx;
+        auto& svc = ctx.use_service<detail::posix_resolver_service>();
+        noop_executor ex{&ctx};
+
+        // Forward resolve_op: uses worker-captured sys_errno, ignoring
+        // scheduler thread's errno (both non-zero unrelated errno and 0).
+        {
+            auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
+            std::error_code ec;
+            raw->op_.reset();
+            raw->op_.ec_out      = &ec;
+            raw->op_.svc         = &svc;
+            raw->op_.ex          = ex;
+            raw->op_.cont        = capy::coro_chain{};
+            raw->op_.gai_error   = EAI_SYSTEM;
+            raw->op_.sys_errno   = ENOMEM;
+            raw->op_.object_ref_ = detail::object_ref(raw);
+            svc.work_started();
+
+            errno = EAGAIN;
+            raw->op_();
+            svc.destroy(raw);
+            BOOST_TEST(ec == std::errc::not_enough_memory);
+        }
+        {
+            auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
+            std::error_code ec;
+            raw->op_.reset();
+            raw->op_.ec_out      = &ec;
+            raw->op_.svc         = &svc;
+            raw->op_.ex          = ex;
+            raw->op_.cont        = capy::coro_chain{};
+            raw->op_.gai_error   = EAI_SYSTEM;
+            raw->op_.sys_errno   = 0;
+            raw->op_.object_ref_ = detail::object_ref(raw);
+            svc.work_started();
+
+            errno = 0;
+            raw->op_();
+            svc.destroy(raw);
+            BOOST_TEST(ec == std::errc::io_error);
+        }
+
+        // Reverse resolve_op: uses worker-captured sys_errno, ignoring
+        // scheduler thread's errno (both non-zero unrelated errno and 0).
+        {
+            auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
+            std::error_code ec;
+            raw->reverse_op_.reset();
+            raw->reverse_op_.ec_out      = &ec;
+            raw->reverse_op_.svc         = &svc;
+            raw->reverse_op_.ex          = ex;
+            raw->reverse_op_.cont        = capy::coro_chain{};
+            raw->reverse_op_.gai_error   = EAI_SYSTEM;
+            raw->reverse_op_.sys_errno   = ENOMEM;
+            raw->reverse_op_.object_ref_ = detail::object_ref(raw);
+            svc.work_started();
+
+            errno = EAGAIN;
+            raw->reverse_op_();
+            svc.destroy(raw);
+            BOOST_TEST(ec == std::errc::not_enough_memory);
+        }
+        {
+            auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
+            std::error_code ec;
+            raw->reverse_op_.reset();
+            raw->reverse_op_.ec_out      = &ec;
+            raw->reverse_op_.svc         = &svc;
+            raw->reverse_op_.ex          = ex;
+            raw->reverse_op_.cont        = capy::coro_chain{};
+            raw->reverse_op_.gai_error   = EAI_SYSTEM;
+            raw->reverse_op_.sys_errno   = 0;
+            raw->reverse_op_.object_ref_ = detail::object_ref(raw);
+            svc.work_started();
+
+            errno = 0;
+            raw->reverse_op_();
+            svc.destroy(raw);
+            BOOST_TEST(ec == std::errc::io_error);
+        }
+    }
+
     void run()
     {
         testEachArm();
+        testEaiSystemDoesNotReadSchedulerErrno();
     }
 };
 
