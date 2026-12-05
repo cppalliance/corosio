@@ -32,7 +32,7 @@
 #include <system_error>
 
 #include <concepts>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 
 #include <coroutine>
 #include <cstddef>
@@ -101,7 +101,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> send_to(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             detail::buffer_param buf,
             endpoint dest,
@@ -112,8 +112,7 @@ public:
 
         /** Initiate an asynchronous `recv_from` operation.
 
-            @param cont Continuation to resume on completion; it lives in
-                the awaiting frame until then.
+            @param cont Coroutine chain to resume on completion.
             @param ex Executor for dispatching the completion.
             @param buf The buffer to receive into.
             @param source Output endpoint for the sender's address.
@@ -127,7 +126,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> recv_from(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             detail::buffer_param buf,
             endpoint* source,
@@ -218,7 +217,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> connect(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             endpoint ep,
             std::stop_token token,
@@ -226,8 +225,7 @@ public:
 
         /** Initiate an asynchronous connected send operation.
 
-            @param cont Continuation to resume on completion; it lives in
-                the awaiting frame until then.
+            @param cont Coroutine chain to resume on completion.
             @param ex Executor for dispatching the completion.
             @param buf The buffer data to send.
             @param flags Portable @ref message_flags bits (for example
@@ -240,7 +238,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> send(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             detail::buffer_param buf,
             int flags,
@@ -250,8 +248,7 @@ public:
 
         /** Initiate an asynchronous connected `recv` operation.
 
-            @param cont Continuation to resume on completion; it lives in
-                the awaiting frame until then.
+            @param cont Coroutine chain to resume on completion.
             @param ex Executor for dispatching the completion.
             @param buf The buffer to receive into.
             @param flags Portable @ref message_flags bits (for example
@@ -264,7 +261,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> recv(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             detail::buffer_param buf,
             int flags,
@@ -278,8 +275,7 @@ public:
             specified direction, or an error condition is
             reported. No bytes are transferred.
 
-            @param cont Continuation to resume on completion; it lives in
-                the awaiting frame until then.
+            @param cont Coroutine chain to resume on completion.
             @param ex Executor for dispatching the completion.
             @param w The direction to wait on.
             @param token Stop token for cancellation.
@@ -288,7 +284,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> wait(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             wait_type w,
             std::stop_token token,
@@ -325,10 +321,11 @@ public:
         int flags_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return s_.get().send_to(
-                cont, ex, buf_, dest_, flags_, token_, &ec_, &bytes_);
+                std::move(cont), ex, buf_, dest_, flags_, token_, &ec_,
+                &bytes_);
         }
     };
 
@@ -362,10 +359,11 @@ public:
         int flags_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return s_.get().recv_from(
-                cont, ex, buf_, &source_, flags_, token_, &ec_, &bytes_);
+                std::move(cont), ex, buf_, &source_, flags_, token_, &ec_,
+                &bytes_);
         }
     };
 
@@ -387,9 +385,10 @@ public:
         endpoint endpoint_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return s_.get().connect(cont, ex, endpoint_, token_, &ec_);
+            return s_.get().connect(
+                std::move(cont), ex, endpoint_, token_, &ec_);
         }
     };
 
@@ -407,9 +406,9 @@ public:
         wait_type w_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return s_.get().wait(cont, ex, w_, token_, &ec_);
+            return s_.get().wait(std::move(cont), ex, w_, token_, &ec_);
         }
     };
 
@@ -434,9 +433,10 @@ public:
         int flags_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return s_.get().send(cont, ex, buf_, flags_, token_, &ec_, &bytes_);
+            return s_.get().send(
+                std::move(cont), ex, buf_, flags_, token_, &ec_, &bytes_);
         }
     };
 
@@ -461,9 +461,10 @@ public:
         int flags_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return s_.get().recv(cont, ex, buf_, flags_, token_, &ec_, &bytes_);
+            return s_.get().recv(
+                std::move(cont), ex, buf_, flags_, token_, &ec_, &bytes_);
         }
     };
 

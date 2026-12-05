@@ -80,11 +80,11 @@ class native_resolver : public resolver
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().resolve(
-                cont, ex, host_, service_, flags_, this->token_, &this->ec_,
-                &this->value_);
+                std::move(cont), ex, host_, service_, flags_, this->token_,
+                &this->ec_, &this->value_);
         }
     };
 
@@ -106,10 +106,11 @@ class native_resolver : public resolver
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().reverse_resolve(
-                cont, ex, ep_, flags_, this->token_, &this->ec_, &this->value_);
+                std::move(cont), ex, ep_, flags_, this->token_, &this->ec_,
+                &this->value_);
         }
     };
 

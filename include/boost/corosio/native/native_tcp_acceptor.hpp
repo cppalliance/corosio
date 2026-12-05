@@ -83,9 +83,10 @@ class native_tcp_acceptor : public tcp_acceptor
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return acc_.get_impl().wait(cont, ex, w_, this->token_, &this->ec_);
+            return acc_.get_impl().wait(
+                std::move(cont), ex, w_, this->token_, &this->ec_);
         }
     };
 
@@ -119,10 +120,10 @@ class native_tcp_acceptor : public tcp_acceptor
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return acc_.get_impl().accept(
-                cont, ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
         }
     };
 
@@ -152,10 +153,10 @@ class native_tcp_acceptor : public tcp_acceptor
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return acc_.get_impl().accept(
-                cont, ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
         }
     };
 

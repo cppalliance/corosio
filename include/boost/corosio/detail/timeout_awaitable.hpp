@@ -214,7 +214,7 @@ struct timeout_awaitable
         // Start the inner op with our interposed stop_token
         inner_env_ = {
             env->executor, stop_src_.get_token(), env->frame_allocator,
-            env->owner};
+            env->chain};
         return inner_.await_suspend(h, &inner_env_);
     }
 

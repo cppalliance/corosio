@@ -25,7 +25,7 @@
 #include <boost/corosio/native/detail/posix/large_file.hpp>
 #include <boost/corosio/native/detail/validate_fd.hpp>
 #include <boost/corosio/random_access_file.hpp>
-#include <boost/capy/ex/abandon.hpp>
+#include <boost/capy/coro_chain.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -107,18 +107,17 @@ class BOOST_COROSIO_DECL uring_random_access_file final
             auto keep = std::move(self->object_ref_);
             if (owner == nullptr)
             {
-                auto* c = std::exchange(self->cont, nullptr);
+                auto c = std::move(self->cont);
                 self->file_->release_op(self);
                 // The frame may own the file; the keepalive outlives it.
-                if (c && c->h)
-                    capy::abandon(*c);
+                c.reset();
                 return;
             }
             Base::finish(self);
-            auto* c = self->cont;
+            auto c  = std::move(self->cont);
             auto ex = self->ex;
             self->file_->release_op(self);
-            dispatch_coro(ex, *c).resume();
+            dispatch_coro(ex, std::move(c)).resume();
         }
     };
 
@@ -210,7 +209,7 @@ public:
 
     std::coroutine_handle<> read_some_at(
         std::uint64_t,
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token,
@@ -219,7 +218,7 @@ public:
 
     std::coroutine_handle<> write_some_at(
         std::uint64_t,
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token,
@@ -366,7 +365,7 @@ public:
 inline std::coroutine_handle<>
 uring_random_access_file::read_some_at(
     std::uint64_t user_offset,
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     buffer_param buffers,
     std::stop_token token,
@@ -375,8 +374,9 @@ uring_random_access_file::read_some_at(
 {
     auto* op = acquire_op(free_reads_, live_reads_);
     op->prepare(
-        cont, ex, ec, bytes, fd_, static_cast<std::int64_t>(user_offset),
-        sched_, detail::object_ref(this), buffers, token);
+        std::move(cont), ex, ec, bytes, fd_,
+        static_cast<std::int64_t>(user_offset), sched_,
+        detail::object_ref(this), buffers, token);
     sched_->work_started();
 
     // Closed-object contract outranks the zero-length no-op.
@@ -404,7 +404,7 @@ uring_random_access_file::read_some_at(
 inline std::coroutine_handle<>
 uring_random_access_file::write_some_at(
     std::uint64_t user_offset,
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     buffer_param buffers,
     std::stop_token token,
@@ -413,8 +413,9 @@ uring_random_access_file::write_some_at(
 {
     auto* op = acquire_op(free_writes_, live_writes_);
     op->prepare(
-        cont, ex, ec, bytes, fd_, static_cast<std::int64_t>(user_offset),
-        sched_, detail::object_ref(this), buffers, token);
+        std::move(cont), ex, ec, bytes, fd_,
+        static_cast<std::int64_t>(user_offset), sched_,
+        detail::object_ref(this), buffers, token);
     sched_->work_started();
 
     // Closed-object contract outranks the zero-length no-op.

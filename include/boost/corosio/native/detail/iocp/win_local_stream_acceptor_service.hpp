@@ -16,7 +16,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/local_stream_acceptor_service.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
 #include <boost/corosio/native/detail/iocp/win_dissociate.hpp>
@@ -215,9 +215,10 @@ local_stream_accept_op::do_complete(
     }
 
     auto saved_ex                      = op->ex;
+    auto c                             = std::move(op->cont);
     auto prevent_premature_destruction = std::move(op->object_ref_);
 
-    dispatch_coro(saved_ex, *op->cont).resume();
+    dispatch_coro(saved_ex, std::move(c)).resume();
 }
 
 inline void
@@ -305,7 +306,7 @@ win_local_stream_acceptor::cancel() noexcept
 
 inline std::coroutine_handle<>
 win_local_stream_acceptor::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     wait_type w,
     std::stop_token token,
@@ -316,7 +317,7 @@ win_local_stream_acceptor::wait(
 
     auto& op = wt_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = nullptr;
@@ -367,7 +368,7 @@ win_local_stream_acceptor::close_socket() noexcept
 
 inline std::coroutine_handle<>
 win_local_stream_acceptor::accept(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     std::stop_token token,
     std::error_code* ec,
@@ -389,7 +390,7 @@ win_local_stream_acceptor::accept(
     // whatever stale pointer it finds here.
     op.peer_wrapper    = nullptr;
     op.accepted_socket = INVALID_SOCKET;
-    op.cont            = &cont;
+    op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
     op.impl_out        = impl_out;

@@ -15,7 +15,7 @@
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
 #include <boost/corosio/io/io_object.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/results.hpp>
 #include <boost/capy/error.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
@@ -428,8 +428,8 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE waiter_node
     /// The timer service that completes this waiter.
     timer_service* svc_ = nullptr;
 
-    /// The continuation that resumes the coroutine.
-    capy::continuation cont_;
+    /// The coroutine chain handle that resumes the coroutine.
+    capy::coro_chain cont_;
 
     /// The executor the coroutine resumes on.
     capy::executor_ref d_;
@@ -488,10 +488,9 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE waiter_node
     */
     void bind(std::coroutine_handle<> h, capy::await_context const& env) noexcept
     {
-        cont_.h     = h;
-        cont_.owner = env.owner;
-        d_          = env.executor;
-        token_  = &env.stop_token;
+        cont_  = env.park(h);
+        d_     = env.executor;
+        token_ = &env.stop_token;
     }
 
     /** Arm the stop callback.
@@ -561,7 +560,7 @@ struct wait_awaitable
         if (impl.already_expired())
         {
             w_.ec_ = {};
-            w_.d_.post(w_.cont_);
+            w_.d_.post(std::move(w_.cont_));
             return std::noop_coroutine();
         }
 

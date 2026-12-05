@@ -20,7 +20,7 @@
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 
 #include <coroutine>
@@ -46,8 +46,8 @@ enum
 
 struct signal_op : scheduler_op
 {
-    /// The awaitable's continuation; see coro_op::cont.
-    capy::continuation* cont = nullptr;
+    /// The awaitable's coroutine chain; see coro_op::cont.
+    capy::coro_chain cont;
     capy::executor_ref d;
     /// Holds the owning set while this op sits in the scheduler queue.
     detail::object_ref keep;
@@ -152,7 +152,7 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         std::stop_token,
         std::error_code*,

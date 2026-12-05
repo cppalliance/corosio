@@ -399,7 +399,7 @@ win_udp_socket::remote_endpoint() const noexcept
 
 inline std::coroutine_handle<>
 win_udp_socket::send_to(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     endpoint dest,
@@ -413,7 +413,7 @@ win_udp_socket::send_to(
 
     auto& op = wr_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -463,7 +463,7 @@ win_udp_socket::send_to(
 
 inline std::coroutine_handle<>
 win_udp_socket::recv_from(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     endpoint* source,
@@ -477,7 +477,7 @@ win_udp_socket::recv_from(
 
     auto& op = rd_;
     op.reset();
-    op.cont       = &cont;
+    op.cont       = std::move(cont);
     op.ex         = d;
     op.ec_out     = ec;
     op.bytes_out  = bytes_out;
@@ -537,7 +537,7 @@ win_udp_socket::recv_from(
 // UDP connect is synchronous on Windows
 inline std::coroutine_handle<>
 win_udp_socket::connect(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     endpoint ep,
     std::stop_token token,
@@ -547,7 +547,7 @@ win_udp_socket::connect(
 
     auto& op = conn_;
     op.reset();
-    op.cont            = &cont;
+    op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
     op.target_endpoint = ep;
@@ -571,7 +571,7 @@ win_udp_socket::connect(
 
 inline std::coroutine_handle<>
 win_udp_socket::send(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     int flags,
@@ -583,7 +583,7 @@ win_udp_socket::send(
 
     auto& op = send_wr_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -627,7 +627,7 @@ win_udp_socket::send(
 
 inline std::coroutine_handle<>
 win_udp_socket::recv(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     int flags,
@@ -639,7 +639,7 @@ win_udp_socket::recv(
 
     auto& op = recv_rd_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -691,7 +691,7 @@ win_udp_socket::recv(
 
 inline std::coroutine_handle<>
 win_udp_socket::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     wait_type w,
     std::stop_token token,
@@ -701,7 +701,7 @@ win_udp_socket::wait(
 
     auto& op = wt_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = nullptr;

@@ -15,7 +15,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/platform.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/capy/ex/frame_allocator.hpp>
 
@@ -407,7 +407,7 @@ public:
         coroutine suspended in an operation of this context, or posted to
         it and not yet resumed, is abandoned. Its chain is unwound from
         the top, on the executor of the chain's owner (see
-        `capy::abandon`). The precondition below makes that executor this
+        `capy::coro_chain`). The precondition below makes that executor this
         context's, so the unwind runs during this destruction.
 
         @pre No thread is executing a run variant.
@@ -776,13 +776,13 @@ public:
         ctx_->sched_->work_finished();
     }
 
-    /** Dispatch a continuation.
+    /** Dispatch a coroutine chain.
 
         Returns a handle for symmetric transfer. If called from
-        within `run()`, returns `c.h`. Otherwise posts `c` for
+        within `run()`, returns `c.release_handle()`. Otherwise posts `c` for
         later execution and returns `std::noop_coroutine()`.
 
-        @param c The continuation to dispatch.
+        @param c The coroutine chain to dispatch.
 
         @return A handle for symmetric transfer or `std::noop_coroutine()`.
 
@@ -790,41 +790,41 @@ public:
             concurrently with, or after, the context's destruction is
             undefined behavior.
     */
-    std::coroutine_handle<> dispatch(capy::continuation& c) const
+    std::coroutine_handle<> dispatch(capy::coro_chain&& c) const
     {
         if (running_in_this_thread())
-            return c.h;
-        post(c);
+            return c.release_handle();
+        post(std::move(c));
         return std::noop_coroutine();
     }
 
-    /** Post a continuation for deferred execution.
+    /** Post a coroutine chain for deferred execution.
 
         Enqueues `c` directly on the scheduler's ready queue.
         No heap allocation occurs.
 
-        @param c The continuation to enqueue.
+        @param c The coroutine chain to enqueue.
 
         @pre The associated context must outlive this call. Posting
             concurrently with, or after, the context's destruction is
             undefined behavior.
     */
-    void post(capy::continuation& c) const
+    void post(capy::coro_chain&& c) const
     {
-        ctx_->sched_->post(c);
+        ctx_->sched_->post(std::move(c));
     }
 
     /** Post a bare coroutine handle for deferred execution.
 
         Heap-allocates a `scheduler_op` to wrap the handle. A caller
-        that already owns a `capy::continuation` can post it directly
-        via the `post(capy::continuation&)` overload to avoid the
+        that owns a `capy::coro_chain` can post it directly
+        via the `post(capy::coro_chain&&)` overload to avoid the
         allocation.
 
         A handle still queued when the context is torn down is
         destroyed alone, since it carries no owner to unwind its chain
         from. Post a coroutine that another frame awaits through the
-        `post(capy::continuation&)` overload, with its owner set.
+        `post(capy::coro_chain&&)` overload.
 
         @param h The coroutine handle to post.
 

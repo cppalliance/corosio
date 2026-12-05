@@ -70,10 +70,10 @@ class native_signal_set : public signal_set
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().wait(
-                cont, ex, this->token_, &this->ec_, &this->value_);
+                std::move(cont), ex, this->token_, &this->ec_, &this->value_);
         }
     };
 

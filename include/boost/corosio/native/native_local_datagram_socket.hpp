@@ -101,11 +101,11 @@ class native_local_datagram_socket : public local_datagram_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().send_to(
-                cont, ex, buffers_, dest_, flags_, this->token_, &this->ec_,
-                &this->bytes_);
+                std::move(cont), ex, buffers_, dest_, flags_, this->token_,
+                &this->ec_, &this->bytes_);
         }
     };
 
@@ -132,11 +132,11 @@ class native_local_datagram_socket : public local_datagram_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().recv_from(
-                cont, ex, buffers_, &source_, flags_, this->token_, &this->ec_,
-                &this->bytes_);
+                std::move(cont), ex, buffers_, &source_, flags_, this->token_,
+                &this->ec_, &this->bytes_);
         }
     };
 
@@ -153,10 +153,10 @@ class native_local_datagram_socket : public local_datagram_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().wait(
-                cont, ex, w_, this->token_, &this->ec_);
+                std::move(cont), ex, w_, this->token_, &this->ec_);
         }
     };
 
@@ -175,10 +175,10 @@ class native_local_datagram_socket : public local_datagram_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().connect(
-                cont, ex, endpoint_, this->token_, &this->ec_);
+                std::move(cont), ex, endpoint_, this->token_, &this->ec_);
         }
     };
 
@@ -201,10 +201,10 @@ class native_local_datagram_socket : public local_datagram_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().send(
-                cont, ex, buffers_, flags_, this->token_, &this->ec_,
+                std::move(cont), ex, buffers_, flags_, this->token_, &this->ec_,
                 &this->bytes_);
         }
     };
@@ -228,10 +228,10 @@ class native_local_datagram_socket : public local_datagram_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().recv(
-                cont, ex, buffers_, flags_, this->token_, &this->ec_,
+                std::move(cont), ex, buffers_, flags_, this->token_, &this->ec_,
                 &this->bytes_);
         }
     };

@@ -29,6 +29,15 @@ macro(corosio_resolve_deps)
         set(CMAKE_FOLDER _deps)
         add_subdirectory(../.. ${CMAKE_CURRENT_BINARY_DIR}/deps/boost EXCLUDE_FROM_ALL)
         unset(CMAKE_FOLDER)
+    elseif(BOOST_COROSIO_IS_ROOT AND NOT TARGET Boost::capy
+            AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../capy/CMakeLists.txt")
+        set(BOOST_CAPY_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(BOOST_CAPY_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(BOOST_CAPY_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+        set(CMAKE_FOLDER _deps)
+        add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../capy"
+            "${CMAKE_CURRENT_BINARY_DIR}/_deps/capy" EXCLUDE_FROM_ALL)
+        unset(CMAKE_FOLDER)
     endif()
 
     find_package(Threads REQUIRED)

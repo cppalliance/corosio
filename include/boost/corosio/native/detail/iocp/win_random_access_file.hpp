@@ -82,7 +82,7 @@ public:
 
     std::coroutine_handle<> read_some_at(
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         buffer_param buf,
         std::stop_token token,
@@ -91,7 +91,7 @@ public:
 
     std::coroutine_handle<> write_some_at(
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         buffer_param buf,
         std::stop_token token,

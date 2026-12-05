@@ -114,7 +114,7 @@ public:
     // -- io_stream::implementation --
 
     std::coroutine_handle<> read_some(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token,
@@ -122,7 +122,7 @@ public:
         std::size_t*) override;
 
     std::coroutine_handle<> write_some(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token,
@@ -277,7 +277,7 @@ public:
 
 inline std::coroutine_handle<>
 uring_stream_file::read_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     buffer_param buffers,
     std::stop_token token,
@@ -285,7 +285,7 @@ uring_stream_file::read_some(
     std::size_t* bytes)
 {
     rd_.prepare(
-        cont, ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
+        std::move(cont), ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
         detail::object_ref(this), buffers, token);
     sched_->work_started();
 
@@ -312,7 +312,7 @@ uring_stream_file::read_some(
 
 inline std::coroutine_handle<>
 uring_stream_file::write_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     buffer_param buffers,
     std::stop_token token,
@@ -320,7 +320,7 @@ uring_stream_file::write_some(
     std::size_t* bytes)
 {
     wr_.prepare(
-        cont, ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
+        std::move(cont), ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
         detail::object_ref(this), buffers, token);
     sched_->work_started();
 

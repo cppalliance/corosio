@@ -16,7 +16,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/random_access_file_service.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/detail/object_pool.hpp>
@@ -182,27 +182,29 @@ win_random_access_file::reuse() noexcept
 inline std::coroutine_handle<>
 win_random_access_file::read_some_at(
     std::uint64_t offset,
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param buf,
     std::stop_token token,
     std::error_code* ec,
     std::size_t* bytes)
 {
-    return internal_.read_some_at(offset, cont, d, buf, token, ec, bytes);
+    return internal_.read_some_at(
+        offset, std::move(cont), d, buf, token, ec, bytes);
 }
 
 inline std::coroutine_handle<>
 win_random_access_file::write_some_at(
     std::uint64_t offset,
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param buf,
     std::stop_token token,
     std::error_code* ec,
     std::size_t* bytes)
 {
-    return internal_.write_some_at(offset, cont, d, buf, token, ec, bytes);
+    return internal_.write_some_at(
+        offset, std::move(cont), d, buf, token, ec, bytes);
 }
 
 inline native_handle_type

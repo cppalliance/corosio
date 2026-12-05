@@ -18,14 +18,15 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/capy/task.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/concept/execution_context.hpp>
 #include <boost/capy/concept/executor.hpp>
 #include <boost/capy/ex/any_executor.hpp>
-#include <boost/capy/ex/abandon.hpp>
 #include <boost/capy/ex/frame_allocator.hpp>
 #include <boost/capy/ex/await_context.hpp>
 #include <boost/capy/ex/context_awaitable_promise_base.hpp>
 #include <boost/capy/ex/recycling_memory_resource.hpp>
+#include <boost/capy/ex/root_promise_base.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/ex/work_guard.hpp>
 
@@ -107,7 +108,7 @@ private:
     struct waiter
     {
         waiter* next;
-        capy::continuation cont;
+        capy::coro_chain cont;
         worker_base* w;
     };
 
@@ -209,7 +210,7 @@ private:
                 }
             }
             if (wake)
-                ex.post(wake->cont);
+                ex.post(std::move(wake->cont));
         }
 
         /// Drop one hold on @p w, returning it to the pool with the last.
@@ -232,7 +233,7 @@ private:
             while (list)
             {
                 auto* next = list->next;
-                ex.post(list->cont);
+                ex.post(std::move(list->cont));
                 list = next;
             }
         }
@@ -298,27 +299,21 @@ private:
         // allocator, so a warmed per-connection launch does not hit the
         // global allocator, and hands env_ to each awaited operation.
         struct promise_type
-            : capy::context_awaitable_promise_base<promise_type>
+            : capy::root_promise_base<promise_type>
         {
             Ex ex; // Executor stored directly in frame (outlives child tasks)
-            // Owns the connection's chain: abandoning it resumes, or has
-            // the executor destroy, this frame to unwind the task.
-            capy::chain_owner owner_;
-            capy::await_context env_;
-            /// Embedded post node: the start posts this instead of the
-            /// bare handle, which would heap-allocate a wrapper op.
-            capy::continuation cont_;
 
             // For regular coroutines: first arg is executor, second is stop token
             template<class E, class S, class... Args>
                 requires capy::Executor<std::decay_t<E>>
             promise_type(E e, S s, Args&&...)
                 : ex(std::move(e))
-                , env_{
-                      capy::executor_ref(ex), std::move(s),
-                      capy::get_current_frame_allocator(), &owner_}
             {
-                this->set_environment(&env_);
+                auto self =
+                    std::coroutine_handle<promise_type>::from_promise(*this);
+                this->bind_chain(
+                    self, capy::executor_ref(ex), std::move(s),
+                    capy::get_current_frame_allocator());
             }
 
             // For lambda coroutines: first arg is closure, second is executor, third is stop token
@@ -327,11 +322,12 @@ private:
                          capy::Executor<std::decay_t<E>>)
             promise_type(Closure&&, E e, S s, Args&&...)
                 : ex(std::move(e))
-                , env_{
-                      capy::executor_ref(ex), std::move(s),
-                      capy::get_current_frame_allocator(), &owner_}
             {
-                this->set_environment(&env_);
+                auto self =
+                    std::coroutine_handle<promise_type>::from_promise(*this);
+                this->bind_chain(
+                    self, capy::executor_ref(ex), std::move(s),
+                    capy::get_current_frame_allocator());
             }
 
             launch_wrapper get_return_object() noexcept
@@ -440,13 +436,13 @@ private:
             auto s = std::move(in);
             // Resumed with the task unfinished: the chain was abandoned,
             // and leaving destroys the task, which unwinds it.
-            if (!co_await capy::abandonable(s.t))
+            if (!co_await std::move(s.t))
                 co_return;
             // The connection's work ends with its task: the hop below is
             // the server's, and its context may no longer be running.
             s.work.reset();
             // The hold returns the worker from the server's executor.
-            co_await hop_awaitable{s.hold.server(), true};
+            std::ignore = co_await hop_awaitable{s.hold.server(), true};
         }
     };
 
@@ -455,7 +451,6 @@ private:
     {
         state& st_;
         bool root_;
-        capy::continuation cont_;
 
     public:
         // `root` is true when the awaiting coroutine is its chain's root.
@@ -474,13 +469,12 @@ private:
         await_suspend(
             std::coroutine_handle<> h, capy::await_context const* env) noexcept
         {
-            cont_.h = h;
             // A root has no owner: the launcher's would unwind it on the
             // session's executor, which may already be gone. Given up
             // here, it is destroyed in place.
-            if (!root_)
-                cont_.owner = env->owner;
-            return st_.ex.dispatch(cont_);
+            if (root_)
+                env->chain->bind_root(h);
+            return st_.ex.dispatch(env->park(h));
         }
 
         void await_resume() noexcept {}
@@ -513,11 +507,10 @@ private:
                 wait_.w = w;
                 return false;
             }
-            wait_.cont.h     = h;
-            wait_.cont.owner = env->owner;
-            wait_.w          = nullptr;
-            wait_.next   = st_.waiters;
-            st_.waiters  = &wait_;
+            wait_.cont  = env->park(h);
+            wait_.w     = nullptr;
+            wait_.next  = st_.waiters;
+            st_.waiters = &wait_;
             return true;
         }
 
@@ -736,16 +729,23 @@ public:
 
             // Executor and stop token stored in promise via
             // constructor. Post through the frame-embedded
-            // continuation — posting the bare handle would allocate a
+            // chain_state — posting the bare handle would allocate a
             // wrapper op. The frame stays suspended until the
             // executor resumes it, so the node outlives the queue.
             auto h = wrapper.h;
-            h.promise().owner_.bind(h, h.promise().ex);
-            h.promise().cont_.h = h;
+            auto c = h.promise().environment()->park(h);
             // Released only once posted: a post that throws leaves the
             // frame to the wrapper, which destroys it and with it the
             // hold, the work, and the task.
-            ex.post(h.promise().cont_);
+            try
+            {
+                ex.post(std::move(c));
+            }
+            catch (...)
+            {
+                std::ignore = c.release_handle();
+                throw;
+            }
             wrapper.h = nullptr;
         }
     };

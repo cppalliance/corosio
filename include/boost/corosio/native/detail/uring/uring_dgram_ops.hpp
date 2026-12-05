@@ -63,7 +63,7 @@ struct uring_dgram_send_op : uring_op
         `dest_addr_storage` with the destination address.
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         std::size_t* bytes,
@@ -77,7 +77,7 @@ struct uring_dgram_send_op : uring_op
         int flags,
         std::stop_token const& token) noexcept
     {
-        cont        = &awaiting;
+        cont        = std::move(awaiting);
         ex          = executor;
         ec_out      = ec;
         bytes_out   = bytes;
@@ -116,7 +116,7 @@ struct uring_dgram_send_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_dgram_send_op*>(base);
         self->res       = res;
@@ -201,7 +201,7 @@ struct uring_dgram_recv_op : uring_op
         otherwise block forever.
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         std::size_t* bytes,
@@ -215,7 +215,7 @@ struct uring_dgram_recv_op : uring_op
         int flags,
         std::stop_token const& token) noexcept
     {
-        cont        = &awaiting;
+        cont        = std::move(awaiting);
         ex          = executor;
         ec_out      = ec;
         bytes_out   = bytes;
@@ -268,7 +268,7 @@ struct uring_dgram_recv_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_dgram_recv_op*>(base);
         self->res       = res;

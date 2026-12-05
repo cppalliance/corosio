@@ -21,8 +21,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_pool.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
-#include <boost/capy/continuation.hpp>
-#include <boost/capy/ex/abandon.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_scheduler.hpp>
@@ -345,9 +344,8 @@ signal_op::do_complete(
     {
         // The held reference outlives the destroy: the coroutine may
         // own the set this op is embedded in.
-        auto* dc = std::exchange(op->cont, nullptr);
-        if (dc && dc->h)
-            capy::abandon(*dc);
+        auto dc = std::move(op->cont);
+        dc.reset();
         return;
     }
 
@@ -358,7 +356,7 @@ signal_op::do_complete(
 
     auto* service = op->svc;
     op->svc       = nullptr;
-    auto* c       = op->cont;
+    auto c        = std::move(op->cont);
     auto ex       = op->d;
 
     // A handler that throws has still consumed the service's work.
@@ -372,7 +370,7 @@ signal_op::do_complete(
         }
     } on_exit{service};
 
-    dispatch_coro(ex, *c).resume();
+    dispatch_coro(ex, std::move(c)).resume();
 }
 
 //
@@ -383,13 +381,13 @@ inline win_signal::win_signal(win_signals& svc) noexcept : svc_(svc) {}
 
 inline std::coroutine_handle<>
 win_signal::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     std::stop_token token,
     std::error_code* ec,
     int* signal_out)
 {
-    pending_op_.cont          = &cont;
+    pending_op_.cont          = std::move(cont);
     pending_op_.d             = d;
     pending_op_.ec_out        = ec;
     pending_op_.signal_out    = signal_out;
@@ -412,7 +410,7 @@ win_signal::wait(
             *signal_out = 0;
         // Posted, never resumed inline: this is the caller's own
         // suspend, and a loop of such waits would nest frames.
-        d.post(*pending_op_.cont);
+        d.post(std::move(pending_op_.cont));
         return std::noop_coroutine();
     }
 
@@ -481,7 +479,7 @@ win_signals::shutdown()
     // ~win_signal destroys an armed stop_cb_ whose ~stop_callback
     // waits on a token_canceller that takes mutex_.
     std::vector<win_signal*> doomed;
-    std::vector<capy::continuation> parked;
+    capy::chain_queue parked;
 
     {
         signal_detail::signal_state* state = signal_detail::get_signal_state();
@@ -500,11 +498,7 @@ win_signals::shutdown()
             // drop: its unwind can destroy the set, which takes them.
             if (std::exchange(impl->waiting_, false))
             {
-                if (auto* c = std::exchange(impl->pending_op_.cont, nullptr))
-                {
-                    if (c->h)
-                        parked.push_back(*c);
-                }
+                parked.push(std::move(impl->pending_op_.cont));
             }
 
             while (auto* reg = impl->signals_)
@@ -536,8 +530,7 @@ win_signals::shutdown()
             registrations_[i] = nullptr;
     }
 
-    for (auto& c : parked)
-        capy::abandon(c);
+    parked.clear();
 
     for (auto* impl : doomed)
         release(impl);
@@ -727,7 +720,7 @@ win_signals::cancel_wait(win_signal& impl) noexcept
             *op->ec_out = make_error_code(capy::error::canceled);
         if (op->signal_out)
             *op->signal_out = 0;
-        op->d.post(*op->cont);
+        op->d.post(std::move(op->cont));
         sched_.work_finished();
         sched_.cancel_posting_end();
     }
@@ -759,7 +752,7 @@ win_signals::cancel_wait_token(win_signal& impl) noexcept
             *op->ec_out = make_error_code(capy::error::canceled);
         if (op->signal_out)
             *op->signal_out = 0;
-        op->d.post(*op->cont);
+        op->d.post(std::move(op->cont));
         sched_.work_finished();
         sched_.cancel_posting_end();
     }
@@ -834,7 +827,7 @@ win_signals::start_wait(win_signal& impl, signal_op* op)
     // Posted outside the lock: this runs inside the caller's own
     // suspend, so resuming it here would nest frames.
     if (was_cancelled)
-        op->d.post(*op->cont);
+        op->d.post(std::move(op->cont));
 }
 
 inline void

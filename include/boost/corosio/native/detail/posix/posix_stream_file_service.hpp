@@ -157,7 +157,7 @@ private:
 
 inline std::coroutine_handle<>
 posix_stream_file::read_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     buffer_param param,
     std::stop_token token,
@@ -173,7 +173,7 @@ posix_stream_file::read_some(
     {
         *ec        = make_error_code(std::errc::bad_file_descriptor);
         *bytes_out = 0;
-        return dispatch_coro(ex, cont);
+        return dispatch_coro(ex, std::move(cont));
     }
 
     capy::mutable_buffer bufs[max_buffers];
@@ -183,7 +183,7 @@ posix_stream_file::read_some(
     {
         *ec        = {};
         *bytes_out = 0;
-        return dispatch_coro(ex, cont);
+        return dispatch_coro(ex, std::move(cont));
     }
 
     for (int i = 0; i < op.iovec_count; ++i)
@@ -192,7 +192,7 @@ posix_stream_file::read_some(
         op.iovecs[i].iov_len  = bufs[i].size();
     }
 
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = ex;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -220,7 +220,7 @@ posix_stream_file::read_some(
         svc_.work_finished();
         *ec        = pec;
         *bytes_out = 0;
-        return dispatch_coro(ex, cont);
+        return dispatch_coro(ex, std::move(op.cont));
     }
     return std::noop_coroutine();
 }
@@ -282,7 +282,7 @@ posix_stream_file::do_read_work(pool_work_item* w) noexcept
 
 inline std::coroutine_handle<>
 posix_stream_file::write_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     buffer_param param,
     std::stop_token token,
@@ -298,7 +298,7 @@ posix_stream_file::write_some(
     {
         *ec        = make_error_code(std::errc::bad_file_descriptor);
         *bytes_out = 0;
-        return dispatch_coro(ex, cont);
+        return dispatch_coro(ex, std::move(cont));
     }
 
     capy::mutable_buffer bufs[max_buffers];
@@ -308,7 +308,7 @@ posix_stream_file::write_some(
     {
         *ec        = {};
         *bytes_out = 0;
-        return dispatch_coro(ex, cont);
+        return dispatch_coro(ex, std::move(cont));
     }
 
     for (int i = 0; i < op.iovec_count; ++i)
@@ -317,7 +317,7 @@ posix_stream_file::write_some(
         op.iovecs[i].iov_len  = bufs[i].size();
     }
 
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = ex;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -345,7 +345,7 @@ posix_stream_file::write_some(
         svc_.work_finished();
         *ec        = pec;
         *bytes_out = 0;
-        return dispatch_coro(ex, cont);
+        return dispatch_coro(ex, std::move(op.cont));
     }
     return std::noop_coroutine();
 }

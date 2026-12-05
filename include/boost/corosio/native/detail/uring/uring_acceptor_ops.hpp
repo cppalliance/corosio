@@ -107,7 +107,11 @@ struct uring_multi_accept_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(
+        uring_op* base,
+        int res,
+        unsigned flags,
+        capy::work_queue& local) noexcept
     {
         auto* self = static_cast<uring_multi_accept_op*>(base);
         bool more  = (flags & IORING_CQE_F_MORE) != 0;
@@ -186,7 +190,7 @@ struct uring_accept_op : uring_op
 
     // LCOV_EXCL_START: never receives a CQE; present for vtable
     // completeness.
-    static void do_cqe(uring_op*, int, unsigned, ready_queue&) noexcept {}
+    static void do_cqe(uring_op*, int, unsigned, capy::work_queue&) noexcept {}
     // LCOV_EXCL_STOP
 
     static void do_handler(
@@ -219,7 +223,9 @@ struct uring_accept_op : uring_op
                 *self->ec_out = was_cancelled
                     ? std::error_code(capy::error::canceled)
                     : make_err(self->err);
-            auto next = dispatch_coro(self->ex, *self->cont);
+            auto c    = std::move(self->cont);
+            auto ex   = self->ex;
+            auto next = dispatch_coro(ex, std::move(c));
             self->dispose(self);
             next.resume();
             return;
@@ -239,7 +245,9 @@ struct uring_accept_op : uring_op
         if (self->ec_out)
             *self->ec_out = {};
 
-        auto next = dispatch_coro(self->ex, *self->cont);
+        auto c    = std::move(self->cont);
+        auto ex   = self->ex;
+        auto next = dispatch_coro(ex, std::move(c));
         self->dispose(self);
         next.resume();
     }

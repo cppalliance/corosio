@@ -18,7 +18,7 @@
 #include <boost/corosio/native/detail/reactor/reactor_basic_socket.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_descriptor_state.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/buffers.hpp>
 
 #include <coroutine>
@@ -119,45 +119,47 @@ public:
     // --- Virtual method overrides (satisfy ImplBase pure virtuals) ---
 
     std::coroutine_handle<> connect(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         Endpoint ep,
         std::stop_token token,
         std::error_code* ec) override
     {
-        return do_connect(cont, ex, ep, token, ec);
+        return do_connect(std::move(cont), ex, ep, token, ec);
     }
 
     std::coroutine_handle<> read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
         std::error_code* ec,
         std::size_t* bytes_out) override
     {
-        return do_read_some(cont, ex, param, token, ec, bytes_out);
+        return do_read_some(
+            std::move(cont), ex, param, token, ec, bytes_out);
     }
 
     std::coroutine_handle<> write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
         std::error_code* ec,
         std::size_t* bytes_out) override
     {
-        return do_write_some(cont, ex, param, token, ec, bytes_out);
+        return do_write_some(
+            std::move(cont), ex, param, token, ec, bytes_out);
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token token,
         std::error_code* ec) override
     {
-        return do_wait(cont, ex, w, token, ec);
+        return do_wait(std::move(cont), ex, w, token, ec);
     }
 
     std::error_code shutdown(corosio::shutdown_type what) noexcept override
@@ -218,7 +220,7 @@ public:
         On EINPROGRESS, registers with the reactor.
     */
     std::coroutine_handle<> do_connect(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         Endpoint const&,
         std::stop_token const&,
@@ -231,7 +233,7 @@ public:
         On EAGAIN, registers with the reactor.
     */
     std::coroutine_handle<> do_read_some(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token const&,
@@ -245,7 +247,7 @@ public:
         posts through queue. On EAGAIN, registers with the reactor.
     */
     std::coroutine_handle<> do_write_some(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token const&,
@@ -262,7 +264,7 @@ public:
         completes only while a non-blocking write can make progress.
     */
     std::coroutine_handle<> do_wait(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         wait_type,
         std::stop_token const&,
@@ -388,7 +390,7 @@ reactor_stream_socket<
     ImplBase,
     Endpoint>::
     do_connect(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         Endpoint const& ep,
         std::stop_token const& token,
@@ -418,11 +420,11 @@ reactor_stream_socket<
         int err = (result < 0) ? errno : 0;
         if (this->svc_.scheduler().try_consume_inline_budget())
         {
-            *ec       = err ? make_err(err) : std::error_code{};
-            return dispatch_coro(ex, cont);
+            *ec = err ? make_err(err) : std::error_code{};
+            return dispatch_coro(ex, std::move(cont));
         }
         op.reset();
-        op.cont            = &cont;
+        op.cont            = std::move(cont);
         op.ex              = ex;
         op.ec_out          = ec;
         op.fd              = this->fd_;
@@ -436,7 +438,7 @@ reactor_stream_socket<
 
     // EINPROGRESS — register with reactor
     op.reset();
-    op.cont            = &cont;
+    op.cont            = std::move(cont);
     op.ex              = ex;
     op.ec_out          = ec;
     op.fd              = this->fd_;
@@ -471,7 +473,7 @@ reactor_stream_socket<
     ImplBase,
     Endpoint>::
     do_read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token const& token,
@@ -485,7 +487,7 @@ reactor_stream_socket<
     // touching the kernel or the unregistered descriptor state.
     if (this->fd_ < 0)
     {
-        op.cont      = &cont;
+        op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
         op.bytes_out = bytes_out;
@@ -502,7 +504,7 @@ reactor_stream_socket<
     if (op.iovec_count == 0 || (op.iovec_count == 1 && bufs[0].size() == 0))
     {
         op.empty_buffer_read = true;
-        op.cont              = &cont;
+        op.cont              = std::move(cont);
         op.ex                = ex;
         op.ec_out            = ec;
         op.bytes_out         = bytes_out;
@@ -553,9 +555,9 @@ reactor_stream_socket<
             else
                 *ec = {};
             *bytes_out = bytes;
-            return dispatch_coro(ex, cont);
+            return dispatch_coro(ex, std::move(cont));
         }
-        op.cont      = &cont;
+        op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
         op.bytes_out = bytes_out;
@@ -567,7 +569,7 @@ reactor_stream_socket<
     }
 
     // EAGAIN — register with reactor
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = ex;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -602,7 +604,7 @@ reactor_stream_socket<
     ImplBase,
     Endpoint>::
     do_write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token const& token,
@@ -616,7 +618,7 @@ reactor_stream_socket<
     // touching the kernel or the unregistered descriptor state.
     if (this->fd_ < 0)
     {
-        op.cont      = &cont;
+        op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
         op.bytes_out = bytes_out;
@@ -633,7 +635,7 @@ reactor_stream_socket<
 
     if (op.iovec_count == 0 || (op.iovec_count == 1 && bufs[0].size() == 0))
     {
-        op.cont      = &cont;
+        op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
         op.bytes_out = bytes_out;
@@ -673,9 +675,9 @@ reactor_stream_socket<
         {
             *ec        = err ? make_err(err) : std::error_code{};
             *bytes_out = bytes;
-            return dispatch_coro(ex, cont);
+            return dispatch_coro(ex, std::move(cont));
         }
-        op.cont      = &cont;
+        op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
         op.bytes_out = bytes_out;
@@ -687,7 +689,7 @@ reactor_stream_socket<
     }
 
     // EAGAIN — register with reactor
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = ex;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -722,7 +724,7 @@ reactor_stream_socket<
     ImplBase,
     Endpoint>::
     do_wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token const& token,
@@ -763,12 +765,12 @@ reactor_stream_socket<
     {
         if (this->svc_.scheduler().try_consume_inline_budget())
         {
-            *ec       = perr ? make_err(perr) : std::error_code{};
-            return dispatch_coro(ex, cont);
+            *ec = perr ? make_err(perr) : std::error_code{};
+            return dispatch_coro(ex, std::move(cont));
         }
         op.reset();
         op.wait_event = event;
-        op.cont       = &cont;
+        op.cont       = std::move(cont);
         op.ex         = ex;
         op.ec_out     = ec;
         op.fd         = this->fd_;
@@ -781,7 +783,7 @@ reactor_stream_socket<
 
     op.reset();
     op.wait_event = event;
-    op.cont       = &cont;
+    op.cont       = std::move(cont);
     op.ex         = ex;
     op.ec_out     = ec;
     op.fd         = this->fd_;

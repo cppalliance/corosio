@@ -23,15 +23,14 @@
 #include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/except.hpp>
-#include <boost/corosio/detail/ready_queue.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
 #include <boost/corosio/detail/timer_service.hpp>
 #include <boost/corosio/native/detail/uring/uring_op.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
 #include <boost/corosio/native/detail/posix/posix_signal_service.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
-#include <boost/capy/ex/abandon.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -137,7 +136,7 @@ public:
 
     void post(std::coroutine_handle<>) const override;
     void post(scheduler_op*) const override;
-    void post(capy::continuation&) const override;
+    void post(capy::coro_chain&&) const override;
 
     bool running_in_this_thread() const noexcept override;
     void stop() override;
@@ -492,7 +491,7 @@ private:
     mutable mutex_type dispatch_mutex_{true};
     mutable mutex_type ring_mutex_{true};
     mutable event_type cond_{true};
-    mutable ready_queue completed_ops_;
+    mutable capy::work_queue completed_ops_;
     // outstanding_work_ and uring_inflight_ are both atomic
     // counters updated at high frequency on different paths:
     //   - outstanding_work_ : every work_started / work_finished call,
@@ -857,24 +856,16 @@ uring_scheduler::shutdown()
 inline void
 uring_scheduler::destroy_queued(lock_type& lock) noexcept
 {
-    while (auto e = completed_ops_.pop())
+    while (auto item = completed_ops_.pop())
     {
-        if (ready_is_continuation(e))
+        if (item.target() == &task_op_)
         {
-            lock.unlock();
-            if (auto* c = ready_as_cont(e); c->h)
-                capy::abandon(*c);
-            lock.lock();
+            std::ignore = item.release();
+            continue;
         }
-        else
-        {
-            auto* op = ready_as_op(e);
-            if (op == &task_op_)
-                continue;
-            lock.unlock();
-            op->destroy();
-            lock.lock();
-        }
+        lock.unlock();
+        item.reset();
+        lock.lock();
     }
 }
 
@@ -1071,13 +1062,13 @@ uring_scheduler::post(scheduler_op* op) const
 }
 
 inline void
-uring_scheduler::post(capy::continuation& c) const
+uring_scheduler::post(capy::coro_chain&& c) const
 {
     lazy_init_ring();
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
     {
         lock_type lock(dispatch_mutex_);
-        completed_ops_.push(c);
+        completed_ops_.push(std::move(c));
         wake_one_locked();
     }
 }
@@ -1287,10 +1278,11 @@ uring_scheduler::do_one(long timeout_us)
         if (stopped_.load(std::memory_order_acquire))
             return 0;
 
-        auto const e = completed_ops_.pop();
+        auto item = completed_ops_.pop();
 
-        if (e && !ready_is_continuation(e) && ready_as_op(e) == &task_op_)
+        if (item.target() == &task_op_)
         {
+            std::ignore             = item.release();
             bool const more_handlers = !completed_ops_.empty();
 
             if (!more_handlers &&
@@ -1342,7 +1334,7 @@ uring_scheduler::do_one(long timeout_us)
             continue;
         }
 
-        if (e)
+        if (item)
         {
             // Hand off any remaining queued work to a follower so we
             // dispatch in parallel.
@@ -1360,10 +1352,7 @@ uring_scheduler::do_one(long timeout_us)
                     self->work_finished();
                 }
             } on_exit{this};
-            if (ready_is_continuation(e))
-                ready_as_cont(e)->h.resume();
-            else
-                (*ready_as_op(e))();
+            item.resume();
             return 1;
         }
 
@@ -1511,7 +1500,7 @@ uring_scheduler::process_completions()
 
     // Collect completed I/O ops locally; splice into completed_ops_
     // after the loop so do_one dispatches them one at a time.
-    ready_queue local_ops;
+    capy::work_queue local_ops;
 
     std::int64_t inflight_dec = 0;
     io_uring_for_each_cqe(&ring_, head, cqe)
@@ -1798,7 +1787,7 @@ uring_scheduler::neutralize_pending_locked(int fd) noexcept
     unsigned const from =
         sqpoll ? sq.sqe_head : __atomic_load_n(sq.khead, __ATOMIC_ACQUIRE);
 
-    ready_queue local_ops;
+    capy::work_queue local_ops;
     for (unsigned i = from; i != sq.sqe_tail; ++i)
     {
         auto* sqe = &sq.sqes[i & sq.ring_mask];

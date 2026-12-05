@@ -80,11 +80,11 @@ class native_win_random_access_handle : public win_random_access_handle
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().read_some_at(
-                offset_, cont, ex, buffers_, this->token_, &this->ec_,
-                &this->bytes_);
+                offset_, std::move(cont), ex, buffers_, this->token_,
+                &this->ec_, &this->bytes_);
         }
     };
 
@@ -107,11 +107,11 @@ class native_win_random_access_handle : public win_random_access_handle
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().write_some_at(
-                offset_, cont, ex, buffers_, this->token_, &this->ec_,
-                &this->bytes_);
+                offset_, std::move(cont), ex, buffers_, this->token_,
+                &this->ec_, &this->bytes_);
         }
     };
 

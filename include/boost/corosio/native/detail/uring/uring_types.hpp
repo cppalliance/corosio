@@ -140,7 +140,7 @@ public:
     // ----------------------------------------------------------------
 
     std::coroutine_handle<> read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buffers,
         std::stop_token token,
@@ -185,10 +185,10 @@ public:
                     err ? make_err(err) : std::error_code{},
                     /*is_read=*/true, n < 0 ? 0u : static_cast<std::size_t>(n),
                     empty_buf);
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             rd_.prepare(
-                cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this),
+                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
                 &spec_, buffers, token);
             if (stop_now)
                 rd_.cancelled.store(true, std::memory_order_release);
@@ -203,7 +203,7 @@ public:
         }
 
         rd_.prepare(
-            cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
+            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
             buffers, token);
         sched_->work_started();
         if (rd_.cancelled.load(std::memory_order_acquire))
@@ -217,7 +217,7 @@ public:
     }
 
     std::coroutine_handle<> write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buffers,
         std::stop_token token,
@@ -259,10 +259,10 @@ public:
                     err ? make_err(err) : std::error_code{},
                     /*is_read=*/false, n < 0 ? 0u : static_cast<std::size_t>(n),
                     /*empty_buffer=*/false);
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             wr_.prepare(
-                cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this),
+                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
                 &spec_, buffers, token);
             if (stop_now)
                 wr_.cancelled.store(true, std::memory_order_release);
@@ -277,7 +277,7 @@ public:
         }
 
         wr_.prepare(
-            cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
+            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
             buffers, token);
         sched_->work_started();
         if (wr_.cancelled.load(std::memory_order_acquire))
@@ -295,7 +295,7 @@ public:
     // ----------------------------------------------------------------
 
     std::coroutine_handle<> connect(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         endpoint ep,
         std::stop_token token,
@@ -308,11 +308,11 @@ public:
             {
                 if (ec)
                     *ec = capy::error::canceled;
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             conn_.addrlen = to_sockaddr(ep, this->native_family(), conn_.addr);
             conn_.prepare(
-                cont, ex, ec, fd_, sched_, detail::object_ref(this), ep,
+                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
                 &remote_endpoint_, nullptr, token);
             conn_.cancelled.store(true, std::memory_order_release);
             sched_->work_started();
@@ -328,7 +328,7 @@ public:
         conn_.addrlen = to_sockaddr(ep, this->native_family(), conn_.addr);
         conn_.local_state_out = &local_endpoint_state_;
         conn_.prepare(
-            cont, ex, ec, fd_, sched_, detail::object_ref(this), ep,
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
             &remote_endpoint_, nullptr, token);
         sched_->work_started();
         if (conn_.cancelled.load(std::memory_order_acquire))
@@ -342,7 +342,7 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token token,
@@ -362,7 +362,7 @@ public:
             break;
         }
         wait_op_.prepare(
-            cont, ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
             token);
         sched_->work_started();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
@@ -748,18 +748,18 @@ public:
     }
 
     std::coroutine_handle<> accept(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token token,
         std::error_code* ec,
         io_object::implementation** impl_out) override
     {
-        base_type::dispatch_or_queue(cont, ex, token, ec, impl_out);
+        base_type::dispatch_or_queue(std::move(cont), ex, token, ec, impl_out);
         return std::noop_coroutine();
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token token,
@@ -770,7 +770,7 @@ public:
         if (this->fd_ < 0)
         {
             auto* op   = this->acquire_node();
-            op->cont   = &cont;
+            op->cont   = std::move(cont);
             op->ex     = ex;
             op->ec_out = ec;
             op->err    = EBADF;
@@ -782,7 +782,7 @@ public:
         // waits complete from the delivery queue.
         if (w == wait_type::read)
         {
-            this->park_read_wait(cont, ex, token, ec);
+            this->park_read_wait(std::move(cont), ex, token, ec);
             return std::noop_coroutine();
         }
         // Writability carries no meaning for a listening socket;
@@ -790,7 +790,7 @@ public:
         if (w == wait_type::write)
         {
             auto* op   = this->acquire_node();
-            op->cont   = &cont;
+            op->cont   = std::move(cont);
             op->ex     = ex;
             op->ec_out = ec;
             op->err    = ENOTSUP;
@@ -800,7 +800,7 @@ public:
         // Errors are not consumed by the accept machinery, so the
         // error wait still polls the descriptor.
         wait_op_.prepare(
-            cont, ex, ec, this->fd_, this->sched_, detail::object_ref(this),
+            std::move(cont), ex, ec, this->fd_, this->sched_, detail::object_ref(this),
             POLLPRI | POLLERR | POLLHUP, token);
         this->sched_->work_started();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
@@ -1102,7 +1102,7 @@ public:
     // ----------------------------------------------------------------
 
     std::coroutine_handle<> read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buffers,
         std::stop_token token,
@@ -1147,10 +1147,10 @@ public:
                     err ? make_err(err) : std::error_code{},
                     /*is_read=*/true, n < 0 ? 0u : static_cast<std::size_t>(n),
                     empty_buf);
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             rd_.prepare(
-                cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this),
+                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
                 &spec_, buffers, token);
             if (stop_now)
                 rd_.cancelled.store(true, std::memory_order_release);
@@ -1165,7 +1165,7 @@ public:
         }
 
         rd_.prepare(
-            cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
+            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
             buffers, token);
         sched_->work_started();
         if (rd_.cancelled.load(std::memory_order_acquire))
@@ -1179,7 +1179,7 @@ public:
     }
 
     std::coroutine_handle<> write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buffers,
         std::stop_token token,
@@ -1221,10 +1221,10 @@ public:
                     err ? make_err(err) : std::error_code{},
                     /*is_read=*/false, n < 0 ? 0u : static_cast<std::size_t>(n),
                     /*empty_buffer=*/false);
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             wr_.prepare(
-                cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this),
+                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
                 &spec_, buffers, token);
             if (stop_now)
                 wr_.cancelled.store(true, std::memory_order_release);
@@ -1239,7 +1239,7 @@ public:
         }
 
         wr_.prepare(
-            cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
+            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
             buffers, token);
         sched_->work_started();
         if (wr_.cancelled.load(std::memory_order_acquire))
@@ -1257,7 +1257,7 @@ public:
     // ----------------------------------------------------------------
 
     std::coroutine_handle<> connect(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         corosio::local_endpoint ep,
         std::stop_token token,
@@ -1270,11 +1270,11 @@ public:
             {
                 if (ec)
                     *ec = capy::error::canceled;
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             conn_.addrlen = to_sockaddr(ep, conn_.addr);
             conn_.prepare(
-                cont, ex, ec, fd_, sched_, detail::object_ref(this), ep,
+                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
                 &remote_endpoint_, &local_endpoint_, token);
             conn_.cancelled.store(true, std::memory_order_release);
             sched_->work_started();
@@ -1289,7 +1289,7 @@ public:
         // a subsequent IORING_OP_CONNECT would see EALREADY — avoid.
         conn_.addrlen = to_sockaddr(ep, conn_.addr);
         conn_.prepare(
-            cont, ex, ec, fd_, sched_, detail::object_ref(this), ep,
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
             &remote_endpoint_, &local_endpoint_, token);
         sched_->work_started();
         if (conn_.cancelled.load(std::memory_order_acquire))
@@ -1303,7 +1303,7 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token token,
@@ -1323,7 +1323,7 @@ public:
             break;
         }
         wait_op_.prepare(
-            cont, ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
             token);
         sched_->work_started();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
@@ -1621,18 +1621,18 @@ public:
     }
 
     std::coroutine_handle<> accept(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token token,
         std::error_code* ec,
         io_object::implementation** impl_out) override
     {
-        base_type::dispatch_or_queue(cont, ex, token, ec, impl_out);
+        base_type::dispatch_or_queue(std::move(cont), ex, token, ec, impl_out);
         return std::noop_coroutine();
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token token,
@@ -1643,7 +1643,7 @@ public:
         if (this->fd_ < 0)
         {
             auto* op   = this->acquire_node();
-            op->cont   = &cont;
+            op->cont   = std::move(cont);
             op->ex     = ex;
             op->ec_out = ec;
             op->err    = EBADF;
@@ -1655,7 +1655,7 @@ public:
         // waits complete from the delivery queue.
         if (w == wait_type::read)
         {
-            this->park_read_wait(cont, ex, token, ec);
+            this->park_read_wait(std::move(cont), ex, token, ec);
             return std::noop_coroutine();
         }
         // Writability carries no meaning for a listening socket;
@@ -1663,7 +1663,7 @@ public:
         if (w == wait_type::write)
         {
             auto* op   = this->acquire_node();
-            op->cont   = &cont;
+            op->cont   = std::move(cont);
             op->ex     = ex;
             op->ec_out = ec;
             op->err    = ENOTSUP;
@@ -1673,7 +1673,7 @@ public:
         // Errors are not consumed by the accept machinery, so the
         // error wait still polls the descriptor.
         wait_op_.prepare(
-            cont, ex, ec, this->fd_, this->sched_, detail::object_ref(this),
+            std::move(cont), ex, ec, this->fd_, this->sched_, detail::object_ref(this),
             POLLPRI | POLLERR | POLLHUP, token);
         this->sched_->work_started();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
@@ -1967,7 +1967,7 @@ public:
     // ----------------------------------------------------------------
 
     std::coroutine_handle<> send_to(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         endpoint dest,
@@ -1979,11 +1979,11 @@ public:
         sockaddr_storage addr{};
         socklen_t len = endpoint_to_sockaddr(dest, addr);
         return submit_send(
-            cont, ex, buf, len, addr, flags, token, ec, bytes_out);
+            std::move(cont), ex, buf, len, addr, flags, token, ec, bytes_out);
     }
 
     std::coroutine_handle<> recv_from(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         endpoint* source,
@@ -1993,12 +1993,12 @@ public:
         std::size_t* bytes_out) override
     {
         return submit_recv(
-            cont, ex, buf, source != nullptr, source, flags, token, ec,
+            std::move(cont), ex, buf, source != nullptr, source, flags, token, ec,
             bytes_out);
     }
 
     std::coroutine_handle<> send(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         int flags,
@@ -2008,11 +2008,11 @@ public:
     {
         sockaddr_storage empty{};
         return submit_send(
-            cont, ex, buf, 0, empty, flags, token, ec, bytes_out);
+            std::move(cont), ex, buf, 0, empty, flags, token, ec, bytes_out);
     }
 
     std::coroutine_handle<> recv(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         int flags,
@@ -2021,11 +2021,11 @@ public:
         std::size_t* bytes_out) override
     {
         return submit_recv(
-            cont, ex, buf, false, nullptr, flags, token, ec, bytes_out);
+            std::move(cont), ex, buf, false, nullptr, flags, token, ec, bytes_out);
     }
 
     std::coroutine_handle<> connect(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         endpoint ep,
         std::stop_token token,
@@ -2038,11 +2038,11 @@ public:
             {
                 if (ec)
                     *ec = capy::error::canceled;
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             conn_.addrlen = to_sockaddr(ep, this->native_family(), conn_.addr);
             conn_.prepare(
-                cont, ex, ec, fd_, sched_, detail::object_ref(this), ep,
+                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
                 &remote_endpoint_, &local_endpoint_, token);
             conn_.cancelled.store(true, std::memory_order_release);
             sched_->work_started();
@@ -2057,7 +2057,7 @@ public:
         // a prior speculative ::connect would leave EINPROGRESS → EALREADY.
         conn_.addrlen = to_sockaddr(ep, this->native_family(), conn_.addr);
         conn_.prepare(
-            cont, ex, ec, fd_, sched_, detail::object_ref(this), ep,
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
             &remote_endpoint_, &local_endpoint_, token);
         sched_->work_started();
         if (conn_.cancelled.load(std::memory_order_acquire))
@@ -2071,7 +2071,7 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token token,
@@ -2091,7 +2091,7 @@ public:
             break;
         }
         wait_op_.prepare(
-            cont, ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
             token);
         sched_->work_started();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
@@ -2195,7 +2195,7 @@ public:
 
 private:
     std::coroutine_handle<> submit_send(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buffers,
         socklen_t dest_len,
@@ -2251,10 +2251,10 @@ private:
                     err ? make_err(err) : std::error_code{},
                     /*is_read=*/false, n < 0 ? 0u : static_cast<std::size_t>(n),
                     /*empty_buffer=*/false);
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             send_.prepare(
-                cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this),
+                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
                 &spec_, buffers, dest_len, dest_storage,
                 to_native_msg_flags(flags), token);
             if (stop_now)
@@ -2270,7 +2270,7 @@ private:
         }
 
         send_.prepare(
-            cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
+            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
             buffers, dest_len, dest_storage, to_native_msg_flags(flags), token);
         sched_->work_started();
         if (send_.cancelled.load(std::memory_order_acquire))
@@ -2284,7 +2284,7 @@ private:
     }
 
     std::coroutine_handle<> submit_recv(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buffers,
         bool want_source,
@@ -2344,10 +2344,10 @@ private:
                     /*empty_buffer=*/false);
                 if (n >= 0 && want_source && source_out && !empty_buf)
                     *source_out = sockaddr_to_endpoint(src_storage);
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             recv_.prepare(
-                cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this),
+                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
                 &spec_, buffers, source_out,
                 want_source ? &write_ip_source : nullptr,
                 to_native_msg_flags(flags), token);
@@ -2374,7 +2374,7 @@ private:
         }
 
         recv_.prepare(
-            cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
+            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
             buffers, source_out, want_source ? &write_ip_source : nullptr,
             to_native_msg_flags(flags), token);
         sched_->work_started();
@@ -2615,7 +2615,7 @@ public:
     // ----------------------------------------------------------------
 
     std::coroutine_handle<> send_to(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         corosio::local_endpoint dest,
@@ -2627,11 +2627,11 @@ public:
         sockaddr_storage addr{};
         socklen_t len = endpoint_to_sockaddr(dest, addr);
         return submit_send(
-            cont, ex, buf, len, addr, flags, token, ec, bytes_out);
+            std::move(cont), ex, buf, len, addr, flags, token, ec, bytes_out);
     }
 
     std::coroutine_handle<> recv_from(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         corosio::local_endpoint* source,
@@ -2641,12 +2641,12 @@ public:
         std::size_t* bytes_out) override
     {
         return submit_recv(
-            cont, ex, buf, source != nullptr, source, flags, token, ec,
+            std::move(cont), ex, buf, source != nullptr, source, flags, token, ec,
             bytes_out);
     }
 
     std::coroutine_handle<> send(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         int flags,
@@ -2656,11 +2656,11 @@ public:
     {
         sockaddr_storage empty{};
         return submit_send(
-            cont, ex, buf, 0, empty, flags, token, ec, bytes_out);
+            std::move(cont), ex, buf, 0, empty, flags, token, ec, bytes_out);
     }
 
     std::coroutine_handle<> recv(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         int flags,
@@ -2669,11 +2669,11 @@ public:
         std::size_t* bytes_out) override
     {
         return submit_recv(
-            cont, ex, buf, false, nullptr, flags, token, ec, bytes_out);
+            std::move(cont), ex, buf, false, nullptr, flags, token, ec, bytes_out);
     }
 
     std::coroutine_handle<> connect(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         corosio::local_endpoint ep,
         std::stop_token token,
@@ -2686,11 +2686,11 @@ public:
             {
                 if (ec)
                     *ec = capy::error::canceled;
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             conn_.addrlen = to_sockaddr(ep, conn_.addr);
             conn_.prepare(
-                cont, ex, ec, fd_, sched_, detail::object_ref(this), ep,
+                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
                 &remote_endpoint_, &local_endpoint_, token);
             conn_.cancelled.store(true, std::memory_order_release);
             sched_->work_started();
@@ -2705,7 +2705,7 @@ public:
         // a prior speculative ::connect would leave EINPROGRESS → EALREADY.
         conn_.addrlen = to_sockaddr(ep, conn_.addr);
         conn_.prepare(
-            cont, ex, ec, fd_, sched_, detail::object_ref(this), ep,
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
             &remote_endpoint_, &local_endpoint_, token);
         sched_->work_started();
         if (conn_.cancelled.load(std::memory_order_acquire))
@@ -2719,7 +2719,7 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token token,
@@ -2739,7 +2739,7 @@ public:
             break;
         }
         wait_op_.prepare(
-            cont, ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
             token);
         sched_->work_started();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
@@ -2858,7 +2858,7 @@ public:
 
 private:
     std::coroutine_handle<> submit_send(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buffers,
         socklen_t dest_len,
@@ -2914,10 +2914,10 @@ private:
                     err ? make_err(err) : std::error_code{},
                     /*is_read=*/false, n < 0 ? 0u : static_cast<std::size_t>(n),
                     /*empty_buffer=*/false);
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             send_.prepare(
-                cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this),
+                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
                 &spec_, buffers, dest_len, dest_storage,
                 to_native_msg_flags(flags), token);
             if (stop_now)
@@ -2933,7 +2933,7 @@ private:
         }
 
         send_.prepare(
-            cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
+            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
             buffers, dest_len, dest_storage, to_native_msg_flags(flags), token);
         sched_->work_started();
         if (send_.cancelled.load(std::memory_order_acquire))
@@ -2947,7 +2947,7 @@ private:
     }
 
     std::coroutine_handle<> submit_recv(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buffers,
         bool want_source,
@@ -3008,10 +3008,10 @@ private:
                 if (n >= 0 && want_source && source_out && !empty_buf)
                     *source_out =
                         sockaddr_to_local_endpoint(src_storage, src_namelen);
-                return dispatch_coro(ex, cont);
+                return dispatch_coro(ex, std::move(cont));
             }
             recv_.prepare(
-                cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this),
+                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
                 &spec_, buffers, source_out,
                 want_source ? &write_local_source : nullptr,
                 to_native_msg_flags(flags), token);
@@ -3038,7 +3038,7 @@ private:
         }
 
         recv_.prepare(
-            cont, ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
+            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
             buffers, source_out, want_source ? &write_local_source : nullptr,
             to_native_msg_flags(flags), token);
         sched_->work_started();

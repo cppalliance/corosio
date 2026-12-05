@@ -466,7 +466,7 @@ kqueue_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     if (nev < 0 && saved_errno != EINTR)
         detail::throw_system_error(make_err(saved_errno), "kevent");
 
-    ready_queue local_ops;
+    capy::work_queue local_ops;
 
     for (int i = 0; i < nev; ++i)
     {

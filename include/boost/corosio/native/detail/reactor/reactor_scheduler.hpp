@@ -12,10 +12,9 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
-#include <boost/capy/ex/abandon.hpp>
 
-#include <boost/corosio/detail/ready_queue.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
 #include <boost/corosio/detail/thread_local_ptr.hpp>
@@ -84,7 +83,7 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE reactor_scheduler_context
     reactor_scheduler_context* next;
 
     /// Private work queue for reduced contention.
-    ready_queue private_queue;
+    capy::work_queue private_queue;
 
     /// Unflushed work count for the private queue.
     std::int64_t private_outstanding_work;
@@ -164,8 +163,8 @@ public:
     */
     void retire_descriptor(reactor_retirable& d, object_ref keep) const;
 
-    /// Post a continuation for deferred execution.
-    void post(capy::continuation&) const override;
+    /// Post a coroutine chain for deferred execution.
+    void post(capy::coro_chain&&) const override;
 
     /// Return true if called from a thread running this scheduler.
     bool running_in_this_thread() const noexcept override;
@@ -252,7 +251,7 @@ public:
 
         @param ops Queue of operations to post.
     */
-    void post_deferred_completions(ready_queue& ops) const;
+    void post_deferred_completions(capy::work_queue& ops) const;
 
     /** Apply runtime configuration to the scheduler.
 
@@ -329,7 +328,7 @@ protected:
 
     mutable mutex_type mutex_{true};
     mutable event_type cond_{true};
-    mutable ready_queue completed_ops_;
+    mutable capy::work_queue completed_ops_;
     mutable std::atomic<std::int64_t> outstanding_work_{0};
     std::atomic<bool> stopped_{false};
     mutable std::atomic<bool> task_running_{false};
@@ -598,19 +597,19 @@ reactor_scheduler::post(scheduler_op* h) const
 }
 
 inline void
-reactor_scheduler::post(capy::continuation& c) const
+reactor_scheduler::post(capy::coro_chain&& c) const
 {
     if (auto* ctx = reactor_find_context(this))
     {
         ++ctx->private_outstanding_work;
-        ctx->private_queue.push(c);
+        ctx->private_queue.push(std::move(c));
         return;
     }
 
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
 
     lock_type lock(mutex_);
-    completed_ops_.push(c);
+    completed_ops_.push(std::move(c));
     wake_one_thread_and_unlock(lock);
 }
 
@@ -777,7 +776,7 @@ reactor_scheduler::post_counted(scheduler_op* op) const
 }
 
 inline void
-reactor_scheduler::post_deferred_completions(ready_queue& ops) const
+reactor_scheduler::post_deferred_completions(capy::work_queue& ops) const
 {
     if (ops.empty())
         return;
@@ -896,24 +895,16 @@ inline reactor_scheduler::~reactor_scheduler()
 inline void
 reactor_scheduler::destroy_queued(lock_type& lock) noexcept
 {
-    while (auto e = completed_ops_.pop())
+    while (auto item = completed_ops_.pop())
     {
-        if (ready_is_continuation(e))
+        if (item.target() == &task_op_)
         {
-            lock.unlock();
-            if (auto* c = ready_as_cont(e); c->h)
-                capy::abandon(*c);
-            lock.lock();
+            std::ignore = item.release();
+            continue;
         }
-        else
-        {
-            auto* op = ready_as_op(e);
-            if (op == &task_op_)
-                continue;
-            lock.unlock();
-            op->destroy();
-            lock.lock();
-        }
+        lock.unlock();
+        item.reset();
+        lock.lock();
     }
 }
 
@@ -1046,12 +1037,12 @@ reactor_scheduler::do_one(lock_type& lock, long timeout_us, context_type& ctx)
             return 0;
         }
 
-        auto const e     = completed_ops_.pop();
-        scheduler_op* op = ready_is_continuation(e) ? nullptr : ready_as_op(e);
+        auto item = completed_ops_.pop();
 
         // Handle reactor sentinel — time to poll for I/O
-        if (op == &task_op_)
+        if (item.target() == &task_op_)
         {
+            std::ignore        = item.release();
             bool more_handlers = !completed_ops_.empty();
 
             // Handlers queued here usually start the next I/O
@@ -1128,7 +1119,7 @@ reactor_scheduler::do_one(lock_type& lock, long timeout_us, context_type& ctx)
         }
 
         // Handle ready entry (op or continuation)
-        if (e != nullptr)
+        if (item)
         {
             bool more = !completed_ops_.empty();
 
@@ -1147,10 +1138,7 @@ reactor_scheduler::do_one(lock_type& lock, long timeout_us, context_type& ctx)
 
             [[maybe_unused]] work_cleanup on_exit{this, &lock, ctx};
 
-            if (ready_is_continuation(e))
-                ready_as_cont(e)->h.resume();
-            else
-                (*op)();
+            item.resume();
             return 1;
         }
 

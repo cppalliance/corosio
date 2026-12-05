@@ -433,7 +433,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     if (auto* tsvc = timers())
         tsvc->process_expired();
 
-    ready_queue local_ops;
+    capy::work_queue local_ops;
 
     if (ready > 0)
     {

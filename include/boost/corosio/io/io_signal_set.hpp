@@ -19,7 +19,7 @@
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/ex/await_context.hpp>
 
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 
 #include <coroutine>
 #include <stop_token>
@@ -52,9 +52,9 @@ class BOOST_COROSIO_DECL io_signal_set : public io_object
         explicit wait_awaitable(io_signal_set& s) noexcept : s_(s) {}
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return s_.get().wait(cont, ex, token_, &ec_, &value_);
+            return s_.get().wait(std::move(cont), ex, token_, &ec_, &value_);
         }
     };
 
@@ -68,8 +68,7 @@ public:
     {
         /** Initiate an asynchronous wait for a signal.
 
-            @param cont Continuation to resume on completion; it lives in
-                the awaiting frame until then.
+            @param cont Coroutine chain to resume on completion.
             @param ex Executor for dispatching the completion.
             @param token Stop token for cancellation.
             @param ec Output error code.
@@ -78,7 +77,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> wait(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             std::stop_token token,
             std::error_code* ec,

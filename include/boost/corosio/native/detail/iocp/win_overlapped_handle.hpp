@@ -28,7 +28,7 @@
 #include <boost/corosio/native/detail/iocp/win_scheduler.hpp>
 #include <boost/corosio/native/detail/iocp/win_validate_handle.hpp>
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/results.hpp>
 
@@ -266,7 +266,7 @@ public:
     }
 
     std::coroutine_handle<> read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -274,11 +274,12 @@ public:
         std::size_t* bytes_out)
     {
         return start(
-            rd_, true, cont, ex, param, std::move(token), ec, bytes_out);
+            rd_, true, std::move(cont), ex, param, std::move(token), ec,
+            bytes_out);
     }
 
     std::coroutine_handle<> write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -286,7 +287,8 @@ public:
         std::size_t* bytes_out)
     {
         return start(
-            wr_, false, cont, ex, param, std::move(token), ec, bytes_out);
+            wr_, false, std::move(cont), ex, param, std::move(token), ec,
+            bytes_out);
     }
 
     void cancel() noexcept
@@ -373,7 +375,7 @@ protected:
     std::coroutine_handle<> start(
         slot_op& op,
         bool is_read,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -384,7 +386,7 @@ protected:
         op.reset();
         op.owner     = this;
         op.is_read   = is_read;
-        op.cont      = &cont;
+        op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
         op.bytes_out = bytes_out;
@@ -423,7 +425,7 @@ public:
 
     std::coroutine_handle<> read_some_at(
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -431,12 +433,13 @@ public:
         std::size_t* bytes_out)
     {
         return start(
-            true, offset, cont, ex, param, std::move(token), ec, bytes_out);
+            true, offset, std::move(cont), ex, param, std::move(token), ec,
+            bytes_out);
     }
 
     std::coroutine_handle<> write_some_at(
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -444,7 +447,8 @@ public:
         std::size_t* bytes_out)
     {
         return start(
-            false, offset, cont, ex, param, std::move(token), ec, bytes_out);
+            false, offset, std::move(cont), ex, param, std::move(token), ec,
+            bytes_out);
     }
 
     void cancel() noexcept
@@ -501,10 +505,9 @@ protected:
 
             if (!owner)
             {
-                auto* c = std::exchange(op->cont, nullptr);
+                auto c = std::move(op->cont);
                 self->recycle_op(op);
-                if (c && c->h)
-                    capy::abandon(*c);
+                c.reset();
                 return;
             }
 
@@ -517,11 +520,11 @@ protected:
                 op->is_read, static_cast<std::size_t>(op->bytes_transferred),
                 op->empty_buffer);
 
-            capy::continuation* c = op->cont;
+            auto c                = std::move(op->cont);
             capy::executor_ref ex = op->ex;
             // Once recycled, a concurrent initiation may refill the op.
             self->recycle_op(op);
-            dispatch_coro(ex, *c).resume();
+            dispatch_coro(ex, std::move(c)).resume();
         }
     };
 
@@ -543,7 +546,7 @@ protected:
     std::coroutine_handle<> start(
         bool is_read,
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -561,7 +564,7 @@ protected:
         op->reset();
         op->owner     = this;
         op->is_read   = is_read;
-        op->cont      = &cont;
+        op->cont      = std::move(cont);
         op->ex        = ex;
         op->ec_out    = ec;
         op->bytes_out = bytes_out;

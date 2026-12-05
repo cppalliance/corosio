@@ -14,7 +14,7 @@
 #include <boost/corosio/native/detail/reactor/reactor_events.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_op_base.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_scheduler.hpp>
-#include <boost/corosio/detail/ready_queue.hpp>
+#include <boost/capy/coro_chain.hpp>
 
 #include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 
@@ -147,7 +147,7 @@ inline void
 reactor_descriptor_state::invoke_deferred_io()
 {
     detail::object_ref prevent_impl_destruction;
-    ready_queue local_ops;
+    capy::work_queue local_ops;
     // Read under the lock: once it drops, a retired owner may be
     // recycled, so nothing below touches this state.
     reactor_scheduler const* sched = nullptr;
@@ -354,13 +354,12 @@ reactor_descriptor_state::invoke_deferred_io()
     }
 
     // Execute first handler inline — the scheduler's work_cleanup
-    // accounts for this as the "consumed" work item. local_ops holds
-    // only ops, so the popped entry decodes directly.
-    scheduler_op* first = ready_as_op(local_ops.pop());
+    // accounts for this as the "consumed" work item.
+    capy::work_item first = local_ops.pop();
     if (first)
     {
         sched->post_deferred_completions(local_ops);
-        (*first)();
+        first.resume();
     }
     else
     {

@@ -12,15 +12,16 @@
 #define BOOST_COROSIO_DETAIL_DISPATCH_CORO_HPP
 
 #include <boost/corosio/io_context.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <coroutine>
+#include <utility>
 
 namespace boost::corosio::detail {
 
 /** Returns a handle for symmetric transfer on I/O completion.
 
-    Returns `c.h` when the executor's context is running on the
+    Returns `c.release_handle()` when the executor's context is running on the
     calling thread, so the awaiter resumes by symmetric transfer.
     Otherwise the executor queues `c` and `noop_coroutine()` is
     returned. An `io_context` executor is dispatched without type
@@ -33,21 +34,20 @@ namespace boost::corosio::detail {
     @note A `dispatch` that throws calls `std::terminate`.
 
     @param ex The executor to dispatch through.
-    @param c The continuation to dispatch. Must remain at a
-             stable address until dequeued by the executor.
+    @param c The coroutine chain to dispatch.
 
     @return A handle for symmetric transfer or `std::noop_coroutine()`.
 */
 inline std::coroutine_handle<>
-dispatch_coro(capy::executor_ref ex, capy::continuation& c) noexcept
+dispatch_coro(capy::executor_ref ex, capy::coro_chain&& c) noexcept
 {
     // An exception from dispatch would leave the completed operation
     // with nobody to resume or abandon its coroutine.
     // A completion from another context must not resume the awaiter
     // on this thread, so the fast path still asks the executor.
     if (auto const* io_ex = ex.target<io_context::executor_type>())
-        return io_ex->dispatch(c);
-    return ex.dispatch(c);
+        return io_ex->dispatch(std::move(c));
+    return ex.dispatch(std::move(c));
 }
 
 } // namespace boost::corosio::detail

@@ -47,8 +47,8 @@ enum completion_key : ULONG_PTR
     /** Posted scheduler_op*. OVERLAPPED* is actually a scheduler_op*. */
     key_posted = 4,
 
-    /** Posted capy::continuation*. OVERLAPPED* is actually a
-        capy::continuation*; resume its handle. */
+    /** Posted capy::coro_chain address. OVERLAPPED* is actually the
+        chain_state* from coro_chain::release_address(). */
     key_continuation = 5
 };
 

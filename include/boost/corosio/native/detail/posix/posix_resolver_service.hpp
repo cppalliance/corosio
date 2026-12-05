@@ -284,8 +284,10 @@ posix_resolver::resolve_op::operator()()
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(object_ref_);
+    auto c               = std::move(cont);
+    auto e               = ex;
     svc->work_finished();
-    dispatch_coro(ex, *cont).resume();
+    dispatch_coro(e, std::move(c)).resume();
 }
 
 inline void
@@ -340,8 +342,10 @@ posix_resolver::reverse_resolve_op::operator()()
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(object_ref_);
+    auto c               = std::move(cont);
+    auto e               = ex;
     svc->work_finished();
-    dispatch_coro(ex, *cont).resume();
+    dispatch_coro(e, std::move(c)).resume();
 }
 
 inline void
@@ -358,7 +362,7 @@ posix_resolver::reverse_resolve_op::destroy()
 
 inline std::coroutine_handle<>
 posix_resolver::resolve(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     std::string_view host,
     std::string_view service,
@@ -369,13 +373,13 @@ posix_resolver::resolve(
 {
     if (svc_.resolver_unavailable())
     {
-        *ec        = std::make_error_code(std::errc::operation_not_supported);
-        return dispatch_coro(ex, cont);
+        *ec = std::make_error_code(std::errc::operation_not_supported);
+        return dispatch_coro(ex, std::move(cont));
     }
 
     auto& op = op_;
     op.reset();
-    op.cont    = &cont;
+    op.cont    = std::move(cont);
     op.ex      = ex;
     op.ec_out  = ec;
     op.out     = out;
@@ -402,15 +406,15 @@ posix_resolver::resolve(
         resolve_pool_op_.ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec       = pec;
-        return dispatch_coro(ex, cont);
+        *ec = pec;
+        return dispatch_coro(ex, std::move(op.cont));
     }
     return std::noop_coroutine();
 }
 
 inline std::coroutine_handle<>
 posix_resolver::reverse_resolve(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     endpoint const& ep,
     reverse_flags flags,
@@ -421,12 +425,12 @@ posix_resolver::reverse_resolve(
     if (svc_.resolver_unavailable())
     {
         *ec = std::make_error_code(std::errc::operation_not_supported);
-        return dispatch_coro(ex, cont);
+        return dispatch_coro(ex, std::move(cont));
     }
 
     auto& op = reverse_op_;
     op.reset();
-    op.cont       = &cont;
+    op.cont       = std::move(cont);
     op.ex         = ex;
     op.ec_out     = ec;
     op.result_out = result_out;
@@ -452,8 +456,8 @@ posix_resolver::reverse_resolve(
         reverse_pool_op_.ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec       = pec;
-        return dispatch_coro(ex, cont);
+        *ec = pec;
+        return dispatch_coro(ex, std::move(op.cont));
     }
     return std::noop_coroutine();
 }

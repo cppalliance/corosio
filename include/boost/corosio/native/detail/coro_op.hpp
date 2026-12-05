@@ -11,10 +11,9 @@
 #define BOOST_COROSIO_NATIVE_DETAIL_CORO_OP_HPP
 
 #include <boost/corosio/detail/config.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
-#include <boost/capy/ex/abandon.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 
 #include <atomic>
@@ -79,11 +78,8 @@ struct coro_op : scheduler_op
         }
     };
 
-    /// The awaiting coroutine's continuation. It lives in the awaitable,
-    /// which stays in the awaiting frame until resumption, so a
-    /// completion posted through an executor never shares this op's
-    /// storage, which is reused by the next operation.
-    capy::continuation* cont = nullptr;
+    /// The awaiting coroutine's chain handle.
+    capy::coro_chain cont;
     capy::executor_ref ex;
     std::error_code* ec_out = nullptr;
     std::size_t* bytes_out  = nullptr;
@@ -136,11 +132,7 @@ struct coro_op : scheduler_op
     {
         stop_cb.reset();
         auto keep = std::move(object_ref_);
-        if (auto* c = std::exchange(cont, nullptr))
-        {
-            if (c->h)
-                capy::abandon(*c);
-        }
+        cont.reset();
     }
 
     /// Mark this op cancellation-requested. Shared by every backend.

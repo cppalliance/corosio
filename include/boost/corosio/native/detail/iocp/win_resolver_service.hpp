@@ -328,8 +328,10 @@ resolve_op::do_complete(
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(op->object_ref_);
+    auto c               = std::move(op->cont);
+    auto e               = op->ex;
     svc.work_finished();
-    dispatch_coro(op->ex, *op->cont).resume();
+    dispatch_coro(e, std::move(c)).resume();
 }
 
 // reverse_resolve_op
@@ -383,8 +385,10 @@ reverse_resolve_op::do_complete(
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(op->object_ref_);
+    auto c               = std::move(op->cont);
+    auto e               = op->ex;
     svc.work_finished();
-    dispatch_coro(op->ex, *op->cont).resume();
+    dispatch_coro(e, std::move(c)).resume();
 }
 
 // win_resolver
@@ -396,7 +400,7 @@ inline win_resolver::win_resolver(win_resolver_service& svc) noexcept
 
 inline std::coroutine_handle<>
 win_resolver::resolve(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     std::string_view host,
     std::string_view service,
@@ -407,7 +411,7 @@ win_resolver::resolve(
 {
     auto& op = op_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.out       = out;
@@ -492,7 +496,7 @@ win_resolver::resolve(
 
 inline std::coroutine_handle<>
 win_resolver::reverse_resolve(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     endpoint const& ep,
     reverse_flags flags,
@@ -502,7 +506,7 @@ win_resolver::reverse_resolve(
 {
     auto& op = reverse_op_;
     op.reset();
-    op.cont       = &cont;
+    op.cont       = std::move(cont);
     op.ex         = d;
     op.ec_out     = ec;
     op.result_out = result_out;
@@ -528,8 +532,8 @@ win_resolver::reverse_resolve(
         reverse_pool_op_.ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec       = pec;
-        return dispatch_coro(d, cont);
+        *ec = pec;
+        return dispatch_coro(d, std::move(op.cont));
     }
     // The work the pool took completes on its own thread and is always
     // posted to the scheduler queue, never inline.

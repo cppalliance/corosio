@@ -20,8 +20,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_pool.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
-#include <boost/capy/continuation.hpp>
-#include <boost/capy/ex/abandon.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
@@ -422,13 +421,13 @@ signal_op::operator()() noexcept
     // the set, which the release may recycle.
     auto* service = svc;
     svc           = nullptr;
-    auto* c       = cont;
+    auto c        = std::move(cont);
     auto ex       = d;
     auto k        = std::move(keep);
 
     // A throw terminates: the wait is no longer parked, so nothing else
     // could resume or abandon the coroutine.
-    ex.post(*c);
+    ex.post(std::move(c));
 
     // Balance the work_started() from start_wait
     if (service)
@@ -440,10 +439,9 @@ signal_op::destroy()
 {
     // Embedded in posix_signal: the queued reference keeps it alive
     // while the awaiting coroutine, which may own the set, is destroyed.
-    auto* c = std::exchange(cont, nullptr);
-    auto k  = std::move(keep);
-    if (c && c->h)
-        capy::abandon(*c);
+    auto c = std::move(cont);
+    auto k = std::move(keep);
+    c.reset();
 }
 
 // posix_signal implementation
@@ -455,13 +453,13 @@ inline posix_signal::posix_signal(posix_signal_service& svc) noexcept
 
 inline std::coroutine_handle<>
 posix_signal::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     std::stop_token token,
     std::error_code* ec,
     int* signal_out)
 {
-    pending_op_.cont          = &cont;
+    pending_op_.cont          = std::move(cont);
     pending_op_.d             = d;
     pending_op_.ec_out        = ec;
     pending_op_.signal_out    = signal_out;
@@ -481,7 +479,7 @@ posix_signal::wait(
             *ec = make_error_code(capy::error::canceled);
         if (signal_out)
             *signal_out = 0;
-        d.post(*pending_op_.cont);
+        d.post(std::move(pending_op_.cont));
         // completion is always posted to scheduler queue, never inline.
         return std::noop_coroutine();
     }
@@ -551,7 +549,7 @@ posix_signal_service::shutdown()
     // ~posix_signal destroys an armed stop_cb_ whose ~stop_callback
     // waits on a token_canceller that takes mutex_.
     std::vector<posix_signal*> doomed;
-    std::vector<capy::continuation> parked;
+    capy::chain_queue parked;
 
     {
         posix_signal_detail::signal_state* state =
@@ -571,11 +569,7 @@ posix_signal_service::shutdown()
             // drop: destroying it can destroy the set, which takes them.
             if (std::exchange(impl->waiting_, false))
             {
-                if (auto* c = std::exchange(impl->pending_op_.cont, nullptr))
-                {
-                    if (c->h)
-                        parked.push_back(*c);
-                }
+                parked.push(std::move(impl->pending_op_.cont));
             }
 
             while (auto* reg = impl->signals_)
@@ -615,8 +609,7 @@ posix_signal_service::shutdown()
             registrations_[i] = nullptr;
     }
 
-    for (auto& c : parked)
-        capy::abandon(c);
+    parked.clear();
 
     for (auto* impl : doomed)
         release(impl);
@@ -868,7 +861,7 @@ posix_signal_service::cancel_wait(posix_signal& impl) noexcept
             *op->ec_out = make_error_code(capy::error::canceled);
         if (op->signal_out)
             *op->signal_out = 0;
-        op->d.post(*op->cont);
+        op->d.post(std::move(op->cont));
         sched_->work_finished();
         sched_->cancel_posting_end();
     }
@@ -901,7 +894,7 @@ posix_signal_service::cancel_wait_token(posix_signal& impl) noexcept
             *op->ec_out = make_error_code(capy::error::canceled);
         if (op->signal_out)
             *op->signal_out = 0;
-        op->d.post(*op->cont);
+        op->d.post(std::move(op->cont));
         sched_->work_finished();
         sched_->cancel_posting_end();
     }
@@ -927,7 +920,7 @@ posix_signal_service::start_wait(posix_signal& impl, signal_op* op)
                 *op->ec_out = make_error_code(capy::error::canceled);
             if (op->signal_out)
                 *op->signal_out = 0;
-            op->d.post(*op->cont);
+            op->d.post(std::move(op->cont));
             return;
         }
 
@@ -940,7 +933,7 @@ posix_signal_service::start_wait(posix_signal& impl, signal_op* op)
                 *op->ec_out = make_error_code(capy::error::canceled);
             if (op->signal_out)
                 *op->signal_out = 0;
-            op->d.post(*op->cont);
+            op->d.post(std::move(op->cont));
             return;
         }
 

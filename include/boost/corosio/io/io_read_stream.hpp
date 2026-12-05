@@ -19,7 +19,7 @@
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/ex/await_context.hpp>
 
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 
 #include <coroutine>
 #include <cstddef>
@@ -68,17 +68,17 @@ protected:
         MutableBufferSequence buffers_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return ios_.do_read_some(
-                cont, ex, buffers_, this->token_, &this->ec_, &this->bytes_);
+                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                &this->bytes_);
         }
     };
 
     /** Dispatch a read through the concrete implementation.
 
-        @param cont Continuation to resume on completion; it lives in
-            the awaiting frame until then.
+        @param cont Coroutine chain to resume on completion.
         @param ex Executor for dispatching the completion.
         @param buffers Target buffer sequence.
         @param token Stop token for cancellation.
@@ -88,7 +88,7 @@ protected:
         @return Coroutine handle to resume immediately.
     */
     virtual std::coroutine_handle<> do_read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         detail::buffer_param buffers,
         std::stop_token token,

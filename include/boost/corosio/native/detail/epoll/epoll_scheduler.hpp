@@ -432,7 +432,7 @@ epoll_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         check_timers       = nearest != (timer_service::time_point::max)() &&
             nearest <= std::chrono::steady_clock::now();
     }
-    ready_queue local_ops;
+    capy::work_queue local_ops;
 
     for (int i = 0; i < nfds; ++i)
     {
