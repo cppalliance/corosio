@@ -195,15 +195,33 @@ struct timeout_awaitable
         // allocator, so it allocates from the process-wide recycling
         // resource instead; the chain's allocator is put back for the
         // inner operation.
-        auto* const rmr  = capy::get_recycling_memory_resource();
-        auto* const prev = capy::get_current_frame_allocator();
-        capy::set_current_frame_allocator(rmr);
-        // Launch fire-and-forget timeout (starts suspended)
-        auto timeout = make_timeout(*timer_, stop_src_);
-        timeout.h_.promise().set_env_owned(ex, stop_src_.get_token(), rmr);
-        // Runs synchronously until timer.wait() suspends
-        timeout.h_.resume();
-        capy::set_current_frame_allocator(prev);
+        auto* const rmr = capy::get_recycling_memory_resource();
+        {
+            struct allocator_scope
+            {
+                std::pmr::memory_resource* prev =
+                    capy::get_current_frame_allocator();
+
+                explicit allocator_scope(
+                    std::pmr::memory_resource* mr) noexcept
+                {
+                    capy::set_current_frame_allocator(mr);
+                }
+
+                allocator_scope(allocator_scope const&)            = delete;
+                allocator_scope& operator=(allocator_scope const&) = delete;
+
+                ~allocator_scope()
+                {
+                    capy::set_current_frame_allocator(prev);
+                }
+            } scope(rmr);
+            // Launch fire-and-forget timeout (starts suspended)
+            auto timeout = make_timeout(*timer_, stop_src_);
+            timeout.h_.promise().set_env_owned(ex, stop_src_.get_token(), rmr);
+            // Runs synchronously until timer.wait() suspends
+            timeout.h_.resume();
+        }
         // timeout goes out of scope; destructor is a no-op,
         // the coroutine self-destroys via suspend_never
 

@@ -39,6 +39,7 @@
 #include <thread>
 #include <vector>
 
+#include "alloc_counter.hpp"
 #include "context.hpp"
 #include "must.hpp"
 #include "test_suite.hpp"
@@ -793,8 +794,110 @@ struct timeout_test
         ioc.run();
     }
 
+    // If make_timeout() throws during coroutine frame allocation,
+    // await_suspend() must still restore the thread-local frame allocator
+    // via an RAII scope guard rather than leaving it set to the recycling
+    // memory resource.
+    void testAllocFailureRestoresFrameAllocator()
+    {
+#if !COROSIO_TEST_HAS_ASAN && !defined(COROSIO_TEST_HAS_TSAN)
+        if (!alloc_counter_is_live("boost.corosio.timeout"))
+            return;
+
+        io_context ioc(Backend);
+        // Warm up the timer service cache on this thread so timer_.emplace()
+        // inside timeout_awaitable::await_suspend() does not allocate.
+        {
+            detail::timer warm(ioc);
+            std::ignore = warm;
+        }
+        // Warm up recycling_memory_resource TLS cleanup registration.
+        auto* const rmr = capy::get_recycling_memory_resource();
+        rmr->deallocate(rmr->allocate(64), 64);
+
+        struct drained_block
+        {
+            void* ptr;
+            std::size_t size;
+        };
+        std::vector<drained_block> drained;
+        drained.reserve(16384);
+
+        struct drain_guard
+        {
+            std::pmr::memory_resource* mr;
+            std::vector<drained_block>& blocks;
+            ~drain_guard()
+            {
+                alloc_fail = false;
+                for (auto const& b : blocks)
+                    mr->deallocate(b.ptr, b.size);
+            }
+        } dg{rmr, drained};
+
+        counting_resource sentinel;
+        struct frame_alloc_guard
+        {
+            std::pmr::memory_resource* saved =
+                capy::get_current_frame_allocator();
+            ~frame_alloc_guard()
+            {
+                capy::set_current_frame_allocator(saved);
+            }
+        } fg;
+        capy::set_current_frame_allocator(&sentinel);
+
+        auto ex = ioc.get_executor();
+        auto ta = timeout(payload_awaitable(0), std::chrono::milliseconds(10));
+        capy::await_context env{ex, {}, &sentinel};
+
+        alloc_fail = true;
+        // Drain every cached size class from rmr (local and global pools)
+        // so make_timeout() must hit ::operator new and throw std::bad_alloc.
+        bool interposed = false;
+        for (std::size_t sz : {64u, 128u, 256u, 512u, 1024u, 2048u})
+        {
+            while (drained.size() < drained.capacity())
+            {
+                try
+                {
+                    void* p = rmr->allocate(sz);
+                    drained.push_back({p, sz});
+                }
+                catch (std::bad_alloc const&)
+                {
+                    interposed = true;
+                    break;
+                }
+            }
+        }
+        if (!interposed)
+        {
+            // On Windows DLL builds, overriding ::operator new in the test
+            // executable does not intercept allocations inside boost_capy.dll.
+            alloc_fail = false;
+            return;
+        }
+
+        bool caught = false;
+        try
+        {
+            std::ignore = ta.await_suspend(std::noop_coroutine(), &env);
+        }
+        catch (std::bad_alloc const&)
+        {
+            caught = true;
+        }
+        alloc_fail = false;
+
+        BOOST_TEST(caught);
+        BOOST_TEST(capy::get_current_frame_allocator() == &sentinel);
+#endif
+    }
+
     void run()
     {
+        testAllocFailureRestoresFrameAllocator();
         testDetachedTimerOutlivesChainAllocator();
         testInnerWins();
         testDeadlineWins();

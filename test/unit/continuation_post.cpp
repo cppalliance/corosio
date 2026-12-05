@@ -65,6 +65,7 @@ bare_post_task(capy::chain_state* st, bool& ran)
 #ifndef COROSIO_TEST_HAS_TSAN
 std::atomic<bool> alloc_armed{false};
 std::atomic<long long> alloc_count{0};
+thread_local bool alloc_fail{false};
 
 namespace {
 
@@ -117,6 +118,8 @@ void*
 operator new(std::size_t n)
 {
     boost::corosio::count_alloc();
+    if (boost::corosio::alloc_fail)
+        throw std::bad_alloc{};
     if (void* p = std::malloc(n ? n : 1))
         return p;
     throw std::bad_alloc{};
@@ -126,11 +129,17 @@ void*
 operator new[](std::size_t n)
 {
     boost::corosio::count_alloc();
+    if (boost::corosio::alloc_fail)
+        throw std::bad_alloc{};
     if (void* p = std::malloc(n ? n : 1))
         return p;
     throw std::bad_alloc{};
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmismatched-new-delete"
+#endif
 void
 operator delete(void* p) noexcept
 {
@@ -151,18 +160,25 @@ operator delete[](void* p, std::size_t) noexcept
 {
     std::free(p);
 }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 // nothrow forms
 void*
 operator new(std::size_t n, std::nothrow_t const&) noexcept
 {
     boost::corosio::count_alloc();
+    if (boost::corosio::alloc_fail)
+        return nullptr;
     return std::malloc(n ? n : 1);
 }
 void*
 operator new[](std::size_t n, std::nothrow_t const&) noexcept
 {
     boost::corosio::count_alloc();
+    if (boost::corosio::alloc_fail)
+        return nullptr;
     return std::malloc(n ? n : 1);
 }
 void
@@ -182,6 +198,8 @@ void*
 operator new(std::size_t n, std::align_val_t align)
 {
     boost::corosio::count_alloc();
+    if (boost::corosio::alloc_fail)
+        throw std::bad_alloc{};
     if (void* p = boost::corosio::aligned_alloc_impl(
             n, static_cast<std::size_t>(align)))
         return p;
@@ -191,6 +209,8 @@ void*
 operator new[](std::size_t n, std::align_val_t align)
 {
     boost::corosio::count_alloc();
+    if (boost::corosio::alloc_fail)
+        throw std::bad_alloc{};
     if (void* p = boost::corosio::aligned_alloc_impl(
             n, static_cast<std::size_t>(align)))
         return p;
@@ -223,6 +243,8 @@ operator new(std::size_t n, std::align_val_t align, std::nothrow_t const&)
     noexcept
 {
     boost::corosio::count_alloc();
+    if (boost::corosio::alloc_fail)
+        return nullptr;
     return boost::corosio::aligned_alloc_impl(
         n, static_cast<std::size_t>(align));
 }
@@ -231,6 +253,8 @@ operator new[](std::size_t n, std::align_val_t align, std::nothrow_t const&)
     noexcept
 {
     boost::corosio::count_alloc();
+    if (boost::corosio::alloc_fail)
+        return nullptr;
     return boost::corosio::aligned_alloc_impl(
         n, static_cast<std::size_t>(align));
 }
