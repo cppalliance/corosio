@@ -9,7 +9,7 @@
 
 #include <boost/corosio/io_context.hpp>
 
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/await_context.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
@@ -31,7 +31,7 @@ namespace {
 
 struct bare_post_awaitable
 {
-    capy::continuation* cont;
+    capy::chain_state* st;
 
     bool await_ready() const noexcept
     {
@@ -41,17 +41,18 @@ struct bare_post_awaitable
     void
     await_suspend(std::coroutine_handle<> h, capy::await_context const* env) noexcept
     {
-        cont->h = h;
-        env->executor.post(*cont);
+        st->bind_root(h);
+        st->set_leaf(h);
+        env->executor.post(capy::coro_chain::from_address(st));
     }
 
     void await_resume() const noexcept {}
 };
 
 inline capy::task<>
-bare_post_task(capy::continuation* cont, bool& ran)
+bare_post_task(capy::chain_state* st, bool& ran)
 {
-    co_await bare_post_awaitable{cont};
+    co_await bare_post_awaitable{st};
     ran = true;
 }
 
@@ -258,13 +259,13 @@ struct continuation_post_test
         auto ex  = ioc.get_executor();
         bool ran = false;
 
-        // Allocate the continuation at the start of a fresh heap block
-        // so that any read before &cont lands in the ASan redzone — the
+        // Allocate the chain_state at the start of a fresh heap block
+        // so that any read before &st lands in the ASan redzone — the
         // worst-case layout for callers that subtract a struct offset
-        // from the continuation address.
-        auto cont = std::make_unique<capy::continuation>();
+        // from the chain_state address.
+        auto st = std::make_unique<capy::chain_state>();
 
-        capy::run_async(ex)(bare_post_task(cont.get(), ran));
+        capy::run_async(ex)(bare_post_task(st.get(), ran));
         ioc.run();
 
         BOOST_TEST(ran);
@@ -277,8 +278,8 @@ struct continuation_post_test
 };
 
 #ifndef COROSIO_TEST_HAS_TSAN
-// Assert post(continuation&) allocates nothing on backends that enqueue
-// continuations directly on the ready queue (reactor + io_uring).
+// Assert post(coro_chain&&) allocates nothing on backends that enqueue
+// chains directly on the ready queue (reactor + io_uring).
 template<auto Backend>
 struct continuation_zero_alloc_test
 {
@@ -287,12 +288,14 @@ struct continuation_zero_alloc_test
         io_context ioc(Backend);
         auto ex = ioc.get_executor();
 
-        capy::continuation cont{};
-        cont.h = std::noop_coroutine();
+        capy::chain_state st;
+        st.bind_root(std::noop_coroutine());
+        st.arm_root();
+        auto cont = capy::coro_chain::from_address(&st);
 
         alloc_count.store(0);
         alloc_armed.store(true, std::memory_order_relaxed);
-        ex.post(cont);
+        ex.post(std::move(cont));
         alloc_armed.store(false, std::memory_order_relaxed);
 
         BOOST_TEST(alloc_count.load() == 0LL);

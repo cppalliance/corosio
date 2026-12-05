@@ -1592,9 +1592,11 @@ struct signal_set_test
             std::ignore = co_await set.wait();
             ++count;
         };
-        capy::await_context env{ex, std::stop_token{}, nullptr};
+        capy::chain_state chain;
+        capy::await_context env{ex, std::stop_token{}, nullptr, &chain};
         std::optional<capy::task<>> parked;
         parked.emplace(waiter(s2, resumed2));
+        chain.bind(parked->handle(), ex);
         parked->await_suspend(std::noop_coroutine(), &env).resume();
 
         ioc.restart();

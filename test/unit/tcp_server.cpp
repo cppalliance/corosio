@@ -17,7 +17,7 @@
 #include <boost/corosio/test/socket_pair.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/ex/abandon.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
@@ -1479,7 +1479,7 @@ struct tcp_server_test
     struct held_executor
     {
         io_context* ctx_;
-        std::deque<capy::continuation>* q_;
+        std::deque<capy::coro_chain>* q_;
 
         bool operator==(held_executor const& o) const noexcept
         {
@@ -1494,15 +1494,15 @@ struct tcp_server_test
         void on_work_started() const noexcept {}
         void on_work_finished() const noexcept {}
 
-        std::coroutine_handle<> dispatch(capy::continuation& c) const
+        std::coroutine_handle<> dispatch(capy::coro_chain&& c) const
         {
-            q_->push_back(c);
+            q_->push_back(std::move(c));
             return std::noop_coroutine();
         }
 
-        void post(capy::continuation& c) const
+        void post(capy::coro_chain&& c) const
         {
-            q_->push_back(c);
+            q_->push_back(std::move(c));
         }
     };
 
@@ -1532,12 +1532,12 @@ struct tcp_server_test
             --*work_;
         }
 
-        std::coroutine_handle<> dispatch(capy::continuation&) const
+        std::coroutine_handle<> dispatch(capy::coro_chain&&) const
         {
             throw std::runtime_error("dispatch");
         }
 
-        void post(capy::continuation&) const
+        void post(capy::coro_chain&&) const
         {
             throw std::runtime_error("post");
         }
@@ -1655,7 +1655,7 @@ struct tcp_server_test
     void testQueuedAcceptLoopHopGivenUp()
     {
         io_context ioc(Backend);
-        std::deque<capy::continuation> q;
+        std::deque<capy::coro_chain> q;
         bool launched = false;
 
         class server : public tcp_server
@@ -1674,9 +1674,9 @@ struct tcp_server_test
         {
             while (n-- != 0 && !q.empty())
             {
-                auto c = q.front();
+                auto c = std::move(q.front());
                 q.pop_front();
-                c.h.resume();
+                c.resume();
             }
         };
 
@@ -1690,9 +1690,9 @@ struct tcp_server_test
             run_queued(q.size()); // the loop hops back, and stays queued
             while (!q.empty())
             {
-                auto c = q.front();
+                auto c = std::move(q.front());
                 q.pop_front();
-                capy::abandon(c);
+                c.reset();
             }
         }
         BOOST_TEST(!launched);

@@ -1121,8 +1121,6 @@ struct reactor_common_faults
     {
         struct yield_awaitable
         {
-            capy::continuation c{};
-
             bool await_ready() const noexcept
             {
                 return false;
@@ -1131,8 +1129,7 @@ struct reactor_common_faults
             void await_suspend(
                 std::coroutine_handle<> h, capy::await_context const* ac)
             {
-                c.h = h;
-                ac->executor.post(c);
+                ac->executor.post(ac->park(h));
             }
 
             void await_resume() noexcept {}

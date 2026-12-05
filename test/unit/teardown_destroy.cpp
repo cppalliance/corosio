@@ -578,12 +578,12 @@ struct teardown_destroy_test
     struct late_poster : capy::execution_context::service
     {
         io_context::executor_type ex;
-        capy::continuation* c;
+        capy::coro_chain* c;
 
         late_poster(
             capy::execution_context&,
             io_context::executor_type e,
-            capy::continuation& cc)
+            capy::coro_chain& cc)
             : ex(e)
             , c(&cc)
         {
@@ -591,7 +591,7 @@ struct teardown_destroy_test
 
         ~late_poster()
         {
-            ex.post(*c);
+            ex.post(std::move(*c));
         }
 
         void shutdown() override {}
@@ -604,7 +604,10 @@ struct teardown_destroy_test
         int down = 0;
         auto probe = [](destroy_count_t) -> capy::task<> { co_return; };
         auto t = probe(destroy_count_t(down));
-        capy::continuation c{t.handle()};
+        capy::chain_state st;
+        st.bind_root(t.handle());
+        st.arm_root();
+        auto c = capy::coro_chain::from_address(&st);
         t.release();
         {
             io_context ioc(Backend);

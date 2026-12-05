@@ -1577,28 +1577,30 @@ struct io_context_test
         BOOST_TEST_EQ(destroyed, 3);
     }
 
-    // Exercises scheduler shutdown drain on posted continuations.
+    // Exercises scheduler shutdown drain on posted coroutine chains.
     void testContinuationOpDestroyOnShutdown()
     {
         int destroyed = 0;
 
-        // Continuations live outside the io_context scope; the scheduler
-        // links them through their own reserved slot and destroys their
-        // coroutine frames on shutdown.
-        capy::continuation cont1;
-        capy::continuation cont2;
-        cont1.h = make_destroy_coro(destroyed);
-        cont2.h = make_destroy_coro(destroyed);
+        // Chain states live outside the io_context scope; the scheduler
+        // links them through their own work_node::next slot and destroys
+        // their coroutine frames on shutdown.
+        capy::chain_state st1;
+        capy::chain_state st2;
+        st1.bind_root(make_destroy_coro(destroyed));
+        st1.arm_root();
+        st2.bind_root(make_destroy_coro(destroyed));
+        st2.arm_root();
 
         {
             io_context ioc(Backend);
             auto ex = ioc.get_executor();
 
-            ex.post(cont1);
-            ex.post(cont2);
+            ex.post(capy::coro_chain::from_address(&st1));
+            ex.post(capy::coro_chain::from_address(&st2));
 
-            // io_context destructor drains the ready queue and calls
-            // h.destroy() on each queued continuation's handle.
+            // io_context destructor drains the ready queue and unwinds
+            // each queued coro_chain.
         }
 
         BOOST_TEST_EQ(destroyed, 2);

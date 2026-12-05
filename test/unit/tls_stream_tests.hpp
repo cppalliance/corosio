@@ -1886,8 +1886,6 @@ testCancelPendingRead(StreamFactory make_stream, bool owning)
 /// An awaitable that resumes its caller through the executor's queue.
 struct posted_resume
 {
-    capy::continuation c;
-
     bool await_ready() const noexcept
     {
         return false;
@@ -1895,8 +1893,7 @@ struct posted_resume
 
     void await_suspend(std::coroutine_handle<> h, capy::await_context const* env)
     {
-        c.h = h;
-        env->executor.post(c);
+        env->executor.post(env->park(h));
     }
 
     void await_resume() noexcept {}

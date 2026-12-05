@@ -68,7 +68,7 @@ struct cancel_probe_op : detail::uring_op
         detail::uring_op* base,
         int res,
         unsigned /*flags*/,
-        detail::ready_queue& local) noexcept
+        capy::work_queue& local) noexcept
     {
         base->res = res;
         local.push(base);

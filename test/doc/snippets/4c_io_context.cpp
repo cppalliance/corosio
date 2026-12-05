@@ -42,7 +42,7 @@ namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
 // end::assume[]
 
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/capy/task.hpp>
 
@@ -65,23 +65,24 @@ my_coroutine()
     co_return;
 }
 
-// Dispatching a continuation with no coroutine behind it would crash
+// Dispatching a chain with no coroutine behind it would crash
 // the loop; the fragment is compiled but never executed.
 [[maybe_unused]] void
 executor_ops_fragment(
     corosio::io_context& ioc,
-    capy::continuation& cont,
+    capy::coro_chain c1,
+    capy::coro_chain c2,
     std::coroutine_handle<> handle)
 {
     // tag::executor_ops[]
     auto ex = ioc.get_executor();
 
-    // Dispatch a continuation: symmetric transfer if inside run(),
+    // Dispatch a chain: symmetric transfer if inside run(),
     // otherwise post. Returns a handle to resume.
-    std::coroutine_handle<> next = ex.dispatch(cont);
+    std::coroutine_handle<> next = ex.dispatch(std::move(c1));
 
-    // Post a continuation: always queue for later execution
-    ex.post(cont);
+    // Post a chain: always queue for later execution
+    ex.post(std::move(c2));
 
     // Post a bare coroutine handle for later execution
     ex.post(handle);
