@@ -375,6 +375,11 @@ public:
                             ctx, pkey, static_cast<long>(pkeySz),
                             WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
                         setup_error_ = setup_error_ ? setup_error_ : 1;
+#if !defined(NO_CHECK_PRIVATE_KEY)
+                    if (cert && pkey &&
+                        wolfSSL_CTX_check_private_key(ctx) != WOLFSSL_SUCCESS)
+                        setup_error_ = setup_error_ ? setup_error_ : 1;
+#endif
                     if (ca)
                         wc_FreeCertList(ca, nullptr);
                     XFREE(pkey, nullptr, DYNAMIC_TYPE_PKCS);
@@ -484,6 +489,16 @@ public:
                     setup_error_ = setup_error_ ? setup_error_ : 1;
             }
         }
+
+#if !defined(NO_CHECK_PRIVATE_KEY)
+        if (cd.pkcs12_data.empty() &&
+            (!cd.certificate_chain.empty() || !cd.entity_certificate.empty()) &&
+            !cd.private_key.empty())
+        {
+            if (wolfSSL_CTX_check_private_key(ctx) != WOLFSSL_SUCCESS)
+                setup_error_ = setup_error_ ? setup_error_ : 1;
+        }
+#endif
 
         for (auto const& ca : cd.ca_certificates)
         {

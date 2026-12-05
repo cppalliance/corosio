@@ -575,6 +575,8 @@ struct wolfssl_engine_test
         testShutdownZeroReturnNoOutput();
         testHandshakeFatalGarbageInput();
         testGarbageDerCertificateFailsSetup();
+        testGarbageCertificateChainFailsSetup();
+        testMismatchedCertAndKeyFailsSetup();
         testInvertedVersionWindowFailsSetup();
         testGarbagePrivateKeyFailsSetup();
         testGarbageCaFailsSetup();
@@ -794,6 +796,42 @@ struct wolfssl_engine_test
 
         wssl_engine eng;
         BOOST_TEST(!!eng.init(ctx, tls_role::server, std::string()));
+    }
+
+    // A certificate chain that fails to parse must fail setup.
+    void testGarbageCertificateChainFailsSetup()
+    {
+        tls_context ctx;
+        std::ignore = ctx.use_certificate_chain("not a certificate");
+        std::ignore =
+            ctx.use_private_key(test::server_key_pem, tls_file_format::pem);
+
+        wssl_engine eng;
+        BOOST_TEST(!!eng.init(ctx, tls_role::server, std::string()));
+    }
+
+    // A certificate and private key that do not match must fail setup.
+    void testMismatchedCertAndKeyFailsSetup()
+    {
+        {
+            tls_context ctx;
+            std::ignore = ctx.use_certificate(
+                test::server_cert_pem, tls_file_format::pem);
+            std::ignore = ctx.use_private_key(
+                test::client_key_pem, tls_file_format::pem);
+
+            wssl_engine eng;
+            BOOST_TEST(!!eng.init(ctx, tls_role::server, std::string()));
+        }
+        {
+            tls_context ctx;
+            std::ignore = ctx.use_certificate_chain(test::server_fullchain_pem);
+            std::ignore = ctx.use_private_key(
+                test::server_key_pem, tls_file_format::pem);
+
+            wssl_engine eng;
+            BOOST_TEST(!!eng.init(ctx, tls_role::server, std::string()));
+        }
     }
 };
 

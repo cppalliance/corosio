@@ -24,6 +24,7 @@
 // The engine header is vendor-free; this single-vendor TU pulls in
 // the real headers itself for the native-handle tests (key update,
 // renegotiation).
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 
@@ -533,6 +534,9 @@ struct openssl_engine_test
         testDerCertificateAndKey();
         testPasswordTruncation();
         testGarbageDerCertificateFailsSetup();
+        testGarbageCertificateChainFailsSetup();
+        testCorruptIntermediateInChainFailsSetup();
+        testMismatchedCertAndKeyFailsSetup();
         testInvertedVersionWindowFailsSetup();
         testGarbagePrivateKeyFailsSetup();
         testGarbageCaFailsSetup();
@@ -541,6 +545,7 @@ struct openssl_engine_test
         testCorruptCaInBundleFailsSetup();
         testGarbagePkcs12FailsSetup();
         testGarbageCrlFailsSetup();
+        testDuplicateCrlAllowedAndClearsErrorQueue();
         testInvalidCipherListFailsSetup();
         testInvalidTls13CiphersuitesFailsSetup();
     }
@@ -854,6 +859,81 @@ struct openssl_engine_test
         ossl_engine eng;
         BOOST_TEST(!eng.init(ctx));
         BOOST_TEST(!!eng.check_context());
+    }
+
+    // A certificate chain whose leaf fails to parse must fail setup.
+    void testGarbageCertificateChainFailsSetup()
+    {
+        tls_context ctx;
+        std::ignore = ctx.use_certificate_chain("not a certificate");
+        std::ignore =
+            ctx.use_private_key(test::server_key_pem, tls_file_format::pem);
+
+        ossl_engine eng;
+        BOOST_TEST(!eng.init(ctx));
+        BOOST_TEST(!!eng.check_context());
+    }
+
+    // A corrupt intermediate certificate after a valid leaf in a chain
+    // must fail setup rather than silently sending a partial chain.
+    void testCorruptIntermediateInChainFailsSetup()
+    {
+        tls_context ctx;
+        std::ignore = ctx.use_certificate_chain(
+            std::string(test::chain_server_cert_pem) +
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        std::ignore = ctx.use_private_key(
+            test::chain_server_key_pem, tls_file_format::pem);
+
+        ossl_engine eng;
+        BOOST_TEST(!eng.init(ctx));
+        BOOST_TEST(!!eng.check_context());
+    }
+
+    // A certificate and private key that do not match must fail setup.
+    void testMismatchedCertAndKeyFailsSetup()
+    {
+        {
+            tls_context ctx;
+            std::ignore = ctx.use_certificate(
+                test::server_cert_pem, tls_file_format::pem);
+            std::ignore = ctx.use_private_key(
+                test::client_key_pem, tls_file_format::pem);
+
+            ossl_engine eng;
+            BOOST_TEST(!eng.init(ctx));
+            BOOST_TEST(!!eng.check_context());
+        }
+        {
+            tls_context ctx;
+            std::ignore = ctx.use_certificate_chain(test::server_fullchain_pem);
+            std::ignore = ctx.use_private_key(
+                test::server_key_pem, tls_file_format::pem);
+
+            ossl_engine eng;
+            BOOST_TEST(!eng.init(ctx));
+            BOOST_TEST(!!eng.check_context());
+        }
+    }
+
+    // Adding the same CRL twice is tolerated (already in hash table) and
+    // leaves OpenSSL's thread-local error queue clean.
+    void testDuplicateCrlAllowedAndClearsErrorQueue()
+    {
+        tls_context ctx;
+        std::ignore =
+            ctx.use_certificate(test::server_cert_pem, tls_file_format::pem);
+        std::ignore =
+            ctx.use_private_key(test::server_key_pem, tls_file_format::pem);
+        ctx.set_revocation_policy(tls_revocation_policy::hard_fail);
+        std::ignore = ctx.add_crl(test::revoked_crl_pem);
+        std::ignore = ctx.add_crl(test::revoked_crl_pem);
+
+        ERR_clear_error();
+        ossl_engine eng;
+        BOOST_TEST(!eng.init(ctx));
+        BOOST_TEST(!eng.check_context());
+        BOOST_TEST_EQ(ERR_peek_error(), 0ul);
     }
 };
 

@@ -418,10 +418,12 @@ public:
                             p12, cd.pkcs12_password.c_str(), &pkey, &cert,
                             &chain))
                     {
-                        if (cert)
-                            SSL_CTX_use_certificate(ctx_, cert);
-                        if (pkey)
-                            SSL_CTX_use_PrivateKey(ctx_, pkey);
+                        if (cert && !SSL_CTX_use_certificate(ctx_, cert))
+                            setup_failed_ = true;
+                        if (pkey && !SSL_CTX_use_PrivateKey(ctx_, pkey))
+                            setup_failed_ = true;
+                        if (cert && pkey && !SSL_CTX_check_private_key(ctx_))
+                            setup_failed_ = true;
                         if (chain)
                             for (int i = 0; i < sk_X509_num(chain); ++i)
                             {
@@ -468,13 +470,15 @@ public:
                     cert = d2i_X509_bio(bio, nullptr);
                 if (cert)
                 {
-                    SSL_CTX_use_certificate(ctx_, cert);
+                    if (!SSL_CTX_use_certificate(ctx_, cert))
+                        setup_failed_ = true;
                     X509_free(cert);
                 }
                 else
                 {
                     setup_failed_ = true;
                 }
+                ERR_clear_error();
                 BIO_free(bio);
             }
             else
@@ -494,18 +498,38 @@ public:
                     PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
                 if (entity)
                 {
-                    SSL_CTX_use_certificate(ctx_, entity);
+                    if (!SSL_CTX_use_certificate(ctx_, entity))
+                        setup_failed_ = true;
                     X509_free(entity);
-                }
 
-                X509* cert;
-                while ((cert = PEM_read_bio_X509(
-                            bio, nullptr, nullptr, nullptr)) != nullptr)
+                    X509* cert;
+                    while ((cert = PEM_read_bio_X509(
+                                bio, nullptr, nullptr, nullptr)) != nullptr)
+                    {
+                        // SSL_CTX_add_extra_chain_cert takes ownership
+                        // only on success.
+                        if (!SSL_CTX_add_extra_chain_cert(ctx_, cert))
+                        {
+                            X509_free(cert);
+                            setup_failed_ = true;
+                        }
+                    }
+                    unsigned long const err = ERR_peek_last_error();
+                    if (err != 0 &&
+                        (ERR_GET_LIB(err) != ERR_LIB_PEM ||
+                         ERR_GET_REASON(err) != PEM_R_NO_START_LINE))
+                        setup_failed_ = true;
+                }
+                else
                 {
-                    SSL_CTX_add_extra_chain_cert(ctx_, cert);
+                    setup_failed_ = true;
                 }
                 ERR_clear_error();
                 BIO_free(bio);
+            }
+            else
+            {
+                setup_failed_ = true;
             }
         }
 
@@ -533,7 +557,8 @@ public:
                 // inexplicable handshake error.
                 if (pkey)
                 {
-                    SSL_CTX_use_PrivateKey(ctx_, pkey);
+                    if (!SSL_CTX_use_PrivateKey(ctx_, pkey))
+                        setup_failed_ = true;
                     EVP_PKEY_free(pkey);
                 }
                 else
@@ -547,6 +572,15 @@ public:
             {
                 setup_failed_ = true;
             }
+        }
+
+        if (cd.pkcs12_data.empty() &&
+            (!cd.entity_certificate.empty() || !cd.certificate_chain.empty()) &&
+            !cd.private_key.empty())
+        {
+            if (!SSL_CTX_check_private_key(ctx_))
+                setup_failed_ = true;
+            ERR_clear_error();
         }
 
         X509_STORE* store = SSL_CTX_get_cert_store(ctx_);
@@ -622,7 +656,10 @@ public:
                 }
                 if (crl)
                 {
-                    X509_STORE_add_crl(store, crl);
+                    if (X509_STORE_add_crl(store, crl) != 1 &&
+                        ERR_GET_REASON(ERR_peek_last_error()) !=
+                            X509_R_CERT_ALREADY_IN_HASH_TABLE)
+                        setup_failed_ = true;
                     X509_CRL_free(crl);
                 }
                 else
@@ -632,6 +669,7 @@ public:
                     // fails closed rather than weakening revocation.
                     setup_failed_ = true;
                 }
+                ERR_clear_error();
                 BIO_free(bio);
             }
             X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK);
