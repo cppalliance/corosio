@@ -88,6 +88,57 @@ class native_resolver : public resolver
         }
     };
 
+    struct native_resolve_host_awaitable
+        : detail::value_op_base<
+              native_resolve_host_awaitable,
+              std::vector<endpoint>>
+    {
+        native_resolver& self_;
+        std::string host_;
+        resolve_flags flags_;
+
+        native_resolve_host_awaitable(
+            native_resolver& self,
+            std::string_view host,
+            resolve_flags flags) noexcept
+            : self_(self)
+            , host_(host)
+            , flags_(flags)
+        {
+        }
+
+        std::coroutine_handle<>
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        {
+            return self_.get_impl().resolve(
+                std::move(cont), ex, host_, {}, flags_, this->token_,
+                &this->ec_, &this->value_);
+        }
+
+        [[nodiscard]] capy::results<std::vector<ip_address>>
+        await_resume() const
+        {
+            std::vector<ip_address> addrs;
+            addrs.reserve(this->value_.size());
+            for (auto const& entry : this->value_)
+            {
+                auto a         = entry.address();
+                bool duplicate = false;
+                for (auto const& seen : addrs)
+                {
+                    if (seen == a)
+                    {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate)
+                    addrs.push_back(a);
+            }
+            return {this->ec_, std::move(addrs)};
+        }
+    };
+
     struct native_reverse_awaitable
         : detail::value_op_base<native_reverse_awaitable, endpoint_name>
     {
@@ -190,6 +241,38 @@ public:
         std::string_view host, std::string_view service, resolve_flags flags)
     {
         return native_resolve_awaitable(*this, host, service, flags);
+    }
+
+    /** Asynchronously resolve a host name to addresses.
+
+        Calls the backend implementation directly, bypassing virtual
+        dispatch. Otherwise identical to the host-only overload of
+        @ref resolver::resolve.
+
+        This resolver must outlive the returned awaitable.
+
+        @param host The host name or numeric address string.
+
+        @return An awaitable yielding `results<std::vector<ip_address>>`.
+    */
+    [[nodiscard]] auto resolve(std::string_view host)
+    {
+        return native_resolve_host_awaitable(
+            *this, host, resolve_flags::none);
+    }
+
+    /** Asynchronously resolve a host name to addresses with flags.
+
+        This resolver must outlive the returned awaitable.
+
+        @param host The host name or numeric address string.
+        @param flags Flags controlling resolution behavior.
+
+        @return An awaitable yielding `results<std::vector<ip_address>>`.
+    */
+    [[nodiscard]] auto resolve(std::string_view host, resolve_flags flags)
+    {
+        return native_resolve_host_awaitable(*this, host, flags);
     }
 
     /** Asynchronously reverse-resolve an endpoint.
