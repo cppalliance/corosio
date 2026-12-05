@@ -17,6 +17,7 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/native/detail/select/select_traits.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
@@ -42,6 +43,9 @@ loopback()
 }
 
 } // namespace
+
+// The tests below check against FD_SETSIZE, the library against this.
+static_assert(corosio::detail::select_traits::max_descriptor == FD_SETSIZE);
 
 struct select_faults
 {
@@ -258,9 +262,24 @@ struct select_faults
        a number at or above FD_SETSIZE has nowhere to go and FD_SET on
        it would write past the set. Every entry point that can be
        handed such a number rejects it instead, and the rejection is
-       what these three tests drive: adoption (validate_assigned_fd),
-       creation (set_fd_options) and acceptance (accept_policy).
+       what these four tests drive: the self-pipe (select_scheduler),
+       adoption (validate_assigned_fd), creation (set_fd_options) and
+       acceptance (accept_policy).
     */
+    void testConstructAboveFdSetsize()
+    {
+        fd_wall wall;
+        if (!wall.ok())
+        {
+            skip_no_high_fd("testConstructAboveFdSetsize");
+            return;
+        }
+        int const before = open_fds();
+        expect_system_error(
+            [] { io_context ioc(select); }, std::errc::too_many_files_open);
+        BOOST_TEST_EQ(open_fds(), before);
+    }
+
     void testAssignAboveFdSetsize()
     {
         io_context ioc(select);
@@ -451,6 +470,7 @@ struct select_faults
 #endif
         testRunLoopFaults();
         testInterruptWriteFails();
+        testConstructAboveFdSetsize();
         testAssignAboveFdSetsize();
         testOpenAboveFdSetsize();
         testAcceptAboveFdSetsize();

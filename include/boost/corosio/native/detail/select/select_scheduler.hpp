@@ -73,6 +73,10 @@ public:
 
         @param ctx Reference to the owning execution_context.
         @param concurrency_hint Hint for expected thread count (unused).
+
+        @throws std::system_error if the self-pipe cannot be created,
+            or with `EMFILE` if its read end is at or above FD_SETSIZE,
+            which an fd_set cannot hold.
     */
     select_scheduler(capy::execution_context& ctx, int concurrency_hint = -1);
 
@@ -84,19 +88,6 @@ public:
 
     /// Shut down the scheduler, draining pending operations.
     void shutdown() override;
-
-    /** Return the maximum file descriptor value supported.
-
-        Returns FD_SETSIZE - 1, the maximum fd value that can be
-        monitored by select(). Operations with fd >= FD_SETSIZE
-        will fail with EINVAL.
-
-        @return The maximum supported file descriptor value.
-    */
-    static constexpr int max_fd() noexcept
-    {
-        return FD_SETSIZE - 1;
-    }
 
     /** Register a descriptor for persistent monitoring.
 
@@ -161,15 +152,21 @@ private:
     // Per-fd tracking for fd_set building
     mutable std::unordered_map<int, reactor_descriptor_state*>
         registered_descs_;
-    mutable int max_fd_ = -1;
 };
 
 inline select_scheduler::select_scheduler(capy::execution_context&, int)
     : pipe_fds_{-1, -1}
-    , max_fd_(-1)
 {
     if (::pipe(pipe_fds_) < 0)
         detail::throw_system_error(make_err(errno), "pipe");
+
+    // The read end goes into an fd_set.
+    if (pipe_fds_[0] >= select_traits::max_descriptor)
+    {
+        ::close(pipe_fds_[0]);
+        ::close(pipe_fds_[1]);
+        detail::throw_system_error(make_err(EMFILE), "pipe");
+    }
 
     for (int i = 0; i < 2; ++i)
     {
@@ -221,7 +218,7 @@ inline std::error_code
 select_scheduler::register_descriptor(
     int fd, reactor_descriptor_state* desc) const
 {
-    if (fd < 0 || fd >= FD_SETSIZE)
+    if (fd < 0 || fd >= select_traits::max_descriptor)
         return make_err(EMFILE);
 
     // A completion queued by an earlier registration of the same state
@@ -252,8 +249,6 @@ select_scheduler::register_descriptor(
         {
             return make_err(ENOMEM);
         }
-        if (fd > max_fd_)
-            max_fd_ = fd;
     }
 
     interrupt_reactor();
@@ -270,16 +265,6 @@ select_scheduler::deregister_descriptor(int fd) const
         return;
 
     registered_descs_.erase(it);
-
-    if (fd == max_fd_)
-    {
-        max_fd_ = pipe_fds_[0];
-        for (auto& [registered_fd, state] : registered_descs_)
-        {
-            if (registered_fd > max_fd_)
-                max_fd_ = registered_fd;
-        }
-    }
 }
 
 inline void
@@ -353,7 +338,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         reactor_descriptor_state* desc;
         std::uint32_t want;
     };
-    fd_entry snapshot[FD_SETSIZE];
+    fd_entry snapshot[select_traits::max_descriptor];
     int snapshot_count = 0;
 
     // The caller may have released the lock to hand queued work to a
@@ -363,7 +348,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
 
     for (auto& [fd, desc] : registered_descs_)
     {
-        if (snapshot_count < FD_SETSIZE)
+        if (snapshot_count < select_traits::max_descriptor)
         {
             conditionally_enabled_mutex::scoped_lock desc_lock(desc->mutex);
             snapshot[snapshot_count].fd   = fd;
