@@ -826,6 +826,15 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
     // Apply per-session config (SNI + hostname verification)
     if (role == tls_role::client && !hostname.empty())
     {
+        // Reject embedded NUL bytes before handing hostname to NUL-terminated
+        // WolfSSL C-string APIs so length-aware checks and verification agree.
+        if (hostname.find('\0') != std::string::npos)
+        {
+            wolfSSL_free(ssl_);
+            ssl_ = nullptr;
+            return std::make_error_code(std::errc::invalid_argument);
+        }
+
         if (is_ip_literal(hostname))
         {
             // RFC 6066 excludes IP literals from SNI; the literal

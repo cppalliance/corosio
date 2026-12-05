@@ -43,6 +43,11 @@ tls_method_compat() noexcept
 inline bool
 apply_hostname_verification(SSL* ssl, std::string const& hostname)
 {
+    // Reject embedded NUL bytes before handing hostname to NUL-terminated
+    // OpenSSL C-string APIs so length-aware checks and verification agree.
+    if (hostname.find('\0') != std::string::npos)
+        return false;
+
     // SSL_clear retains a previously applied name; an empty hostname
     // must clear SNI and the verify-param host or a reset stream
     // would leak the old peer's name into the next handshake

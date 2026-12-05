@@ -984,6 +984,93 @@ testHostnameIpLiteral(StreamFactory make_stream, bool ip_supported)
         m2.close();
 }
 
+/** A hostname containing an embedded NUL byte must be rejected
+    before any handshake bytes go on the wire, rather than letting
+    NUL-terminated C APIs silently truncate the name. */
+template<typename StreamFactory>
+void
+testHostnameEmbeddedNul(StreamFactory make_stream)
+{
+    using namespace std::string_view_literals;
+
+    std::string_view const cases[] = {
+        "www.example.com\0evil.example.com"sv,
+        "\0www.example.com"sv,
+        "www.example.com\0"sv,
+    };
+
+    for (auto bad_host : cases)
+    {
+        io_context ioc;
+        auto [m1, m2] = must(corosio::test::make_mocket_pair(ioc));
+
+        auto client_ctx = make_client_context();
+        auto server_ctx = make_server_context();
+
+        std::size_t sni_count = 0;
+        server_ctx.set_servername_callback(
+            [&sni_count](std::string_view) -> bool {
+                ++sni_count;
+                return true;
+            });
+
+        auto client = make_stream(m1, client_ctx);
+        auto server = make_stream(m2, server_ctx);
+
+        client.set_hostname(bad_host);
+
+        std::error_code client_ec;
+        auto hs_client = [&]() -> capy::task<> {
+            auto [ec] = co_await client.handshake(tls_role::client);
+            client_ec = ec;
+            m1.close();
+            m2.close();
+        };
+        auto hs_server = [&]() -> capy::task<> {
+            std::ignore = co_await server.handshake(tls_role::server);
+        };
+        capy::run_async(ioc.get_executor())(hs_client());
+        capy::run_async(ioc.get_executor())(hs_server());
+        ioc.run();
+
+        BOOST_TEST(client_ec == std::errc::invalid_argument);
+        BOOST_TEST_EQ(sni_count, 0u);
+    }
+
+    // After a rejected embedded-NUL handshake, updating the hostname
+    // to a valid name and retrying succeeds cleanly.
+    {
+        io_context ioc;
+        auto [m1, m2] = must(corosio::test::make_mocket_pair(ioc));
+
+        auto client_ctx = make_client_context();
+        auto server_ctx = make_server_context();
+
+        auto client = make_stream(m1, client_ctx);
+        auto server = make_stream(m2, server_ctx);
+
+        client.set_hostname("www.example.com\0evil.example.com"sv);
+        std::error_code bad_ec;
+        auto hs_bad = [&]() -> capy::task<> {
+            auto [ec] = co_await client.handshake(tls_role::client);
+            bad_ec    = ec;
+        };
+        capy::run_async(ioc.get_executor())(hs_bad());
+        ioc.run();
+        ioc.restart();
+        BOOST_TEST(bad_ec == std::errc::invalid_argument);
+
+        client.set_hostname("www.example.com");
+        hostname_test_detail::run_hostname_round(
+            ioc, client, server, m1, m2, true);
+
+        if (m1.is_open())
+            m1.close();
+        if (m2.is_open())
+            m2.close();
+    }
+}
+
 /** A freshly constructed stream reports no negotiated ALPN protocol.
 
     The accessor must return an empty view before any handshake, on

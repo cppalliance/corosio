@@ -668,6 +668,7 @@ struct openssl_stream_test
         test::testShutdownTruncation(make_stream);
         test::testHostnameRetryAfterFailure(make_stream);
         test::testHostnameIpLiteral(make_stream, /*ip_supported=*/true);
+        test::testHostnameEmbeddedNul(make_stream);
         test::testAlpnAccessorEmpty(make_stream);
         test::testAlpn(make_stream, /*alpn_supported=*/true);
         test::testAlpnNoOverlap(make_stream, /*alpn_supported=*/true);
