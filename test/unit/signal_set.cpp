@@ -1552,6 +1552,74 @@ struct signal_set_test
         BOOST_TEST(result == std::errc::operation_not_supported);
     }
 
+    // Issue #454: corosio_signal_handler must not re-install itself after
+    // registration_count drops to 0.
+    void testSignalHandlerNotReinstalledAfterRemove()
+    {
+        // Deterministic check: an in-flight invocation of the installed
+        // handler after the last registration has been removed must leave
+        // SIG_DFL in place.
+        {
+            io_context ioc(Backend);
+            signal_set s(ioc);
+            BOOST_TEST(!s.add(SIGINT));
+
+            auto handler = std::signal(SIGINT, SIG_DFL);
+            BOOST_TEST(handler != SIG_DFL);
+            BOOST_TEST(handler != SIG_ERR);
+            if (handler != SIG_DFL && handler != SIG_ERR)
+            {
+                std::signal(SIGINT, handler);
+                BOOST_TEST(!s.remove(SIGINT));
+
+                // Simulate an in-flight signal handler completing after
+                // remove() has already restored SIG_DFL.
+                handler(SIGINT);
+
+                auto after = std::signal(SIGINT, SIG_DFL);
+                BOOST_TEST(after == SIG_DFL);
+            }
+        }
+
+        // Concurrent check: a woken coroutine removing the last signal_set
+        // registration on the io_context thread while std::raise() is still
+        // returning from corosio_signal_handler must leave SIG_DFL in place.
+        for (int i = 0; i < 200; ++i)
+        {
+            io_context ioc(Backend);
+            signal_set s(ioc, SIGINT);
+            std::atomic<bool> waiting{false};
+            std::atomic<bool> removed{false};
+
+            auto task = [&]() -> capy::task<> {
+                waiting.store(true, std::memory_order_release);
+                auto [ec, sig] = co_await s.wait();
+                std::ignore    = ec;
+                std::ignore    = sig;
+                std::ignore    = s.remove(SIGINT);
+                removed.store(true, std::memory_order_release);
+            };
+            capy::run_async(ioc.get_executor())(task());
+
+            std::thread runner([&] { ioc.run(); });
+
+            while (!waiting.load(std::memory_order_acquire))
+                std::this_thread::yield();
+
+            // Raise from this thread while runner thread is parked in IOCP;
+            // runner can wake and call s.remove(SIGINT) before std::raise()
+            // returns from corosio_signal_handler.
+            std::raise(SIGINT);
+
+            runner.join();
+            BOOST_TEST(removed.load(std::memory_order_acquire));
+
+            auto after = std::signal(SIGINT, SIG_DFL);
+            if (!BOOST_TEST(after == SIG_DFL))
+                break;
+        }
+    }
+
 #endif // BOOST_COROSIO_POSIX
 
     // A wait that completes from an already-queued signal posts its
@@ -1980,6 +2048,7 @@ struct signal_set_test
 #else
         // Signal flags tests (Windows only)
         testFlagsNotSupportedOnWindows();
+        testSignalHandlerNotReinstalledAfterRemove();
 #endif
 
         testShutdownReleasesRegistration();

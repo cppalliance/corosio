@@ -96,9 +96,11 @@
 
     1. corosio_signal_handler() (C handler, must be async-signal-safe)
        - Called by the OS when a signal arrives
-       - Delegates to deliver_signal() and re-registers itself (Windows resets to SIG_DFL)
+       - Delegates to deliver_signal()
 
     2. deliver_signal() broadcasts to all win_signals services:
+       - Under state->mutex, re-registers corosio_signal_handler() if registrations
+         remain (Windows resets to SIG_DFL on delivery)
        - If a signal_set is waiting (impl->waiting_ == true), complete it immediately
          by posting the signal_op to the scheduler
        - Otherwise, increment reg->undelivered to queue the signal for later
@@ -314,10 +316,6 @@ extern "C" inline void
 corosio_signal_handler(int signal_number)
 {
     win_signals::deliver_signal(signal_number);
-
-    // Windows uses "one-shot" semantics: the handler reverts to SIG_DFL
-    // after each delivery. Re-register to maintain our handler.
-    ::signal(signal_number, corosio_signal_handler);
 }
 
 } // namespace signal_detail
@@ -869,6 +867,15 @@ win_signals::deliver_signal(int signal_number)
 
     signal_detail::signal_state* state = signal_detail::get_signal_state();
     std::lock_guard<std::mutex> lock(state->mutex);
+
+    if (state->registration_count[signal_number] == 0)
+        return;
+
+    // Windows uses "one-shot" semantics: the handler reverts to SIG_DFL
+    // after each delivery. Re-register under state->mutex while at least
+    // one registration remains, so a concurrent remove()/clear() restoring
+    // SIG_DFL cannot be overwritten after registration_count drops to 0.
+    ::signal(signal_number, signal_detail::corosio_signal_handler);
 
     // Deliver to all services. We hold state->mutex while iterating, and
     // acquire each service's mutex_ inside (matching the lock order used by
