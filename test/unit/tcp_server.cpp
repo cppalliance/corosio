@@ -537,6 +537,160 @@ struct tcp_server_test
         BOOST_TEST_EQ(b.local_endpoint().port(), port_a);
     }
 
+    void testJoinMovedFrom()
+    {
+        io_context ioc(Backend);
+        test_server src(ioc);
+        test_server dst(std::move(src));
+        src.join();
+        BOOST_TEST_PASS();
+    }
+
+    // Executor that forwards to io_context's executor, throwing on
+    // a designated dispatch call.
+    struct throwing_dispatch_executor
+    {
+        io_context::executor_type inner_;
+        int* dispatches_;
+        int* throw_on_;
+
+        bool operator==(throwing_dispatch_executor const& o) const noexcept
+        {
+            return inner_ == o.inner_ && dispatches_ == o.dispatches_;
+        }
+
+        io_context& context() const noexcept
+        {
+            return inner_.context();
+        }
+
+        void on_work_started() const noexcept
+        {
+            inner_.on_work_started();
+        }
+
+        void on_work_finished() const noexcept
+        {
+            inner_.on_work_finished();
+        }
+
+        std::coroutine_handle<> dispatch(capy::coro_chain&& c) const
+        {
+            if (++(*dispatches_) == *throw_on_)
+                throw std::runtime_error("dispatch");
+            return inner_.dispatch(std::move(c));
+        }
+
+        void post(capy::coro_chain&& c) const
+        {
+            inner_.post(std::move(c));
+        }
+    };
+
+    void testStartThrowsRollsBackActiveAccepts()
+    {
+        // Case 1: first accept loop launch throws (0 launched).
+        {
+            io_context ioc(Backend);
+            int dispatches = 0;
+            int throw_on   = 1;
+
+            class srv_t : public tcp_server
+            {
+            public:
+                srv_t(io_context& ctx, throwing_dispatch_executor ex)
+                    : tcp_server(ctx, ex)
+                {
+                    set_workers(make_test_workers(ctx, 1));
+                }
+            };
+
+            srv_t srv(
+                ioc,
+                throwing_dispatch_executor{
+                    ioc.get_executor(), &dispatches, &throw_on});
+            BOOST_TEST(!srv.bind(endpoint(ipv4_address::loopback(), 0)));
+
+            BOOST_TEST_THROWS(srv.start(), std::runtime_error);
+            BOOST_TEST_EQ(dispatches, 1);
+
+            // Server should be back in stopped state with active_accepts == 0
+            // so a subsequent start() launches normally.
+            throw_on = 0;
+            bool restarted = false;
+            try
+            {
+                srv.start();
+                restarted = true;
+            }
+            catch (...)
+            {
+            }
+            BOOST_TEST(restarted);
+            BOOST_TEST_EQ(dispatches, 2);
+            if (restarted && dispatches == 2)
+            {
+                srv.stop();
+                ioc.restart();
+                ioc.run();
+                srv.join();
+            }
+        }
+
+        // Case 2: second of two accept loop launches throws (1 launched).
+        {
+            io_context ioc(Backend);
+            int dispatches = 0;
+            int throw_on   = 2;
+
+            class srv_t : public tcp_server
+            {
+            public:
+                srv_t(io_context& ctx, throwing_dispatch_executor ex)
+                    : tcp_server(ctx, ex)
+                {
+                    set_workers(make_test_workers(ctx, 2));
+                }
+            };
+
+            srv_t srv(
+                ioc,
+                throwing_dispatch_executor{
+                    ioc.get_executor(), &dispatches, &throw_on});
+            BOOST_TEST(!srv.bind(endpoint(ipv4_address::loopback(), 0)));
+            BOOST_TEST(!srv.bind(endpoint(ipv4_address::loopback(), 0)));
+
+            BOOST_TEST_THROWS(srv.start(), std::runtime_error);
+            BOOST_TEST_EQ(dispatches, 2);
+
+            // Stop and drain the 1 launched accept loop.
+            throw_on = 0;
+            srv.stop();
+            ioc.restart();
+            ioc.run();
+
+            // active_accepts must be 0 now, so start() succeeds without
+            // throwing "previous session not joined" and join() does not hang.
+            bool restarted = false;
+            try
+            {
+                srv.start();
+                restarted = true;
+            }
+            catch (...)
+            {
+            }
+            BOOST_TEST(restarted);
+            if (restarted)
+            {
+                srv.stop();
+                ioc.restart();
+                ioc.run();
+                srv.join();
+            }
+        }
+    }
+
     void testLauncherDtorReturnsWorker()
     {
         // worker_base::run() never invokes the launcher; the launcher
@@ -2191,6 +2345,8 @@ struct tcp_server_test
         testRelistenAfterClose();
         testMoveConstruct();
         testMoveAssign();
+        testStartThrowsRollsBackActiveAccepts();
+        testJoinMovedFrom();
         testLocalEndpointOutOfRange();
         testWaitersWakeOnWorkerReturn();
         testLauncherDoubleInvokeThrows();
