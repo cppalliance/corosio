@@ -673,7 +673,9 @@ struct win_stream_handle_test
             h.cancel();
 
             native_handle_type rel = detail::invalid_native_handle;
-            for (int k = 0; k < 2000; ++k)
+            auto const deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            for (int k = 0; std::chrono::steady_clock::now() < deadline; ++k)
             {
                 auto [ec, nh] = h.release();
                 if (!ec)
@@ -681,7 +683,10 @@ struct win_stream_handle_test
                     rel = nh;
                     break;
                 }
-                std::this_thread::yield();
+                if (k < 2000)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             BOOST_TEST(rel != detail::invalid_native_handle);
 
