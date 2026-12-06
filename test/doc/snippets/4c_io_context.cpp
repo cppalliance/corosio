@@ -42,7 +42,7 @@ namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
 // end::assume[]
 
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/capy/task.hpp>
 

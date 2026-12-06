@@ -16,7 +16,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/file_service.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/detail/object_pool.hpp>

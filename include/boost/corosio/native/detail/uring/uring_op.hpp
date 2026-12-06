@@ -15,7 +15,7 @@
 #if BOOST_COROSIO_HAS_URING
 
 #include <boost/corosio/native/detail/coro_op.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 // Forward declare to avoid circular include with uring_scheduler.hpp.
 namespace boost::corosio::detail {

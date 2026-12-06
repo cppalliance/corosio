@@ -11,7 +11,7 @@
 #define BOOST_COROSIO_DETAIL_OP_BASE_HPP
 
 #include <boost/capy/error.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/results.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/ex/await_context.hpp>

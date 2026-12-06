@@ -17,7 +17,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/stream_file.hpp>
 #include <boost/corosio/file_base.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_handle.hpp>

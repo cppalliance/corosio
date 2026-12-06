@@ -20,7 +20,7 @@
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 
 #include <coroutine>

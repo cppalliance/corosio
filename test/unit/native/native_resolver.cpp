@@ -24,7 +24,7 @@
 #include <vector>
 
 #if BOOST_COROSIO_POSIX
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <cerrno>
 #include <coroutine>
 #include <netdb.h>
@@ -316,7 +316,7 @@ struct posix_resolver_gai_error_test
             return std::noop_coroutine();
         }
 
-        void post(capy::coro_chain&&) const noexcept {}
+        void post(capy::work_item&&) const noexcept {}
     };
 
     void testEaiSystemDoesNotReadSchedulerErrno()

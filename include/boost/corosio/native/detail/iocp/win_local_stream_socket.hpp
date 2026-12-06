@@ -18,7 +18,7 @@
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
 #include <boost/corosio/wait_type.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>

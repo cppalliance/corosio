@@ -13,7 +13,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/work.hpp>
 
 #include <cstdint>
 #include <utility>

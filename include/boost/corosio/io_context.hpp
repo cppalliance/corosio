@@ -15,7 +15,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/platform.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/capy/ex/frame_allocator.hpp>
 
@@ -798,33 +798,34 @@ public:
         return std::noop_coroutine();
     }
 
-    /** Post a coroutine chain for deferred execution.
+    /** Post a work item for deferred execution.
 
-        Enqueues `c` directly on the scheduler's ready queue.
-        No heap allocation occurs.
+        Enqueues `w` directly on the scheduler's ready queue.
+        No heap allocation occurs. Because `capy::coro_chain` inherits
+        from `capy::work_item`, coroutine chains bind directly here.
 
-        @param c The coroutine chain to enqueue.
+        @param w The work item to enqueue.
 
         @pre The associated context must outlive this call. Posting
             concurrently with, or after, the context's destruction is
             undefined behavior.
     */
-    void post(capy::coro_chain&& c) const
+    void post(capy::work_item&& w) const
     {
-        ctx_->sched_->post(std::move(c));
+        ctx_->sched_->post(std::move(w));
     }
 
     /** Post a bare coroutine handle for deferred execution.
 
         Heap-allocates a `scheduler_op` to wrap the handle. A caller
-        that owns a `capy::coro_chain` can post it directly
-        via the `post(capy::coro_chain&&)` overload to avoid the
-        allocation.
+        that owns a `capy::coro_chain` or `capy::work_item` can post
+        it directly via the `post(capy::work_item&&)` overload to avoid
+        the allocation.
 
         A handle still queued when the context is torn down is
         destroyed alone, since it carries no owner to unwind its chain
         from. Post a coroutine that another frame awaits through the
-        `post(capy::coro_chain&&)` overload.
+        `post(capy::work_item&&)` overload.
 
         @param h The coroutine handle to post.
 

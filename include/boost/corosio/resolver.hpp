@@ -26,7 +26,7 @@
 
 #include <cassert>
 #include <concepts>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 #include <coroutine>
 #include <stop_token>

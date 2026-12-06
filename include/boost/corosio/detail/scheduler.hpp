@@ -16,7 +16,7 @@
 #include <boost/corosio/detail/except.hpp>
 #include <boost/corosio/detail/thread_local_ptr.hpp>
 
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/work.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
 #include <atomic>
@@ -56,8 +56,8 @@ public:
     /// Post a scheduler operation for deferred execution.
     virtual void post(scheduler_op*) const = 0;
 
-    /// Post a coroutine chain for deferred execution (zero-allocation).
-    virtual void post(capy::coro_chain&&) const = 0;
+    /// Post a work item for deferred execution (zero-allocation).
+    virtual void post(capy::work_item&&) const = 0;
 
     /// Increment the outstanding work count.
     virtual void work_started() noexcept = 0;

@@ -1074,9 +1074,9 @@ struct random_access_file_test
             return inner_.dispatch(std::move(c));
         }
 
-        void post(capy::coro_chain&& c) const
+        void post(capy::work_item&& w) const
         {
-            inner_.post(std::move(c));
+            inner_.post(std::move(w));
         }
     };
 

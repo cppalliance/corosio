@@ -17,7 +17,7 @@
 #include <boost/corosio/test/socket_pair.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
@@ -581,9 +581,9 @@ struct tcp_server_test
             return inner_.dispatch(std::move(c));
         }
 
-        void post(capy::coro_chain&& c) const
+        void post(capy::work_item&& w) const
         {
-            inner_.post(std::move(c));
+            inner_.post(std::move(w));
         }
     };
 
@@ -1633,7 +1633,7 @@ struct tcp_server_test
     struct held_executor
     {
         io_context* ctx_;
-        std::deque<capy::coro_chain>* q_;
+        std::deque<capy::work_item>* q_;
 
         bool operator==(held_executor const& o) const noexcept
         {
@@ -1654,9 +1654,9 @@ struct tcp_server_test
             return std::noop_coroutine();
         }
 
-        void post(capy::coro_chain&& c) const
+        void post(capy::work_item&& w) const
         {
-            q_->push_back(std::move(c));
+            q_->push_back(std::move(w));
         }
     };
 
@@ -1691,7 +1691,7 @@ struct tcp_server_test
             throw std::runtime_error("dispatch");
         }
 
-        void post(capy::coro_chain&&) const
+        void post(capy::work_item&&) const
         {
             throw std::runtime_error("post");
         }
@@ -1809,7 +1809,7 @@ struct tcp_server_test
     void testQueuedAcceptLoopHopGivenUp()
     {
         io_context ioc(Backend);
-        std::deque<capy::coro_chain> q;
+        std::deque<capy::work_item> q;
         bool launched = false;
 
         class server : public tcp_server

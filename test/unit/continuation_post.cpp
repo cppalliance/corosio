@@ -9,9 +9,10 @@
 
 #include <boost/corosio/io_context.hpp>
 
-#include <boost/capy/coro_chain.hpp>
 #include <boost/capy/ex/await_context.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/ex/work.hpp>
 #include <boost/capy/task.hpp>
 
 #include <atomic>
@@ -55,6 +56,36 @@ bare_post_task(capy::chain_state* st, bool& ran)
     co_await bare_post_awaitable{st};
     ran = true;
 }
+
+struct custom_work_node : capy::work_node
+{
+    int* resumed   = nullptr;
+    int* destroyed = nullptr;
+
+    static void BOOST_CAPY_CORO_ABI
+    do_resume(capy::frame_cb* cb)
+    {
+        auto* self = static_cast<custom_work_node*>(cb);
+        if (self->resumed)
+            ++(*self->resumed);
+    }
+
+    static void BOOST_CAPY_CORO_ABI
+    do_destroy(capy::frame_cb* cb) noexcept
+    {
+        auto* self = static_cast<custom_work_node*>(cb);
+        if (self->destroyed)
+            ++(*self->destroyed);
+    }
+
+    custom_work_node(int* r, int* d) noexcept
+        : resumed(r)
+        , destroyed(d)
+    {
+        resume  = &do_resume;
+        destroy = &do_destroy;
+    }
+};
 
 } // namespace
 
@@ -295,15 +326,52 @@ struct continuation_post_test
         BOOST_TEST(ran);
     }
 
+    void testCustomWorkItemRuns()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        int resumed   = 0;
+        int destroyed = 0;
+        custom_work_node node(&resumed, &destroyed);
+
+        ex.post(capy::work_item(&node));
+        ioc.run();
+
+        BOOST_TEST_EQ(resumed, 1);
+        BOOST_TEST_EQ(destroyed, 0);
+    }
+
+    void testCustomWorkItemDestroyOnShutdown()
+    {
+        int resumed   = 0;
+        int destroyed = 0;
+        custom_work_node n1(&resumed, &destroyed);
+        custom_work_node n2(&resumed, &destroyed);
+
+        {
+            io_context ioc(Backend);
+            auto ex = ioc.get_executor();
+
+            ex.post(capy::work_item(&n1));
+            ex.post(capy::work_item(&n2));
+        }
+
+        BOOST_TEST_EQ(resumed, 0);
+        BOOST_TEST_EQ(destroyed, 2);
+    }
+
     void run()
     {
         testBarePostIsSafe();
+        testCustomWorkItemRuns();
+        testCustomWorkItemDestroyOnShutdown();
     }
 };
 
 #ifndef COROSIO_TEST_HAS_TSAN
-// Assert post(coro_chain&&) allocates nothing on backends that enqueue
-// chains directly on the ready queue (reactor + io_uring).
+// Assert post(work_item&&) allocates nothing on backends that enqueue
+// work items directly on the ready queue (reactor + io_uring).
 template<auto Backend>
 struct continuation_zero_alloc_test
 {
@@ -326,11 +394,33 @@ struct continuation_zero_alloc_test
         ioc.run();
     }
 
+    void testCustomWorkItemPostIsZeroAlloc()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        int resumed   = 0;
+        int destroyed = 0;
+        custom_work_node node(&resumed, &destroyed);
+        capy::work_item item(&node);
+
+        alloc_count.store(0);
+        alloc_armed.store(true, std::memory_order_relaxed);
+        ex.post(std::move(item));
+        ioc.run();
+        alloc_armed.store(false, std::memory_order_relaxed);
+
+        BOOST_TEST(alloc_count.load() == 0LL);
+        BOOST_TEST_EQ(resumed, 1);
+        BOOST_TEST_EQ(destroyed, 0);
+    }
+
     void run()
     {
         if (!alloc_counter_is_live("boost.corosio.continuation_post.zero_alloc"))
             return;
         testPostIsZeroAlloc();
+        testCustomWorkItemPostIsZeroAlloc();
     }
 };
 #endif

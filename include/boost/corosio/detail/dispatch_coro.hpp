@@ -12,7 +12,7 @@
 #define BOOST_COROSIO_DETAIL_DISPATCH_CORO_HPP
 
 #include <boost/corosio/io_context.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <coroutine>
 #include <utility>

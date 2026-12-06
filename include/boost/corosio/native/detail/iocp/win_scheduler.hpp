@@ -23,7 +23,7 @@
 #include <system_error>
 
 #include <boost/corosio/detail/scheduler_op.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/work.hpp>
 #include <boost/corosio/native/detail/iocp/win_completion_key.hpp>
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 
@@ -64,7 +64,7 @@ public:
     void shutdown() override;
     void post(std::coroutine_handle<> h) const override;
     void post(scheduler_op* h) const override;
-    void post(capy::coro_chain&&) const override;
+    void post(capy::work_item&&) const override;
     bool running_in_this_thread() const noexcept override;
     void stop() override;
     bool stopped() const noexcept override;
@@ -119,8 +119,8 @@ private:
     void sweep_port() noexcept;
 
     // Posts an allocated wrapper when PQCS fails, which survives the
-    // caller and preserves coro_chain ownership for teardown.
-    void post_deferred(capy::coro_chain&& c) const;
+    // caller and preserves work_item ownership for teardown.
+    void post_deferred(capy::work_item&& w) const;
 
     static void on_timer_changed(void* ctx);
     static unsigned long
@@ -200,7 +200,7 @@ public:
       - key_shutdown (2): Stop signal
       - key_result_stored (3): Results pre-stored in OVERLAPPED
       - key_posted: Carries a scheduler_op* in the OVERLAPPED pointer
-      - key_continuation: Carries a capy::coro_chain address in the OVERLAPPED pointer
+      - key_continuation: Carries a capy::work_node* in the OVERLAPPED pointer
 */
 
 namespace iocp {
@@ -287,34 +287,34 @@ win_scheduler::post(std::coroutine_handle<> h) const
 }
 
 inline void
-win_scheduler::post_deferred(capy::coro_chain&& c) const
+win_scheduler::post_deferred(capy::work_item&& w) const
 {
     struct post_handler final : scheduler_op
     {
-        capy::coro_chain c_;
+        capy::work_item w_;
 
         static void do_complete(
             void* owner, scheduler_op* base, std::uint32_t, std::uint32_t)
         {
             auto* self = static_cast<post_handler*>(base);
-            auto c     = std::move(self->c_);
+            auto w     = std::move(self->w_);
             delete self;
             if (!owner)
             {
-                c.reset();
+                w.reset();
                 return;
             }
-            c.resume();
+            w.resume();
         }
 
-        explicit post_handler(capy::coro_chain&& c) noexcept
+        explicit post_handler(capy::work_item&& w) noexcept
             : scheduler_op(&do_complete)
-            , c_(std::move(c))
+            , w_(std::move(w))
         {
         }
     };
 
-    auto* ph = new post_handler(std::move(c));
+    auto* ph = new post_handler(std::move(w));
     ::InterlockedIncrement(&outstanding_work_);
 
     if (!::PostQueuedCompletionStatus(
@@ -341,22 +341,22 @@ win_scheduler::post(scheduler_op* h) const
 }
 
 inline void
-win_scheduler::post(capy::coro_chain&& c) const
+win_scheduler::post(capy::work_item&& w) const
 {
-    auto* addr = c.release_address();
-    if (!addr)
+    auto* node = w.release();
+    if (!node)
         return;
 
     ::InterlockedIncrement(&outstanding_work_);
 
     if (!::PostQueuedCompletionStatus(
-            iocp_, 0, key_continuation, reinterpret_cast<LPOVERLAPPED>(addr)))
+            iocp_, 0, key_continuation, reinterpret_cast<LPOVERLAPPED>(node)))
     {
-        // completed_ops_ is an op_queue and cannot carry a raw chain_state,
+        // completed_ops_ is an op_queue and cannot carry an arbitrary work_node,
         // so on the rare PQCS failure fall back to an allocated wrapper.
         // Drop the increment first; post_deferred counts its own.
         ::InterlockedDecrement(&outstanding_work_);
-        post_deferred(capy::coro_chain::from_address(addr));
+        post_deferred(capy::work_item{node});
     }
 }
 
@@ -756,10 +756,10 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
 
             case key_continuation:
             {
-                // Posted coro_chain: overlapped is the chain_state* address
-                auto c = capy::coro_chain::from_address(overlapped);
+                // Posted work_item: overlapped is the work_node* address
+                capy::work_item w{reinterpret_cast<capy::work_node*>(overlapped)};
                 finish_on_exit on_exit{this};
-                c.resume();
+                w.resume();
                 return 1;
             }
 
@@ -957,8 +957,8 @@ win_scheduler::shutdown()
             }
             else if (key == key_continuation)
             {
-                // Drain without resuming: unwind the parked coroutine chain.
-                capy::coro_chain::from_address(overlapped).reset();
+                // Drain without resuming: destroy/unwind the parked work item.
+                capy::work_item{reinterpret_cast<capy::work_node*>(overlapped)}.reset();
             }
             else
             {
@@ -1009,7 +1009,7 @@ win_scheduler::sweep_port() noexcept
         }
         else if (key == key_continuation)
         {
-            capy::coro_chain::from_address(overlapped).reset();
+            capy::work_item{reinterpret_cast<capy::work_node*>(overlapped)}.reset();
         }
         else
         {

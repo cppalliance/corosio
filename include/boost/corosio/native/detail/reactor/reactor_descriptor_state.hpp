@@ -14,7 +14,7 @@
 #include <boost/corosio/native/detail/reactor/reactor_events.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_op_base.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_scheduler.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 #include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 

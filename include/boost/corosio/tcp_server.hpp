@@ -18,7 +18,7 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/endpoint.hpp>
 #include <boost/capy/task.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/concept/execution_context.hpp>
 #include <boost/capy/concept/executor.hpp>
 #include <boost/capy/ex/any_executor.hpp>

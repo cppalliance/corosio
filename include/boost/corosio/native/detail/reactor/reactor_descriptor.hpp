@@ -27,7 +27,7 @@
 #include <boost/corosio/native/detail/reactor/reactor_io_core.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_op.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_op_complete.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/buffers.hpp>
 
 #include <atomic>

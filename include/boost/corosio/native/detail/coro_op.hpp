@@ -11,7 +11,7 @@
 #define BOOST_COROSIO_NATIVE_DETAIL_CORO_OP_HPP
 
 #include <boost/corosio/detail/config.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
 #include <boost/capy/ex/executor_ref.hpp>

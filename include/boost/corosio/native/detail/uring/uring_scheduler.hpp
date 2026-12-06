@@ -29,7 +29,7 @@
 #include <boost/corosio/native/detail/uring/uring_op.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
 #include <boost/corosio/native/detail/posix/posix_signal_service.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/work.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
 #include <atomic>
@@ -136,7 +136,7 @@ public:
 
     void post(std::coroutine_handle<>) const override;
     void post(scheduler_op*) const override;
-    void post(capy::coro_chain&&) const override;
+    void post(capy::work_item&&) const override;
 
     bool running_in_this_thread() const noexcept override;
     void stop() override;
@@ -1079,13 +1079,13 @@ uring_scheduler::post(scheduler_op* op) const
 }
 
 inline void
-uring_scheduler::post(capy::coro_chain&& c) const
+uring_scheduler::post(capy::work_item&& w) const
 {
     lazy_init_ring();
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
     {
         lock_type lock(dispatch_mutex_);
-        completed_ops_.push(std::move(c));
+        completed_ops_.push(std::move(w));
         wake_one_locked();
     }
 }

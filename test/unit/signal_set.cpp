@@ -1773,9 +1773,9 @@ struct signal_set_test
                 return c.release_handle();
             }
 
-            void post(capy::coro_chain&& c) const
+            void post(capy::work_item&& w) const
             {
-                c.resume();
+                w.resume();
             }
         };
 

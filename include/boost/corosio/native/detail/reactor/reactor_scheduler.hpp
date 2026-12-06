@@ -12,7 +12,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/work.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
 #include <boost/corosio/detail/scheduler.hpp>
@@ -163,8 +163,8 @@ public:
     */
     void retire_descriptor(reactor_retirable& d, object_ref keep) const;
 
-    /// Post a coroutine chain for deferred execution.
-    void post(capy::coro_chain&&) const override;
+    /// Post a work item for deferred execution.
+    void post(capy::work_item&&) const override;
 
     /// Return true if called from a thread running this scheduler.
     bool running_in_this_thread() const noexcept override;
@@ -597,19 +597,19 @@ reactor_scheduler::post(scheduler_op* h) const
 }
 
 inline void
-reactor_scheduler::post(capy::coro_chain&& c) const
+reactor_scheduler::post(capy::work_item&& w) const
 {
     if (auto* ctx = reactor_find_context(this))
     {
         ++ctx->private_outstanding_work;
-        ctx->private_queue.push(std::move(c));
+        ctx->private_queue.push(std::move(w));
         return;
     }
 
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
 
     lock_type lock(mutex_);
-    completed_ops_.push(std::move(c));
+    completed_ops_.push(std::move(w));
     wake_one_thread_and_unlock(lock);
 }
 

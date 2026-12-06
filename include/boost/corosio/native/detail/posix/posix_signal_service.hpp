@@ -20,7 +20,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_pool.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
@@ -557,7 +557,7 @@ posix_signal_service::shutdown()
     // ~posix_signal destroys an armed stop_cb_ whose ~stop_callback
     // waits on a token_canceller that takes mutex_.
     std::vector<posix_signal*> doomed;
-    capy::chain_queue parked;
+    capy::work_queue parked;
     std::size_t parked_work = 0;
 
     {

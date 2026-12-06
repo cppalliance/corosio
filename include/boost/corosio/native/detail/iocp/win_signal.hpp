@@ -23,7 +23,7 @@
 #include <boost/corosio/detail/scheduler_op.hpp>
 #include <boost/corosio/io/io_object.hpp>
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
-#include <boost/capy/coro_chain.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 
 #include <coroutine>
