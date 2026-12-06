@@ -436,6 +436,83 @@ struct mt_reactor_test
         desc.read_op = nullptr;
     }
 
+    void testRunOnePostWakesBlockedReactor()
+    {
+        io_context ioc(Backend, 2);
+        auto ex = ioc.get_executor();
+        auto [s1, s2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        char buf[4];
+        auto reader = [&]() -> capy::task<> {
+            auto [ec, n] =
+                co_await s1.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+            std::ignore = ec;
+            std::ignore = n;
+        };
+        capy::run_async(ex)(reader());
+        // Park the read in the reactor so only the sentinel remains queued.
+        std::ignore = ioc.poll();
+
+        std::atomic<bool> start_runner{false};
+        std::atomic<bool> runner_entered{false};
+        std::atomic<bool> second_ran{false};
+
+        std::thread runner([&] {
+            while (!start_runner.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            runner_entered.store(true, std::memory_order_release);
+            ioc.run();
+        });
+
+        // First handler runs on the main thread via run_one(). While it
+        // executes, runner enters ioc.run() and blocks in the reactor.
+        // Posting the second handler from inside the first queues it on
+        // the calling thread's private_queue, which work_cleanup splices
+        // into completed_ops_ when run_one() returns.
+        struct signal_op final : detail::scheduler_op
+        {
+            std::atomic<bool>* flag;
+            void operator()() override
+            {
+                flag->store(true, std::memory_order_release);
+            }
+            void destroy() override {}
+        };
+        signal_op second_op;
+        second_op.flag = &second_ran;
+
+        auto& sched = detail::get_scheduler(ioc);
+        auto first  = [&]() -> capy::task<> {
+            start_runner.store(true, std::memory_order_release);
+            while (!runner_entered.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+            sched.post(&second_op);
+            co_return;
+        };
+        capy::run_async(ex)(first());
+
+        BOOST_TEST_EQ(ioc.run_one(), 1u);
+
+        auto const deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!second_ran.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        bool const woke = second_ran.load(std::memory_order_acquire);
+
+        // Unblock the parked read so runner can exit cleanly.
+        char const b = 'x';
+        std::ignore  = ::send(
+            static_cast<int>(s2.native_handle()), &b, 1, MSG_NOSIGNAL);
+        runner.join();
+
+        BOOST_TEST(woke);
+    }
+
     void run()
     {
         testRetireWaitsForRunningInvocation();
@@ -444,6 +521,7 @@ struct mt_reactor_test
         testAcceptorWaitWakesBlockedReactor();
         testCloseRacesReactorPass();
         testForeignStartRacesSettle();
+        testRunOnePostWakesBlockedReactor();
     }
 };
 

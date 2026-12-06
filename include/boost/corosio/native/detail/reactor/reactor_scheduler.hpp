@@ -1003,6 +1003,8 @@ inline reactor_scheduler::work_cleanup::~work_cleanup()
     {
         lock->lock();
         sched->completed_ops_.splice(ctx.private_queue);
+        if (!sched->one_thread_)
+            sched->wake_one_thread_and_unlock(*lock);
     }
 }
 
