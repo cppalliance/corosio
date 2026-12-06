@@ -135,6 +135,13 @@ protected:
     func_type func_;
 };
 
+/** Exported resume trampoline tagging internal scheduler ops
+    so `uring_scheduler::do_one` recognizes them across DSO
+    boundaries even with hidden inline visibility.
+*/
+BOOST_COROSIO_DECL void BOOST_CAPY_CORO_ABI
+do_internal_work_resume(capy::frame_cb* p);
+
 using op_queue = intrusive_queue<scheduler_op>;
 
 /** An intrusive FIFO queue of scheduler_ops.

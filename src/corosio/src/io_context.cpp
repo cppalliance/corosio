@@ -40,6 +40,16 @@
 
 namespace boost::corosio {
 
+namespace detail {
+
+void BOOST_CAPY_CORO_ABI
+do_internal_work_resume(capy::frame_cb* p)
+{
+    (*static_cast<scheduler_op*>(p))();
+}
+
+} // namespace detail
+
 #if BOOST_COROSIO_HAS_EPOLL
 detail::scheduler&
 epoll_t::construct(capy::execution_context& ctx, unsigned concurrency_hint)

@@ -244,6 +244,14 @@ public:
         return submit_op_;
     }
 
+    /// Mark a scheduler_op as an internal scheduler housekeeping op.
+    /// `do_one` executes internal ops without counting them as user
+    /// handler completions.
+    static void mark_internal(scheduler_op& op) noexcept
+    {
+        op.resume = &do_internal_work_resume;
+    }
+
     /// Increment the io_uring in-flight counter. Callers prep an SQE
     /// whose CQE must be reaped. Excluded: the wakeup-eventfd poll,
     /// which stays armed for the ring's lifetime.
@@ -658,6 +666,8 @@ inline uring_scheduler::uring_scheduler(
     // sched_ cannot be set in the member initialiser — `this` is not
     // available there.
     submit_op_.sched_ = this;
+    mark_internal(submit_op_);
+    mark_internal(signal_drain_op_);
     completed_ops_.push(&task_op_);
 
     // Ring init is deferred so the options the io_context applies
@@ -1328,8 +1338,9 @@ uring_scheduler::do_one(long timeout_us)
             completed_ops_.push(&task_op_);
 
             // A bounded call blocks at most once, then finishes as a poll
-            // does.
-            if (timeout_us > 0)
+            // does. When more_handlers was true, run_task only polled
+            // (passed 0), so preserve timeout_us for the real wait.
+            if (!more_handlers && timeout_us > 0)
                 timeout_us = 0;
             // A poll ends once a pass reaps nothing; a peer waiting
             // meanwhile is woken to take the sentinel.
@@ -1338,6 +1349,29 @@ uring_scheduler::do_one(long timeout_us)
                 cond_.notify_one();
                 return 0;
             }
+            continue;
+        }
+
+        if (item && item.target()->resume == &do_internal_work_resume)
+        {
+            // Hand off any remaining queued work to a follower so we
+            // dispatch in parallel.
+            if (!completed_ops_.empty())
+                cond_.notify_one();
+            lock.unlock();
+            {
+                struct finish_on_exit
+                {
+                    uring_scheduler* self;
+                    ~finish_on_exit()
+                    {
+                        self->work_finished();
+                    }
+                } on_exit{this};
+                auto* op = static_cast<scheduler_op*>(item.release());
+                (*op)();
+            }
+            lock.lock();
             continue;
         }
 

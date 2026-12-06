@@ -86,6 +86,7 @@ struct uring_multi_accept_op
 
     uring_multi_accept_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep)
     {
+        uring_scheduler::mark_internal(*this);
     }
 
     static void do_prep(uring_op* base, ::io_uring_sqe* sqe) noexcept
