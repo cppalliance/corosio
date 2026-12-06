@@ -508,6 +508,7 @@ private:
     // each non-F_MORE, non-eventfd CQE. shutdown() waits for it to drain.
     alignas(64) mutable std::atomic<std::int64_t> uring_inflight_{0};
     std::atomic<bool> stopped_{false};
+    bool shutting_down_ = false; // guarded by ring_mutex_
     // True while a thread holds task_op_ and runs a ring pass.
     // Protected by dispatch_mutex_.
     mutable bool task_running_       = false;
@@ -813,6 +814,11 @@ uring_scheduler::shutdown()
     if (ring_inited_)
     {
         lock_type ring_lock(ring_mutex_);
+        shutting_down_ = true;
+
+        if (has_deferred_cancels_.load(std::memory_order_acquire))
+            queue_deferred_cancels();
+
         io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
         if (!sqe)
         {
@@ -821,7 +827,8 @@ uring_scheduler::shutdown()
         }
         if (sqe)
         {
-            ::io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ANY);
+            ::io_uring_prep_cancel64(
+                sqe, 0, IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL);
             ::io_uring_sqe_set_data(sqe, &cancel_sentinel_);
             inflight_inc();
         }
@@ -1511,15 +1518,19 @@ uring_scheduler::process_completions()
             // Wakeup eventfd CQE: drain the eventfd byte. Not counted
             // by uring_inflight_; we never incremented for the
             // wakeup multishot SQE (its progress doesn't depend on
-            // userspace getevents).
-            drain_wakeup_eventfd();
-            // If multishot terminated (kernel dropped under memory
-            // pressure or similar), re-arm. Each CQE except the last
-            // sets IORING_CQE_F_MORE.
-            // Best-effort: nothing here has a caller to report to, and
-            // prep_multishot_poll already flushed once to make room.
-            if ((cqe->flags & IORING_CQE_F_MORE) == 0)
-                std::ignore = prep_multishot_poll(wakeup_eventfd_, nullptr);
+            // userspace getevents). During shutdown or on cancel, do
+            // not re-arm.
+            if (!shutting_down_ && cqe->res != -ECANCELED)
+            {
+                drain_wakeup_eventfd();
+                // If multishot terminated (kernel dropped under memory
+                // pressure or similar), re-arm. Each CQE except the last
+                // sets IORING_CQE_F_MORE.
+                // Best-effort: nothing here has a caller to report to, and
+                // prep_multishot_poll already flushed once to make room.
+                if ((cqe->flags & IORING_CQE_F_MORE) == 0)
+                    std::ignore = prep_multishot_poll(wakeup_eventfd_, nullptr);
+            }
         }
         else if (ud == &cancel_sentinel_)
         {
@@ -1534,18 +1545,22 @@ uring_scheduler::process_completions()
             // terminated (F_MORE cleared), then enqueue signal_drain_op_ to
             // drain + deliver in dispatch context. Not counted in
             // uring_inflight_ (like the wakeup eventfd poll): it stays
-            // armed for the ring's lifetime.
-            if ((cqe->flags & IORING_CQE_F_MORE) == 0)
-                std::ignore = prep_multishot_poll(
-                    signal_pipe_read_fd_, &signal_pipe_sentinel_);
-            bool expected = false;
-            if (signal_drain_op_.queued_.compare_exchange_strong(
-                    expected, true, std::memory_order_acq_rel,
-                    std::memory_order_relaxed))
+            // armed for the ring's lifetime. During shutdown or on cancel,
+            // do not re-arm or enqueue drain work.
+            if (!shutting_down_ && cqe->res != -ECANCELED)
             {
-                // Balance the work_finished() do_one runs after dispatching.
-                work_started();
-                local_ops.push(&signal_drain_op_);
+                if ((cqe->flags & IORING_CQE_F_MORE) == 0)
+                    std::ignore = prep_multishot_poll(
+                        signal_pipe_read_fd_, &signal_pipe_sentinel_);
+                bool expected = false;
+                if (signal_drain_op_.queued_.compare_exchange_strong(
+                        expected, true, std::memory_order_acq_rel,
+                        std::memory_order_relaxed))
+                {
+                    // Balance the work_finished() do_one runs after dispatching.
+                    work_started();
+                    local_ops.push(&signal_drain_op_);
+                }
             }
         }
         else
