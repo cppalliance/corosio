@@ -173,7 +173,10 @@ function(corosio_install)
                 $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
         endforeach()
 
-        get_target_property(_capy_imported boost_capy IMPORTED)
+        set(_capy_imported FALSE)
+        if(TARGET Boost::capy)
+            get_target_property(_capy_imported Boost::capy IMPORTED)
+        endif()
 
         if(_capy_imported)
             # Capy is an imported target (find_package, vcpkg, conan):
