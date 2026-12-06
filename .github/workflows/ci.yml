@@ -159,14 +159,6 @@ jobs:
           ref: ${{ steps.capy-ref.outputs.ref }}
           path: capy-root
 
-      # Test dependency of corosio
-      - name: Clone Asio
-        uses: actions/checkout@v4
-        with:
-          repository: boostorg/asio
-          ref: ${{ (github.ref_name == 'master' && github.ref_name) || 'develop' }}
-          path: asio-root
-
       - name: Setup MSYS2 (MinGW Clang)
         if: matrix.compiler == 'mingw'
         shell: bash
@@ -175,6 +167,7 @@ jobs:
           echo "C:/msys64/clang64/bin" >> "$GITHUB_PATH"
 
       - name: Clone Boost
+        if: ${{ !matrix.standalone-cmake && !matrix.coverage && !matrix.time-trace && !matrix.clang-tidy }}
         uses: alandefreitas/cpp-actions/boost-clone@v1.9.0
         id: boost-clone
         with:
@@ -191,6 +184,7 @@ jobs:
 
       - name: Patch Boost
         id: patch
+        if: ${{ !matrix.standalone-cmake && !matrix.coverage && !matrix.time-trace && !matrix.clang-tidy }}
         shell: bash
         run: |
           set -xe
@@ -456,7 +450,7 @@ jobs:
       # WolfSSL reads WOLFSSL_INCLUDE and WOLFSSL_LIBRARY_PATH env vars automatically
       # Linux uses system OpenSSL which B2 finds automatically
       - name: Create B2 user-config for OpenSSL (Windows)
-        if: ${{ matrix.windows && !contains(matrix.runs-on, 'arm') }}
+        if: ${{ matrix.windows && !contains(matrix.runs-on, 'arm') && !matrix.standalone-cmake && !matrix.coverage && !matrix.time-trace && !matrix.superproject-cmake && !matrix.clang-tidy }}
         shell: bash
         run: |
           openssl_root="${{ steps.vcpkg-paths-windows.outputs.openssl_root }}"
@@ -483,7 +477,7 @@ jobs:
           cat boost-root/user-config.jam
 
       - name: Create B2 user-config for OpenSSL (macOS)
-        if: ${{ matrix.macos }}
+        if: ${{ matrix.macos && !matrix.standalone-cmake && !matrix.coverage && !matrix.time-trace && !matrix.superproject-cmake && !matrix.clang-tidy }}
         shell: bash
         run: |
           # Homebrew OpenSSL location depends on architecture
@@ -539,7 +533,7 @@ jobs:
 
       - name: Boost B2 Workflow
         uses: alandefreitas/cpp-actions/b2-workflow@v1.9.0
-        if: ${{ !matrix.coverage && !matrix.time-trace && !matrix.superproject-cmake && !matrix.clang-tidy }}
+        if: ${{ !matrix.standalone-cmake && !matrix.coverage && !matrix.time-trace && !matrix.superproject-cmake && !matrix.clang-tidy }}
         env:
           ASAN_OPTIONS: ${{ ((matrix.compiler == 'apple-clang' || matrix.compiler == 'clang' || matrix.compiler == 'mingw') && 'detect_invalid_pointer_pairs=0:strict_string_checks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1') || 'detect_invalid_pointer_pairs=2:strict_string_checks=1:detect_stack_use_after_return=1:check_initialization_order=1:strict_init_order=1' }}
           TSAN_OPTIONS: ${{ matrix.tsan && 'halt_on_error=1:second_deadlock_stack=1' || '' }}
@@ -551,7 +545,7 @@ jobs:
           # instead of any other user-config.jam, so a pinned x64 toolset
           # must also carry the "using openssl" line.
           user-config: ${{ steps.msvc.outputs.user-config }}
-          build-variant: ${{ (matrix.compiler == 'msvc' && 'debug,release') || matrix.build-type }}
+          build-variant: ${{ matrix.build-type }}
           cxx: ${{ matrix.cxx || steps.setup-cpp.outputs.cxx || '' }}
           cxxstd: ${{ matrix.cxxstd }}
           address-model: ${{ (matrix.x86 && '32') || '64' }}
@@ -669,7 +663,7 @@ jobs:
       # CMAKE_PROJECT_boost_corosio_INCLUDE so the already-cloned capy-root
       # is added as a subdirectory at configure time.
       - name: Create capy provider for standalone builds
-        if: ${{ matrix.build-cmake || matrix.coverage || matrix.clang-tidy }}
+        if: ${{ matrix.standalone-cmake || matrix.build-cmake || matrix.coverage || matrix.clang-tidy }}
         shell: bash
         run: |
           workspace_root=$(echo "$GITHUB_WORKSPACE" | sed 's/\\/\//g')
@@ -688,7 +682,7 @@ jobs:
 
       - name: Root Project CMake Workflow
         uses: alandefreitas/cpp-actions/cmake-workflow@v1.9.0
-        if: ${{ matrix.build-cmake || matrix.coverage }}
+        if: ${{ matrix.standalone-cmake || matrix.build-cmake || matrix.coverage }}
         with:
           source-dir: corosio-root
           build-dir: __build__
@@ -717,7 +711,7 @@ jobs:
           toolchain: ${{ env.CMAKE_TOOLCHAIN_FILE }}
           package: false
           package-artifact: false
-          ref-source-dir: boost-root
+          ref-source-dir: corosio-root
 
 
       - name: Configure for clang-tidy

@@ -146,6 +146,12 @@ def generate_name(compiler_family, entry):
     if entry.get("wolfssl-minimal"):
         modifiers.append("wolfssl-minimal")
 
+    if entry.get("standalone-cmake"):
+        modifiers.append("CMake")
+
+    if entry.get("build-type") == "Debug" and not entry.get("coverage"):
+        modifiers.append("debug")
+
     if entry.get("shared") is False:
         modifiers.append("static")
 
@@ -153,9 +159,11 @@ def generate_name(compiler_family, entry):
     return f"{prefix}: {cxxstd}{suffix}"
 
 
-def generate_sanitizer_variant(compiler_family, spec):
-    """Generate ASAN+UBSAN variant for the latest compiler in a family.
+def generate_sanitizer_variants(compiler_family, spec):
+    """Generate ASAN+UBSAN variant(s) for the latest compiler in a family.
 
+    Splits multi-standard specs (e.g. 20,23) into parallel jobs so
+    sanitizer builds do not run both standards sequentially.
     MSVC does not support UBSAN; only ASAN is enabled for MSVC.
     """
     overrides = {
@@ -172,11 +180,15 @@ def generate_sanitizer_variant(compiler_family, spec):
     if compiler_family == "clang":
         overrides["shared"] = False
 
-    return make_entry(compiler_family, spec, **overrides)
+    standards = spec["cxxstd"].split(",")
+    return [
+        make_entry(compiler_family, spec, cxxstd=std, **overrides)
+        for std in standards
+    ]
 
 
-def generate_tsan_variant(compiler_family, spec):
-    """Generate TSan variant for the latest compiler in a family."""
+def generate_tsan_variants(compiler_family, spec):
+    """Generate TSan variant(s) for the latest compiler in a family."""
     overrides = {
         "tsan": True,
         "build-type": "RelWithDebInfo",
@@ -187,7 +199,19 @@ def generate_tsan_variant(compiler_family, spec):
     if compiler_family in ("clang", "apple-clang"):
         overrides["shared"] = False
 
-    return make_entry(compiler_family, spec, **overrides)
+    standards = spec["cxxstd"].split(",")
+    return [
+        make_entry(compiler_family, spec, cxxstd=std, **overrides)
+        for std in standards
+    ]
+
+
+def generate_standalone_cmake_variant(compiler_family, spec):
+    """Generate a parallel standalone CMake job without B2 or Boost clone."""
+    return make_entry(compiler_family, spec, **{
+        "standalone-cmake": True,
+        "build-cmake": True,
+    })
 
 
 def generate_coverage_variant(compiler_family, spec):
@@ -260,7 +284,7 @@ def generate_superproject_cmake_variant(compiler_family, spec):
     return entry
 
 
-def generate_wolfssl_minimal_variant(compiler_family, spec):
+def generate_wolfssl_minimal_variants(compiler_family, spec):
     """Build against a minimal WolfSSL to exercise the verify-callback
     fail-closed path.
 
@@ -270,14 +294,25 @@ def generate_wolfssl_minimal_variant(compiler_family, spec):
     repo overlay port with OPENSSL_EXTRA disabled, matching a stock
     distribution build, so corosio's set_verify_callback fail-closed path
     (returns std::errc::function_not_supported) is exercised in CI.
+
+    Splits B2 and standalone CMake into parallel jobs.
     """
-    entry = make_entry(compiler_family, spec, **{
+    b2_entry = make_entry(compiler_family, spec, **{
         "wolfssl-minimal": True,
+        "build-cmake": False,
+    })
+    b2_entry.pop("is-latest", None)
+    b2_entry.pop("is-earliest", None)
+
+    cmake_entry = make_entry(compiler_family, spec, **{
+        "wolfssl-minimal": True,
+        "standalone-cmake": True,
         "build-cmake": True,
     })
-    entry.pop("is-latest", None)
-    entry.pop("is-earliest", None)
-    return entry
+    cmake_entry.pop("is-latest", None)
+    cmake_entry.pop("is-earliest", None)
+
+    return [b2_entry, cmake_entry]
 
 
 def apply_clang_tidy(entry, spec):
@@ -300,22 +335,39 @@ def main():
         for spec in specs:
             # Base entry (x86_64 / default arch)
             base = make_entry(family, spec)
+            want_standalone_cmake = (
+                base.get("build-cmake") is True and not spec.get("clang_tidy")
+            )
+            if want_standalone_cmake:
+                base["build-cmake"] = False
+
             if spec.get("clang_tidy"):
                 apply_clang_tidy(base, spec)
             matrix.append(base)
 
+            # Split MSVC Debug and Release into parallel jobs instead of
+            # running debug,release sequentially in one job.
+            if family == "msvc":
+                matrix.append(make_entry(
+                    family, spec, **{"build-type": "Debug", "build-cmake": False}))
+
+            if want_standalone_cmake:
+                matrix.append(generate_standalone_cmake_variant(family, spec))
+
             # ARM entry if supported
             if spec.get("arm"):
-                matrix.append(generate_arm_entry(family, spec))
+                arm_entry = generate_arm_entry(family, spec)
+                arm_entry["build-cmake"] = False
+                matrix.append(arm_entry)
 
             # Variants for the latest compiler in each family
             if spec.get("is_latest"):
                 if family != "mingw":
-                    matrix.append(generate_sanitizer_variant(family, spec))
+                    matrix.extend(generate_sanitizer_variants(family, spec))
 
                 # TSan is incompatible with ASan; separate variant for Linux
                 if family in ("gcc", "clang", "apple-clang"):
-                    matrix.append(generate_tsan_variant(family, spec))
+                    matrix.extend(generate_tsan_variants(family, spec))
 
                 # GCC always gets coverage; other families opt in via spec flag
                 if family == "gcc" or spec.get("coverage"):
@@ -323,10 +375,12 @@ def main():
 
                 if family == "gcc":
                     matrix.append(generate_superproject_cmake_variant(family, spec))
-                    matrix.append(generate_wolfssl_minimal_variant(family, spec))
+                    matrix.extend(generate_wolfssl_minimal_variants(family, spec))
 
                 if family == "clang":
-                    matrix.append(generate_x86_variant(family, spec))
+                    x86_entry = generate_x86_variant(family, spec)
+                    x86_entry["build-cmake"] = False
+                    matrix.append(x86_entry)
                     matrix.append(generate_time_trace_variant(family, spec))
 
     json.dump(matrix, sys.stdout)
