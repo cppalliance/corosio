@@ -415,7 +415,7 @@ reactor_stream_socket<
         remote_endpoint_ = ep;
     }
 
-    if (result == 0 || errno != EINPROGRESS)
+    if (result == 0 || (errno != EINPROGRESS && errno != EINTR))
     {
         int err = (result < 0) ? errno : 0;
         if (this->svc_.scheduler().try_consume_inline_budget())

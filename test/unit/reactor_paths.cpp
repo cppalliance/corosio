@@ -49,6 +49,7 @@
 #include <boost/corosio/local_stream_socket.hpp>
 #include <boost/corosio/native/native_local_stream_acceptor.hpp>
 
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -1930,6 +1931,55 @@ struct reactor_paths_test
             ioc.stop();
         }
     }
+
+    void testRunOneIgnoresZeroHandlerWakeup()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        int fds[2];
+        BOOST_TEST_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+        int fl = ::fcntl(fds[0], F_GETFL, 0);
+        BOOST_TEST(fl != -1);
+        BOOST_TEST_EQ(::fcntl(fds[0], F_SETFL, fl | O_NONBLOCK), 0);
+
+        local_stream_socket s1(ioc);
+        BOOST_TEST(!s1.assign(fds[0]));
+
+        char buf[16];
+        bool started = false;
+        bool done    = false;
+        auto reader  = [&]() -> capy::task<> {
+            started      = true;
+            auto [ec, n] = co_await s1.read_some(
+                capy::mutable_buffer(buf, sizeof(buf)));
+            std::ignore = ec;
+            std::ignore = n;
+            done        = true;
+        };
+        capy::run_async(ex)(reader());
+        // Run the coroutine up to its parked read_some().
+        BOOST_TEST_EQ(ioc.run_one(), 1u);
+        BOOST_TEST(started);
+        BOOST_TEST(!done);
+
+        // Freshly registered fd has an initial EPOLLOUT edge pending,
+        // but only a read is parked. poll_one() and run_one_for() must
+        // not report 1 when no user handler ran.
+        BOOST_TEST_EQ(ioc.poll_one(), 0u);
+        BOOST_TEST(!done);
+        BOOST_TEST_EQ(ioc.run_one_for(std::chrono::milliseconds(30)), 0u);
+        BOOST_TEST(!done);
+
+        // Now send a byte so the parked read completes and run_one()
+        // genuinely executes one user handler.
+        char const b = 'x';
+        BOOST_TEST_EQ(::send(fds[1], &b, 1, MSG_NOSIGNAL), 1);
+        BOOST_TEST_EQ(ioc.run_one(), 1u);
+        BOOST_TEST(done);
+
+        ::close(fds[1]);
+    }
 #endif
 
     void testUnopenedSocketOpsBeforeRun()
@@ -2027,6 +2077,7 @@ struct reactor_paths_test
         testShutdownWithParkedOps();
         testNativeLocalAcceptorWaitClosedAndMovedFrom();
         testLargeTimeoutClamping();
+        testRunOneIgnoresZeroHandlerWakeup();
 #endif
     }
 };
