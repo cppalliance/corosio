@@ -185,6 +185,25 @@ tcp_acceptor::local_endpoint() const noexcept
     return get().local_endpoint();
 }
 
+capy::results<tcp_socket>
+tcp_acceptor::take_peer(
+    tcp_acceptor& acc,
+    std::error_code ec,
+    io_object::implementation*& impl) noexcept
+{
+    if (ec || !impl)
+        return {ec, tcp_socket()};
+
+    auto& ctx = acc.context();
+    return {
+        ec,
+        tcp_socket(handle(
+            ctx,
+            detail::use_backend_service<
+                detail::tcp_service_of, tcp_peer_service>(ctx),
+            std::exchange(impl, nullptr)))};
+}
+
 void
 tcp_acceptor::discard_peer(
     tcp_acceptor& acc, io_object::implementation* impl) noexcept

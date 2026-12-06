@@ -161,9 +161,14 @@ class native_local_stream_acceptor : public local_stream_acceptor
             if (this->ec_ || !peer_impl_)
                 return {this->ec_, native_local_stream_socket<Backend>()};
 
-            native_local_stream_socket<Backend> peer(acc_.context());
-            acc_.reset_peer_impl(peer, std::exchange(peer_impl_, nullptr));
-            return {this->ec_, std::move(peer)};
+            using peer_service_type =
+                typename native_local_stream_socket<Backend>::service_type;
+            auto& ctx = acc_.context();
+            return {
+                this->ec_,
+                native_local_stream_socket<Backend>(handle(
+                    ctx, ctx.template use_service<peer_service_type>(),
+                    std::exchange(peer_impl_, nullptr)))};
         }
 
         std::coroutine_handle<>

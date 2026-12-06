@@ -174,6 +174,11 @@ class native_local_stream_socket : public local_stream_socket
 
     native_local_stream_socket() noexcept = default;
 
+    explicit native_local_stream_socket(handle h) noexcept
+        : io_object(std::move(h))
+    {
+    }
+
 public:
     /** Construct a native socket from an execution context.
 
