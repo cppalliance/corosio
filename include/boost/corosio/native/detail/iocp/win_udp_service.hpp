@@ -31,6 +31,7 @@
 #include <boost/corosio/native/detail/msg_flags.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
 
+#include <algorithm>
 #include <cstring>
 
 #include <ws2tcpip.h>
@@ -456,7 +457,8 @@ win_udp_socket::send_to(
         for (DWORD i = 0; i < op.wsabuf_count; ++i)
         {
             op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-            op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+            op.wsabufs[i].len = static_cast<ULONG>(
+                (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
         }
     }
 
@@ -530,7 +532,8 @@ win_udp_socket::recv_from(
         for (DWORD i = 0; i < op.wsabuf_count; ++i)
         {
             op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-            op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+            op.wsabufs[i].len = static_cast<ULONG>(
+                (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
         }
     }
 
@@ -635,7 +638,8 @@ win_udp_socket::send(
         for (DWORD i = 0; i < op.wsabuf_count; ++i)
         {
             op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-            op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+            op.wsabufs[i].len = static_cast<ULONG>(
+                (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
         }
     }
 
@@ -700,7 +704,8 @@ win_udp_socket::recv(
         for (DWORD i = 0; i < op.wsabuf_count; ++i)
         {
             op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-            op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+            op.wsabufs[i].len = static_cast<ULONG>(
+                (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
         }
     }
 
