@@ -523,6 +523,22 @@ struct ipv6_address_test
             ipv6_address::loopback().to_buffer(exact, 0), std::length_error);
     }
 
+    // RFC 5952 section 4.2.2: "::" must not compress a single 16-bit 0 field.
+    void testToStringSingleZeroNotCompressed()
+    {
+        auto [ec1, addr] = make_ipv6_address("2001:db8:0:1:2:3:4:5");
+        BOOST_TEST(!ec1);
+        BOOST_TEST_EQ(addr.to_string(), "2001:db8:0:1:2:3:4:5");
+
+        auto [ec2, leading] = make_ipv6_address("0:1:2:3:4:5:6:7");
+        BOOST_TEST(!ec2);
+        BOOST_TEST_EQ(leading.to_string(), "0:1:2:3:4:5:6:7");
+
+        auto [ec3, trailing] = make_ipv6_address("1:2:3:4:5:6:7:0");
+        BOOST_TEST(!ec3);
+        BOOST_TEST_EQ(trailing.to_string(), "1:2:3:4:5:6:7:0");
+    }
+
     void run()
     {
         testConstruction();
@@ -533,6 +549,7 @@ struct ipv6_address_test
         testParseRejectionArms();
         testToBufferBoundaries();
         testToString();
+        testToStringSingleZeroNotCompressed();
         testToStringHexWidths();
         testToBuffer();
         testToBufferTooSmallThrows();
