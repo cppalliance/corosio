@@ -21,8 +21,10 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include <liburing.h>
 #include <poll.h>
@@ -197,10 +199,63 @@ struct uring_shutdown_test
         BOOST_TEST_EQ(::io_uring_sq_ready(ring), 0u);
     }
 
+    // Submitting more concurrent in-flight ops than the CQ holds forces
+    // io_uring_wait_cqe_timeout to return -EBUSY during shutdown() once
+    // IORING_ASYNC_CANCEL_ALL cancels them all; shutdown() must drain
+    // the CQ and continue until inflight() reaches zero.
+    void testShutdownDrainsOverflowedCq()
+    {
+        constexpr int count = 600;
+        pipe_pair p;
+        BOOST_TEST(p.fds[0] >= 0 && p.fds[1] >= 0);
+
+        std::vector<std::unique_ptr<test_uring_op>> ops;
+        ops.reserve(count);
+        for (int i = 0; i < count; ++i)
+            ops.push_back(std::make_unique<test_uring_op>());
+
+        {
+            uring_shutdown_context ctx;
+            auto* sched = ctx.scheduler();
+            auto* ring  = sched->ring();
+
+            {
+                detail::uring_scheduler::lock_type lock(sched->ring_mutex());
+                for (int i = 0; i < count; ++i)
+                {
+                    auto* sqe = ::io_uring_get_sqe(ring);
+                    if (!sqe)
+                    {
+                        BOOST_TEST_GE(::io_uring_submit(ring), 0);
+                        sqe = ::io_uring_get_sqe(ring);
+                    }
+                    BOOST_TEST(sqe != nullptr);
+                    ::io_uring_prep_poll_add(sqe, p.fds[0], POLLIN);
+                    ::io_uring_sqe_set_data(
+                        sqe, static_cast<detail::uring_op*>(ops[i].get()));
+                    ops[i]->sqe_set.store(true, std::memory_order_release);
+                    sched->inflight_inc();
+                }
+                BOOST_TEST_GE(::io_uring_submit(ring), 0);
+            }
+
+            BOOST_TEST_EQ(sched->inflight(), count);
+
+            sched->shutdown();
+            BOOST_TEST_EQ(sched->inflight(), 0);
+        }
+
+        int completed = 0;
+        for (auto const& op : ops)
+            completed += op->completions.load(std::memory_order_acquire);
+        BOOST_TEST_EQ(completed, count);
+    }
+
     void run()
     {
         testShutdownCancelsMultipleInflightOps();
         testShutdownDoesNotRearmMultishotPolls();
+        testShutdownDrainsOverflowedCq();
     }
 };
 

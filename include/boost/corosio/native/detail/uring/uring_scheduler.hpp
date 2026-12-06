@@ -850,6 +850,11 @@ uring_scheduler::shutdown()
             int const rc = ::io_uring_wait_cqe_timeout(&ring_, &cqe, nullptr);
             if (rc == -EINTR || rc == -EAGAIN || rc == -ETIME)
                 continue;
+            if (rc == -EBUSY)
+            {
+                process_completions();
+                continue;
+            }
             if (rc != 0)
                 break;
             process_completions();
