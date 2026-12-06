@@ -1235,6 +1235,7 @@ struct random_access_file_test
 
         testOpenReadOnly();
         testOpenNonexistent();
+        testOffsetOverflowFails();
 
         testSize();
         testResize();
@@ -1988,6 +1989,37 @@ struct random_access_file_test
         }
         BOOST_TEST_EQ(bad_reads, 0);
         BOOST_TEST_EQ(bad_writes, 0);
+    }
+
+    void testOffsetOverflowFails()
+    {
+        io_context ioc(Backend);
+        temp_file tf("raf_ovf_", "hello");
+        random_access_file f(ioc);
+        BOOST_TEST(!f.open(tf.path, file_base::read_write));
+
+        bool done = false;
+        auto task = [&]() -> capy::task<> {
+            char buf[8]{};
+            auto const max_off = (std::numeric_limits<std::uint64_t>::max)();
+            auto [rec, rn] = co_await f.read_some_at(
+                max_off, capy::mutable_buffer(buf, sizeof(buf)));
+            BOOST_TEST(!!rec);
+            BOOST_TEST_EQ(rn, 0u);
+
+#if BOOST_COROSIO_POSIX
+            auto [wec, wn] = co_await f.write_some_at(
+                max_off, capy::const_buffer("hi", 2));
+            BOOST_TEST(!!wec);
+            BOOST_TEST_EQ(wn, 0u);
+#endif
+
+            done = true;
+        };
+        capy::run_async(ioc.get_executor())(task());
+        ioc.run();
+        BOOST_TEST(done);
+        f.close();
     }
 };
 

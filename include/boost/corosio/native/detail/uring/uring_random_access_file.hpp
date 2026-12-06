@@ -28,6 +28,7 @@
 #include <boost/capy/ex/coro_chain.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -389,6 +390,16 @@ uring_random_access_file::read_some_at(
         return std::noop_coroutine();
     }
 
+    if (user_offset >
+        static_cast<std::uint64_t>((std::numeric_limits<file_off_t>::max)()))
+    {
+        op->empty_buffer = false;
+        op->res          = -EINVAL;
+        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
+        sched_->push_completed_locked(op);
+        return std::noop_coroutine();
+    }
+
     if (op->empty_buffer ||
         op->cancelled.load(std::memory_order_acquire))
     {
@@ -423,6 +434,16 @@ uring_random_access_file::write_some_at(
     {
         op->empty_buffer = false;
         op->res          = -EBADF;
+        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
+        sched_->push_completed_locked(op);
+        return std::noop_coroutine();
+    }
+
+    if (user_offset >
+        static_cast<std::uint64_t>((std::numeric_limits<file_off_t>::max)()))
+    {
+        op->empty_buffer = false;
+        op->res          = -EINVAL;
         uring_scheduler::lock_type lock(sched_->dispatch_mutex());
         sched_->push_completed_locked(op);
         return std::noop_coroutine();
