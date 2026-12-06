@@ -151,6 +151,57 @@ struct mocket_test
         peer.close();
     }
 
+    // max_read_size_ and max_write_size_ must cap socket passthrough
+    // transfers, not only provide()/expect() buffers.
+    void testPassthroughMaxReadWriteSize()
+    {
+        io_context ioc;
+        capy::test::fuse f;
+
+        auto [m, peer] = must(make_mocket_pair(ioc, f, 3, 4));
+
+        auto task = [](mocket& m_ref, tcp_socket& peer_ref) -> capy::task<> {
+            auto [wec, wn] =
+                co_await m_ref.write_some(capy::const_buffer("abcdefghij", 10));
+            BOOST_TEST(!wec);
+            BOOST_TEST_LE(wn, 4u);
+            BOOST_TEST_GT(wn, 0u);
+
+            char rbuf[32]{};
+            auto [rec, rn] =
+                co_await peer_ref.read_some(capy::make_buffer(rbuf));
+            BOOST_TEST(!rec);
+            BOOST_TEST_EQ(rn, wn);
+            BOOST_TEST_EQ(
+                std::string_view(rbuf, rn), std::string_view("abcdefghij", wn));
+
+            auto [pwec, pwn] = co_await peer_ref.write_some(
+                capy::const_buffer("0123456789", 10));
+            BOOST_TEST(!pwec);
+            BOOST_TEST_EQ(pwn, 10u);
+
+            std::string received;
+            while (received.size() < 10)
+            {
+                char chunk[32]{};
+                auto [ec, n] =
+                    co_await m_ref.read_some(capy::make_buffer(chunk));
+                BOOST_TEST(!ec);
+                BOOST_TEST_LE(n, 3u);
+                BOOST_TEST_GT(n, 0u);
+                received.append(chunk, n);
+            }
+            BOOST_TEST_EQ(received, "0123456789");
+        };
+        capy::run_async(ioc.get_executor())(task(m, peer));
+
+        ioc.run();
+
+        BOOST_TEST(!m.verify());
+        m.close();
+        peer.close();
+    }
+
     // WriteStream contract: n reports what was actually transferred.
     // A write longer than the remaining expect script is a partial
     // write of the validated prefix — the surplus is neither consumed
@@ -248,6 +299,7 @@ struct mocket_test
         testCloseWithUnconsumedData();
         testCloseWithUnconsumedProvide();
         testPassthrough();
+        testPassthroughMaxReadWriteSize();
         testExpectShorterThanWrite();
         testPreStoppedTokenShortCircuits();
         testStoppedContext();

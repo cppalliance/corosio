@@ -26,6 +26,7 @@
 #include <boost/capy/task.hpp>
 #include <boost/capy/test/fuse.hpp>
 
+#include <concepts>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -328,12 +329,58 @@ basic_mocket<Socket>::validate_expect(
     return true;
 }
 
+namespace detail {
+
+template<class Buffer>
+struct bounded_buffers
+{
+    static constexpr std::size_t max_bufs = 16;
+    Buffer bufs_[max_bufs];
+    std::size_t count_ = 0;
+
+    template<class BufferSequence>
+    bounded_buffers(BufferSequence const& seq, std::size_t max_bytes) noexcept
+    {
+        auto push = [&](Buffer b, std::size_t& rem) {
+            if (b.size() == 0 || rem == 0 || count_ >= max_bufs)
+                return;
+            if (b.size() > rem)
+                b = Buffer(b.data(), rem);
+            bufs_[count_++] = b;
+            rem -= b.size();
+        };
+        std::size_t rem = max_bytes;
+        if constexpr (std::convertible_to<BufferSequence, Buffer>)
+        {
+            push(Buffer(seq), rem);
+        }
+        else
+        {
+            for (auto const& elem : seq)
+                push(Buffer(elem), rem);
+        }
+    }
+
+    Buffer const* begin() const noexcept
+    {
+        return bufs_;
+    }
+
+    Buffer const* end() const noexcept
+    {
+        return bufs_ + count_;
+    }
+};
+
+} // namespace detail
+
 template<class Socket>
 template<class MutableBufferSequence>
 class basic_mocket<Socket>::read_some_awaitable
 {
+    using capped_buffers = detail::bounded_buffers<capy::mutable_buffer>;
     using sock_awaitable = decltype(std::declval<Socket&>().read_some(
-        std::declval<MutableBufferSequence>()));
+        std::declval<capped_buffers>()));
 
     basic_mocket* m_;
     MutableBufferSequence buffers_;
@@ -421,7 +468,8 @@ public:
             n_ = m_->consume_provide(buffers_);
             return h;
         }
-        new (&underlying_) sock_awaitable(m_->sock_.read_some(buffers_));
+        new (&underlying_) sock_awaitable(
+            m_->sock_.read_some(capped_buffers(buffers_, m_->max_read_size_)));
         sync_ = false;
         if (underlying_.await_ready())
             return h;
@@ -440,8 +488,9 @@ template<class Socket>
 template<class ConstBufferSequence>
 class basic_mocket<Socket>::write_some_awaitable
 {
+    using capped_buffers = detail::bounded_buffers<capy::const_buffer>;
     using sock_awaitable = decltype(std::declval<Socket&>().write_some(
-        std::declval<ConstBufferSequence>()));
+        std::declval<capped_buffers>()));
 
     basic_mocket* m_;
     ConstBufferSequence buffers_;
@@ -533,7 +582,8 @@ public:
             }
             return h;
         }
-        new (&underlying_) sock_awaitable(m_->sock_.write_some(buffers_));
+        new (&underlying_) sock_awaitable(
+            m_->sock_.write_some(capped_buffers(buffers_, m_->max_write_size_)));
         sync_ = false;
         if (underlying_.await_ready())
             return h;
