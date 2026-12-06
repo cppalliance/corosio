@@ -857,13 +857,18 @@ struct iocp_paths_test
             BOOST_TEST(!sock.open(family::v4));
 
             std::stop_source ss;
+            std::atomic<bool> started{false};
             std::atomic<bool> done{false};
-            capy::run_async(ex, ss.get_token())(
-                [](tcp_socket& s, endpoint ep,
-                   std::atomic<bool>& d) -> capy::task<> {
-                    std::ignore = co_await s.connect(ep);
-                    d.store(true, std::memory_order_release);
-                }(sock, target_ep, done));
+            auto conn_task = [&]() -> capy::task<> {
+                auto aw = sock.connect(target_ep);
+                started.store(true, std::memory_order_release);
+                std::ignore = co_await std::move(aw);
+                done.store(true, std::memory_order_release);
+            };
+            capy::run_async(ex, ss.get_token())(conn_task());
+
+            while (!started.load(std::memory_order_acquire))
+                std::this_thread::yield();
 
             std::thread stopper([&] { ss.request_stop(); });
             sock.close();
