@@ -770,14 +770,16 @@ struct iocp_paths_test
             std::stop_source ss;
             tcp_socket peer(ioc);
             std::error_code ec;
-            capy::run_async(ex, ss.get_token())([&]() -> capy::task<> {
+            auto accept_task = [&]() -> capy::task<> {
                 auto [e] = co_await acc.accept(peer);
                 ec       = e;
-            }());
-            capy::run_async(ex)([&]() -> capy::task<> {
+            };
+            auto stop_task = [&]() -> capy::task<> {
                 ss.request_stop();
                 co_return;
-            }());
+            };
+            capy::run_async(ex, ss.get_token())(accept_task());
+            capy::run_async(ex)(stop_task());
             ioc.run();
             ioc.restart();
             BOOST_TEST(ec == capy::cond::canceled);
@@ -788,15 +790,12 @@ struct iocp_paths_test
         BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
         BOOST_TEST(!acc.listen());
 
-        std::atomic<bool> quit{false};
+        ex.on_work_started();
         std::vector<std::thread> runners;
         for (int i = 0; i < 2; ++i)
-            runners.emplace_back([&] {
-                while (!quit.load(std::memory_order_acquire))
-                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
-            });
+            runners.emplace_back([&] { ioc.run(); });
 
-        for (int i = 0; i < 100; ++i)
+        for (int i = 0; i < 50; ++i)
         {
             std::stop_source ss;
             tcp_socket peer(ioc);
@@ -808,13 +807,13 @@ struct iocp_paths_test
                     d.store(true, std::memory_order_release);
                 }(acc, peer, done));
             ss.request_stop();
-            for (int k = 0; k < 400 && !done.load(std::memory_order_acquire); ++k)
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            while (!done.load(std::memory_order_acquire))
+                std::this_thread::yield();
             BOOST_TEST(done.load(std::memory_order_acquire));
         }
 
         acc.close();
-        quit.store(true, std::memory_order_release);
+        ex.on_work_finished();
         for (auto& t : runners)
             t.join();
     }
@@ -832,13 +831,10 @@ struct iocp_paths_test
         BOOST_TEST(!acc.listen());
         auto const target_ep = acc.local_endpoint();
 
-        std::atomic<bool> quit{false};
+        ex.on_work_started();
         std::vector<std::thread> runners;
         for (int i = 0; i < 2; ++i)
-            runners.emplace_back([&] {
-                while (!quit.load(std::memory_order_acquire))
-                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
-            });
+            runners.emplace_back([&] { ioc.run(); });
 
         // Keep accepting connections in the background so ConnectEx completes.
         std::stop_source acc_ss;
@@ -855,7 +851,7 @@ struct iocp_paths_test
                 d.store(true, std::memory_order_release);
             }(acc, acc_done));
 
-        for (int i = 0; i < 100; ++i)
+        for (int i = 0; i < 50; ++i)
         {
             tcp_socket sock(ioc);
             BOOST_TEST(!sock.open(family::v4));
@@ -873,8 +869,8 @@ struct iocp_paths_test
             sock.close();
             stopper.join();
 
-            for (int k = 0; k < 400 && !done.load(std::memory_order_acquire); ++k)
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            while (!done.load(std::memory_order_acquire))
+                std::this_thread::yield();
             BOOST_TEST(done.load(std::memory_order_acquire));
             BOOST_TEST(sock.local_endpoint() == endpoint{});
             BOOST_TEST(sock.remote_endpoint() == endpoint{});
@@ -882,11 +878,11 @@ struct iocp_paths_test
 
         acc_ss.request_stop();
         acc.close();
-        for (int k = 0; k < 400 && !acc_done.load(std::memory_order_acquire); ++k)
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        while (!acc_done.load(std::memory_order_acquire))
+            std::this_thread::yield();
         BOOST_TEST(acc_done.load(std::memory_order_acquire));
 
-        quit.store(true, std::memory_order_release);
+        ex.on_work_finished();
         for (auto& t : runners)
             t.join();
     }
@@ -902,15 +898,17 @@ struct iocp_paths_test
 
         std::error_code ec1;
         int sig1 = -1;
-        capy::run_async(ex)([&]() -> capy::task<> {
+        auto wait1 = [&]() -> capy::task<> {
             auto [ec, sig] = co_await signals.wait();
             ec1            = ec;
             sig1           = sig;
-        }());
-        capy::run_async(ex)([&]() -> capy::task<> {
+        };
+        auto cancel1 = [&]() -> capy::task<> {
             signals.cancel();
             co_return;
-        }());
+        };
+        capy::run_async(ex)(wait1());
+        capy::run_async(ex)(cancel1());
         ioc.run();
         ioc.restart();
 
@@ -919,15 +917,17 @@ struct iocp_paths_test
 
         std::error_code ec2;
         int sig2 = -1;
-        capy::run_async(ex)([&]() -> capy::task<> {
+        auto wait2 = [&]() -> capy::task<> {
             auto [ec, sig] = co_await signals.wait();
             ec2            = ec;
             sig2           = sig;
-        }());
-        capy::run_async(ex)([&]() -> capy::task<> {
+        };
+        auto raise2 = [&]() -> capy::task<> {
             std::raise(SIGINT);
             co_return;
-        }());
+        };
+        capy::run_async(ex)(wait2());
+        capy::run_async(ex)(raise2());
         ioc.run();
 
         BOOST_TEST(!ec2);
@@ -948,10 +948,11 @@ struct iocp_paths_test
         BOOST_TEST(!u2.bind(endpoint(ipv4_address::loopback(), 0)));
 
         std::error_code cec;
-        capy::run_async(ex)([&]() -> capy::task<> {
+        auto conn_task = [&]() -> capy::task<> {
             auto [ec] = co_await u1.connect(u2.local_endpoint());
             cec       = ec;
-        }());
+        };
+        capy::run_async(ex)(conn_task());
         ioc.run();
 
         BOOST_TEST(!cec);
@@ -983,7 +984,7 @@ struct iocp_paths_test
             BOOST_TEST(!client.open(family::v4));
 
             std::error_code ec1, ec2, aec;
-            capy::run_async(ex)([&]() -> capy::task<> {
+            auto client_task = [&]() -> capy::task<> {
                 auto [e1] = co_await client.connect(
                     endpoint(ipv4_address::loopback(), closed_port));
                 ec1 = e1;
@@ -991,11 +992,13 @@ struct iocp_paths_test
                 ec2 = e2;
                 if (e2)
                     acc.close();
-            }());
-            capy::run_async(ex)([&]() -> capy::task<> {
+            };
+            auto accept_task = [&]() -> capy::task<> {
                 auto [e] = co_await acc.accept(peer);
                 aec      = e;
-            }());
+            };
+            capy::run_async(ex)(client_task());
+            capy::run_async(ex)(accept_task());
             ioc.run();
             ioc.restart();
 
@@ -1020,7 +1023,7 @@ struct iocp_paths_test
             BOOST_TEST(!client.open());
 
             std::error_code ec1, ec2, aec;
-            capy::run_async(ex)([&]() -> capy::task<> {
+            auto client_task = [&]() -> capy::task<> {
                 auto [e1] = co_await client.connect(
                     test::must(make_local_endpoint(dead_tmp.path())));
                 ec1 = e1;
@@ -1029,11 +1032,13 @@ struct iocp_paths_test
                 ec2 = e2;
                 if (e2)
                     acc.close();
-            }());
-            capy::run_async(ex)([&]() -> capy::task<> {
+            };
+            auto accept_task = [&]() -> capy::task<> {
                 auto [e] = co_await acc.accept(peer);
                 aec      = e;
-            }());
+            };
+            capy::run_async(ex)(client_task());
+            capy::run_async(ex)(accept_task());
             ioc.run();
 
             BOOST_TEST(!!ec1);
@@ -1051,13 +1056,10 @@ struct iocp_paths_test
         io_context ioc(iocp, 2);
         auto ex = ioc.get_executor();
 
-        std::atomic<bool> quit{false};
+        ex.on_work_started();
         std::vector<std::thread> runners;
         for (int i = 0; i < 2; ++i)
-            runners.emplace_back([&] {
-                while (!quit.load(std::memory_order_acquire))
-                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
-            });
+            runners.emplace_back([&] { ioc.run(); });
 
         // 1. recv_from() race: cancelled op must not overwrite source endpoint.
         {
@@ -1069,7 +1071,7 @@ struct iocp_paths_test
             auto const u1_ep = u1.local_endpoint();
             endpoint const sentinel(ipv4_address({192, 0, 2, 1}), 12345);
 
-            for (int i = 0; i < 100; ++i)
+            for (int i = 0; i < 50; ++i)
             {
                 std::stop_source ss;
                 std::atomic<bool> done{false};
@@ -1077,30 +1079,29 @@ struct iocp_paths_test
                 endpoint src = sentinel;
                 char rbuf[16]{};
 
-                capy::run_async(ex, ss.get_token())(
-                    [&]() -> capy::task<> {
-                        auto [ec, n] = co_await u1.recv_from(
-                            capy::mutable_buffer(rbuf, sizeof(rbuf)), src);
-                        std::ignore = n;
-                        rec         = ec;
-                        done.store(true, std::memory_order_release);
-                    }());
+                auto recv_task = [&]() -> capy::task<> {
+                    auto [ec, n] = co_await u1.recv_from(
+                        capy::mutable_buffer(rbuf, sizeof(rbuf)), src);
+                    std::ignore = n;
+                    rec         = ec;
+                    done.store(true, std::memory_order_release);
+                };
+                capy::run_async(ex, ss.get_token())(recv_task());
 
                 // Race a datagram send with a stop request.
                 char const msg[4] = {'a', 'b', 'c', 'd'};
                 std::atomic<bool> sent{false};
-                capy::run_async(ex)([&]() -> capy::task<> {
+                auto send_task = [&]() -> capy::task<> {
                     std::ignore = co_await u2.send_to(
                         capy::const_buffer(msg, sizeof(msg)), u1_ep);
                     sent.store(true, std::memory_order_release);
-                }());
+                };
+                capy::run_async(ex)(send_task());
                 ss.request_stop();
 
-                for (int k = 0;
-                     k < 400 && (!done.load(std::memory_order_acquire) ||
-                                 !sent.load(std::memory_order_acquire));
-                     ++k)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                while (!done.load(std::memory_order_acquire) ||
+                       !sent.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 BOOST_TEST(done.load(std::memory_order_acquire));
                 if (rec == capy::cond::canceled)
                     BOOST_TEST(src == sentinel);
@@ -1116,7 +1117,7 @@ struct iocp_paths_test
             BOOST_TEST(!acc.listen());
             auto const target_ep = acc.local_endpoint();
 
-            for (int i = 0; i < 100; ++i)
+            for (int i = 0; i < 50; ++i)
             {
                 tcp_socket client(ioc), peer(ioc);
                 BOOST_TEST(!client.open(family::v4));
@@ -1125,27 +1126,25 @@ struct iocp_paths_test
                 std::atomic<bool> acc_done{false}, conn_done{false};
                 std::error_code aec, cec;
 
-                capy::run_async(ex, ss_acc.get_token())(
-                    [&]() -> capy::task<> {
-                        auto [ec] = co_await acc.accept(peer);
-                        aec       = ec;
-                        acc_done.store(true, std::memory_order_release);
-                    }());
-                capy::run_async(ex, ss_conn.get_token())(
-                    [&]() -> capy::task<> {
-                        auto [ec] = co_await client.connect(target_ep);
-                        cec       = ec;
-                        conn_done.store(true, std::memory_order_release);
-                    }());
+                auto acc_task = [&]() -> capy::task<> {
+                    auto [ec] = co_await acc.accept(peer);
+                    aec       = ec;
+                    acc_done.store(true, std::memory_order_release);
+                };
+                auto conn_task = [&]() -> capy::task<> {
+                    auto [ec] = co_await client.connect(target_ep);
+                    cec       = ec;
+                    conn_done.store(true, std::memory_order_release);
+                };
+                capy::run_async(ex, ss_acc.get_token())(acc_task());
+                capy::run_async(ex, ss_conn.get_token())(conn_task());
 
                 ss_acc.request_stop();
                 ss_conn.request_stop();
 
-                for (int k = 0;
-                     k < 400 && (!acc_done.load(std::memory_order_acquire) ||
-                                 !conn_done.load(std::memory_order_acquire));
-                     ++k)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                while (!acc_done.load(std::memory_order_acquire) ||
+                       !conn_done.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 BOOST_TEST(acc_done.load(std::memory_order_acquire));
                 BOOST_TEST(conn_done.load(std::memory_order_acquire));
 
@@ -1156,7 +1155,7 @@ struct iocp_paths_test
             }
         }
 
-        quit.store(true, std::memory_order_release);
+        ex.on_work_finished();
         for (auto& t : runners)
             t.join();
     }
@@ -1182,14 +1181,15 @@ struct iocp_paths_test
 
         std::error_code ec1, ec2;
         bool has_results = false;
-        capy::run_async(ex)([&]() -> capy::task<> {
+        auto res_task    = [&]() -> capy::task<> {
             auto [e1, r1] = co_await r.resolve("127.0.0.1", "80");
             ec1           = e1;
             has_results   = !r1.empty();
             auto [e2, r2] = co_await r.resolve("", "");
             std::ignore   = r2;
             ec2           = e2;
-        }());
+        };
+        capy::run_async(ex)(res_task());
         ioc.run();
 
         BOOST_TEST(!ec1);

@@ -214,7 +214,6 @@ class engine_driver
     // composed loop discards ec exactly in that case); the error is
     // held here and surfaced by the next operation instead.
     std::error_code pending_flush_ec_;
-    std::error_code pending_read_ec_;
 
     capy::task<std::error_code> flush_output()
     {
@@ -332,9 +331,6 @@ class engine_driver
         if (orphaned())
             co_return make_error_code(capy::error::canceled);
 
-        if (pending_read_ec_)
-            co_return std::exchange(pending_read_ec_, {});
-
         // Read the transport straight into the engine's input staging:
         // input_area() hands back the contiguous writable run, so no
         // staging buffer or deposit copy sits between the socket and the
@@ -366,11 +362,7 @@ class engine_driver
         {
             eng_.input_committed(n);
             ++read_gen_;
-            if (ec == capy::cond::canceled)
-                co_return ec;
-            if (ec)
-                pending_read_ec_ = ec;
-            co_return std::error_code{};
+            co_return ec;
         }
 
         if (ec)
@@ -574,7 +566,6 @@ public:
 
         alpn_selected_.clear();
         pending_flush_ec_ = {};
-        pending_read_ec_  = {};
         used_             = false;
     }
 

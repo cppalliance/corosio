@@ -39,15 +39,15 @@ namespace detail {
 // Forward declarations
 class posix_signal_service;
 
-// Maximum signal number supported (NSIG is 65 on Linux, covering SIGRTMAX = 64)
+// Maximum signal number supported (covers SIGRTMAX = 64 on Linux and 126 on FreeBSD)
 enum
 {
-#if defined(NSIG)
+#if defined(_SIG_MAXSIG)
+    max_signal_number = _SIG_MAXSIG + 1
+#elif defined(NSIG) && (NSIG > 64)
     max_signal_number = NSIG
-#elif defined(__linux__)
-    max_signal_number = 65
 #else
-    max_signal_number = 64
+    max_signal_number = 65
 #endif
 };
 

@@ -159,7 +159,6 @@ public:
         bool have_sync_res = false;
         if (fd_ < 0)
         {
-            empty_buf     = false;
             have_sync_res = true;
             n             = -1;
             err           = EBADF;
@@ -251,7 +250,6 @@ public:
         bool have_sync_res = false;
         if (fd_ < 0)
         {
-            empty_buf     = false;
             have_sync_res = true;
             n             = -1;
             err           = EBADF;
@@ -1175,7 +1173,6 @@ public:
         bool have_sync_res = false;
         if (fd_ < 0)
         {
-            empty_buf     = false;
             have_sync_res = true;
             n             = -1;
             err           = EBADF;
@@ -1267,7 +1264,6 @@ public:
         bool have_sync_res = false;
         if (fd_ < 0)
         {
-            empty_buf     = false;
             have_sync_res = true;
             n             = -1;
             err           = EBADF;
