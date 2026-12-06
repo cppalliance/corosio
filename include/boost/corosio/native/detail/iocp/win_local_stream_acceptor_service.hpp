@@ -261,6 +261,8 @@ win_local_stream_acceptor::reuse() noexcept
     BOOST_COROSIO_ASSERT(!wt_.stop_cb);
     BOOST_COROSIO_ASSERT(acc_.peer_wrapper == nullptr);
     BOOST_COROSIO_ASSERT(acc_.accepted_socket == INVALID_SOCKET);
+    acc_.listen_socket = INVALID_SOCKET;
+    wt_.listen_socket  = INVALID_SOCKET;
 }
 
 inline win_local_stream_service&
@@ -390,6 +392,7 @@ win_local_stream_acceptor::accept(
     // whatever stale pointer it finds here.
     op.peer_wrapper    = nullptr;
     op.accepted_socket = INVALID_SOCKET;
+    op.listen_socket   = socket_;
     op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
@@ -423,7 +426,6 @@ win_local_stream_acceptor::accept(
 
     op.accepted_socket = accepted;
     op.peer_wrapper    = &peer_wrapper;
-    op.listen_socket   = socket_;
 
     auto accept_ex = svc_.accept_ex();
     if (!accept_ex)
