@@ -641,7 +641,7 @@ private:
     // from the constructor so configure_threading() and configure_sqpoll()
     // can take effect before io_uring_queue_init_params chooses flags.
     mutable std::once_flag ring_init_once_;
-    mutable bool ring_inited_ = false;
+    mutable std::atomic<bool> ring_inited_{false};
 
     std::size_t do_one(long timeout_us);
 
@@ -686,7 +686,7 @@ inline uring_scheduler::~uring_scheduler()
         lock_type lock(dispatch_mutex_);
         destroy_queued(lock);
     }
-    if (ring_inited_)
+    if (ring_inited_.load(std::memory_order_acquire))
     {
         // Ring teardown can still run a doomed pipe write as task
         // work; absorb the SIGPIPE it would raise.
@@ -806,7 +806,7 @@ uring_scheduler::lazy_init_ring_unlocked() const
             make_err(-submit_rc), "io_uring_submit (wakeup)");
     }
 
-    ring_inited_ = true;
+    ring_inited_.store(true, std::memory_order_release);
 }
 
 inline void
@@ -821,7 +821,7 @@ uring_scheduler::shutdown()
     // answers every cancel, so once it is submitted the wait ends; a
     // ring that will not take it leaves nothing that could end a wait.
     // A signal or a full completion queue only delays either step.
-    if (ring_inited_)
+    if (ring_inited_.load(std::memory_order_acquire))
     {
         lock_type ring_lock(ring_mutex_);
         shutting_down_ = true;
@@ -905,7 +905,7 @@ uring_scheduler::stop()
     // forever in submit_and_wait_timeout (no further CQE will
     // arrive after stop()). With multishot poll on wakeup_eventfd_,
     // this write reliably produces a CQE.
-    if (ring_inited_)
+    if (ring_inited_.load(std::memory_order_acquire))
     {
         std::uint64_t v         = 1;
         [[maybe_unused]] auto r = ::write(wakeup_eventfd_, &v, sizeof(v));
@@ -942,7 +942,7 @@ uring_scheduler::interrupt_reactor() const noexcept
 {
     // Skip if the ring hasn't been initialised yet — there's no leader
     // to wake and no eventfd to write.
-    if (!ring_inited_)
+    if (!ring_inited_.load(std::memory_order_acquire))
         return;
 
     // Only the unsafe tier forbids cross-thread post(); there the caller
@@ -1554,6 +1554,8 @@ uring_scheduler::process_completions()
     capy::work_queue local_ops;
 
     std::int64_t inflight_dec = 0;
+    bool rearm_wakeup         = false;
+    bool rearm_signal         = false;
     io_uring_for_each_cqe(&ring_, head, cqe)
     {
         void* ud = io_uring_cqe_get_data(cqe);
@@ -1568,12 +1570,10 @@ uring_scheduler::process_completions()
             {
                 drain_wakeup_eventfd();
                 // If multishot terminated (kernel dropped under memory
-                // pressure or similar), re-arm. Each CQE except the last
-                // sets IORING_CQE_F_MORE.
-                // Best-effort: nothing here has a caller to report to, and
-                // prep_multishot_poll already flushed once to make room.
+                // pressure or similar), defer re-arm until after
+                // io_uring_cq_advance.
                 if ((cqe->flags & IORING_CQE_F_MORE) == 0)
-                    std::ignore = prep_multishot_poll(wakeup_eventfd_, nullptr);
+                    rearm_wakeup = true;
             }
         }
         else if (ud == &cancel_sentinel_)
@@ -1585,17 +1585,17 @@ uring_scheduler::process_completions()
         }
         else if (ud == &signal_pipe_sentinel_)
         {
-            // Signal self-pipe readiness. Re-arm the multishot poll if it
-            // terminated (F_MORE cleared), then enqueue signal_drain_op_ to
-            // drain + deliver in dispatch context. Not counted in
-            // uring_inflight_ (like the wakeup eventfd poll): it stays
-            // armed for the ring's lifetime. During shutdown or on cancel,
-            // do not re-arm or enqueue drain work.
+            // Signal self-pipe readiness. Defer multishot poll re-arm
+            // until after io_uring_cq_advance if it terminated (F_MORE
+            // cleared), then enqueue signal_drain_op_ to drain + deliver
+            // in dispatch context. Not counted in uring_inflight_ (like
+            // the wakeup eventfd poll): it stays armed for the ring's
+            // lifetime. During shutdown or on cancel, do not re-arm or
+            // enqueue drain work.
             if (!shutting_down_ && cqe->res != -ECANCELED)
             {
                 if ((cqe->flags & IORING_CQE_F_MORE) == 0)
-                    std::ignore = prep_multishot_poll(
-                        signal_pipe_read_fd_, &signal_pipe_sentinel_);
+                    rearm_signal = true;
                 bool expected = false;
                 if (signal_drain_op_.queued_.compare_exchange_strong(
                         expected, true, std::memory_order_acq_rel,
@@ -1627,6 +1627,24 @@ uring_scheduler::process_completions()
 
     if (consumed)
         io_uring_cq_advance(&ring_, consumed);
+
+    if (rearm_wakeup && !shutting_down_)
+    {
+        if (!prep_multishot_poll(wakeup_eventfd_, nullptr))
+        {
+            submit_issued();
+            std::ignore = prep_multishot_poll(wakeup_eventfd_, nullptr);
+        }
+    }
+    if (rearm_signal && !shutting_down_)
+    {
+        if (!prep_multishot_poll(signal_pipe_read_fd_, &signal_pipe_sentinel_))
+        {
+            submit_issued();
+            std::ignore = prep_multishot_poll(
+                signal_pipe_read_fd_, &signal_pipe_sentinel_);
+        }
+    }
 
     // Caller holds ring_mutex_. Take dispatch_mutex_ briefly to
     // splice locally-collected ops onto the global queue (lock order

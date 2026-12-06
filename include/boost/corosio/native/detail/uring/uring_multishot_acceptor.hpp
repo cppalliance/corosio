@@ -809,8 +809,13 @@ public:
         }
         if (!armed)
         {
-            int accepted_fd =
-                ::accept4(fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            int accepted_fd;
+            do
+            {
+                accepted_fd = ::accept4(
+                    fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            }
+            while (accepted_fd < 0 && errno == EINTR);
             if (accepted_fd >= 0)
             {
                 w->peer_service = peer_service_;

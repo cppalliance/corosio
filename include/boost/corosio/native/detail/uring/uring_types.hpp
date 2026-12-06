@@ -156,7 +156,18 @@ public:
 
         ssize_t n          = 0;
         int err            = 0;
-        bool have_sync_res = stop_now || empty_buf;
+        bool have_sync_res = false;
+        if (fd_ < 0)
+        {
+            empty_buf     = false;
+            have_sync_res = true;
+            n             = -1;
+            err           = EBADF;
+        }
+        else if (stop_now || empty_buf)
+        {
+            have_sync_res = true;
+        }
         if (!have_sync_res && spec_.may_speculate_read())
         {
             n = uring_direct_read(fd_, iovecs, iovec_count);
@@ -195,7 +206,11 @@ public:
             if (stop_now)
                 rd_.cancelled.store(true, std::memory_order_release);
             else
+            {
+                if (err)
+                    rd_.empty_buffer = false;
                 rd_.res = (n < 0) ? -err : static_cast<int>(n);
+            }
             sched_->work_started();
             {
                 uring_scheduler::lock_type lock(sched_->dispatch_mutex());
@@ -233,7 +248,18 @@ public:
 
         ssize_t n          = 0;
         int err            = 0;
-        bool have_sync_res = stop_now || empty_buf;
+        bool have_sync_res = false;
+        if (fd_ < 0)
+        {
+            empty_buf     = false;
+            have_sync_res = true;
+            n             = -1;
+            err           = EBADF;
+        }
+        else if (stop_now || empty_buf)
+        {
+            have_sync_res = true;
+        }
         // A queued batch enters the kernel anyway; joining it spares
         // this write a syscall of its own.
         if (!have_sync_res && spec_.may_speculate_write() &&
@@ -269,7 +295,11 @@ public:
             if (stop_now)
                 wr_.cancelled.store(true, std::memory_order_release);
             else
+            {
+                if (err)
+                    wr_.empty_buffer = false;
                 wr_.res = (n < 0) ? -err : static_cast<int>(n);
+            }
             sched_->work_started();
             {
                 uring_scheduler::lock_type lock(sched_->dispatch_mutex());
@@ -1142,7 +1172,18 @@ public:
 
         ssize_t n          = 0;
         int err            = 0;
-        bool have_sync_res = stop_now || empty_buf;
+        bool have_sync_res = false;
+        if (fd_ < 0)
+        {
+            empty_buf     = false;
+            have_sync_res = true;
+            n             = -1;
+            err           = EBADF;
+        }
+        else if (stop_now || empty_buf)
+        {
+            have_sync_res = true;
+        }
         if (!have_sync_res && spec_.may_speculate_read())
         {
             n = uring_direct_read(fd_, iovecs, iovec_count);
@@ -1181,7 +1222,11 @@ public:
             if (stop_now)
                 rd_.cancelled.store(true, std::memory_order_release);
             else
+            {
+                if (err)
+                    rd_.empty_buffer = false;
                 rd_.res = (n < 0) ? -err : static_cast<int>(n);
+            }
             sched_->work_started();
             {
                 uring_scheduler::lock_type lock(sched_->dispatch_mutex());
@@ -1219,7 +1264,18 @@ public:
 
         ssize_t n          = 0;
         int err            = 0;
-        bool have_sync_res = stop_now || empty_buf;
+        bool have_sync_res = false;
+        if (fd_ < 0)
+        {
+            empty_buf     = false;
+            have_sync_res = true;
+            n             = -1;
+            err           = EBADF;
+        }
+        else if (stop_now || empty_buf)
+        {
+            have_sync_res = true;
+        }
         // A queued batch enters the kernel anyway; joining it spares
         // this write a syscall of its own.
         if (!have_sync_res && spec_.may_speculate_write() &&
@@ -1255,7 +1311,11 @@ public:
             if (stop_now)
                 wr_.cancelled.store(true, std::memory_order_release);
             else
+            {
+                if (err)
+                    wr_.empty_buffer = false;
                 wr_.res = (n < 0) ? -err : static_cast<int>(n);
+            }
             sched_->work_started();
             {
                 uring_scheduler::lock_type lock(sched_->dispatch_mutex());
