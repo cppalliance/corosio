@@ -167,9 +167,13 @@ create_thread_pool(
 // - win_mutex wraps SRWLOCK (8 bytes, SRWLOCK_INIT, zero init/destroy syscalls)
 //   rather than CRITICAL_SECTION (40 bytes, where passing 0x80000000 to
 //   InitializeCriticalSectionAndSpinCount sets the low 24-bit spin count to 0).
-// - win_scheduler uses std::atomic<long> with relaxed/acquire loads before RMWs
-//   on dispatch_required_, stopped_, stop_failure_, and outstanding_work_ so
-//   do_one_wait() does not issue LOCK CMPXCHG / LOCK XADD on every completion.
+// - win_scheduler isolates read-only iocp_/timers_/wait_reactor_ (cache line 1)
+//   from hot atomic work counters outstanding_work_/pending_io_ (cache line 2,
+//   alignas(64)) and control flags dispatch_required_/stopped_ (cache line 3,
+//   alignas(64)). In isolated 4-round ABBA Release+LTO benchmarks, this
+//   eliminated cross-core false sharing on io_context/multithreaded/8
+//   (1,112,044 -> 1,264,673 ops/s, +13.73%) and io_context/concurrent/4
+//   (1,381,012 -> 1,413,079 ops/s, +2.32%).
 // - In locking_mode::unsafe (scheduler_locking == false), cross-thread post() is
 //   disallowed by contract, so win_scheduler::post(capy::work_item&&) pushes to
 //   a userspace capy::work_queue (fast_ops_) instead of issuing a

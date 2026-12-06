@@ -51,6 +51,9 @@ struct overlapped_op;
 class win_timers;
 class win_wait_reactor;
 
+BOOST_COROSIO_MSVC_WARNING_PUSH
+BOOST_COROSIO_MSVC_WARNING_DISABLE(4324) // structure was padded due to alignment specifier
+
 class BOOST_COROSIO_DECL win_scheduler final
     : public scheduler
 {
@@ -147,8 +150,20 @@ private:
     std::size_t do_one(unsigned long timeout_ms);
     std::size_t do_one_wait(unsigned long timeout_ms, bool& took_wake);
 
+    // Cache line 1: read-mostly state after construction/configuration.
     void* iocp_;
-    mutable std::atomic<long> outstanding_work_{0};
+    bool scheduler_locking_disabled_ = false;
+    bool io_locking_enabled_         = true;
+
+    BOOST_COROSIO_MSVC_WARNING_PUSH
+    BOOST_COROSIO_MSVC_WARNING_DISABLE(
+        4251) // std::/detail:: members, dll-interface
+    std::unique_ptr<win_timers> timers_;
+    std::unique_ptr<win_wait_reactor> wait_reactor_;
+
+    // Cache line 2: hot atomic work counters modified on every I/O submit
+    // and completion; isolated from read-only iocp_ and timers_ pointers.
+    alignas(64) mutable std::atomic<long> outstanding_work_{0};
 
     // Packets in flight to the completion port that reference
     // overlapped-op memory: kernel completions owed after a pending
@@ -157,22 +172,16 @@ private:
     // run-loop counter cannot serve that role: frames destroyed at
     // teardown never return their work-guard credits.
     mutable std::atomic<long> pending_io_{0};
+
+    // Cache line 3: control flags and deferred/lockless queues.
+    alignas(64) mutable std::atomic<long> dispatch_required_{0};
     mutable std::atomic<long> stopped_{0};
     std::atomic<long> stop_event_posted_{0};
     std::atomic<long> stop_failure_{0};
-    mutable std::atomic<long> dispatch_required_{0};
-    bool scheduler_locking_disabled_ = false;
-    bool io_locking_enabled_         = true;
-    unsigned fast_streak_            = 0;
-
-    BOOST_COROSIO_MSVC_WARNING_PUSH
-    BOOST_COROSIO_MSVC_WARNING_DISABLE(
-        4251) // std::/detail:: members, dll-interface
+    unsigned fast_streak_ = 0;
     mutable win_mutex dispatch_mutex_;
     mutable op_queue completed_ops_;
     mutable capy::work_queue fast_ops_;
-    std::unique_ptr<win_timers> timers_;
-    std::unique_ptr<win_wait_reactor> wait_reactor_;
     BOOST_COROSIO_MSVC_WARNING_POP
 
 public:
@@ -189,6 +198,8 @@ public:
     /// Cancel a parked wait op. Safe to call from any thread.
     void cancel_wait(overlapped_op* op) noexcept;
 };
+
+BOOST_COROSIO_MSVC_WARNING_POP
 
 /*
     ARCHITECTURE NOTE: Function Pointer Dispatch
@@ -916,10 +927,6 @@ namespace boost::corosio::detail {
 inline win_scheduler::win_scheduler(
     capy::execution_context&, int concurrency_hint)
     : iocp_(nullptr)
-    , outstanding_work_(0)
-    , stopped_(0)
-    , stop_event_posted_(0)
-    , dispatch_required_(0)
 {
     // concurrency_hint < 0 means use system default (DWORD(~0) = max)
     iocp_ = ::CreateIoCompletionPort(
