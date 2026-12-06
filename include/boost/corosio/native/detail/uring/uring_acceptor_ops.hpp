@@ -49,11 +49,7 @@ struct uring_multi_accept_op
     : uring_op
     , intrusive_list<uring_multi_accept_op>::node
 {
-    /// Filled by the kernel for each accept. Address of this struct
-    /// is registered with the SQE; kernel writes peer address here.
-    sockaddr_storage peer_storage{};
-    socklen_t peer_len = sizeof(peer_storage);
-    int listen_fd      = -1;
+    int listen_fd = -1;
 
     /// False to take a single connection per arming, for kernels
     /// that refuse multishot accept.
@@ -95,14 +91,17 @@ struct uring_multi_accept_op
     static void do_prep(uring_op* base, ::io_uring_sqe* sqe) noexcept
     {
         auto* self = static_cast<uring_multi_accept_op*>(base);
-        auto* peer = reinterpret_cast<sockaddr*>(&self->peer_storage);
+        // Pass null peer address pointers: a multishot arming shares one
+        // SQE across every connection it delivers, so a shared buffer would
+        // be overwritten between CQEs and a shrunken socklen would truncate
+        // later peers. Sockets resolve their peer lazily via getpeername().
         if (self->multishot)
             ::io_uring_prep_multishot_accept(
-                sqe, self->listen_fd, peer, &self->peer_len,
+                sqe, self->listen_fd, nullptr, nullptr,
                 SOCK_NONBLOCK | SOCK_CLOEXEC);
         else
             ::io_uring_prep_accept(
-                sqe, self->listen_fd, peer, &self->peer_len,
+                sqe, self->listen_fd, nullptr, nullptr,
                 SOCK_NONBLOCK | SOCK_CLOEXEC);
     }
 
@@ -151,15 +150,10 @@ struct uring_accept_op : uring_op
 {
     int accepted_fd = -1;
     int err         = 0;
-    sockaddr_storage peer_storage{};
-    socklen_t peer_len = 0;
 
     /// Set by the acceptor's `async_accept` entry point; filled by
     /// `do_handler` with the new socket impl.
     io_object::implementation** impl_out = nullptr;
-
-    /// Optional output for the peer endpoint.
-    endpoint* peer_endpoint_out = nullptr;
 
     /// The peer service used to wrap the accepted fd.
     void* peer_service = nullptr;
@@ -167,9 +161,7 @@ struct uring_accept_op : uring_op
     /// Acceptor-supplied wrapper: adopts `fd` into the right impl type.
     io_object::implementation* (*adopt_fn)(
         void* peer_service,
-        int fd,
-        sockaddr_storage const& peer,
-        socklen_t peer_len) noexcept = nullptr;
+        int fd) noexcept = nullptr;
 
     /** Disposal hook, run exactly once when the op is consumed.
 
@@ -233,14 +225,7 @@ struct uring_accept_op : uring_op
 
         if (self->adopt_fn && self->impl_out)
             *self->impl_out = self->adopt_fn(
-                self->peer_service, self->accepted_fd, self->peer_storage,
-                self->peer_len);
-
-        // LCOV_EXCL_START: no public accept overload reports the peer
-        // endpoint on this backend yet.
-        if (self->peer_endpoint_out)
-            *self->peer_endpoint_out = sockaddr_to_endpoint(self->peer_storage);
-        // LCOV_EXCL_STOP
+                self->peer_service, self->accepted_fd);
 
         if (self->ec_out)
             *self->ec_out = {};

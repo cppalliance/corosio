@@ -98,7 +98,9 @@ class BOOST_COROSIO_DECL uring_tcp_socket final
     using endpoint_state = uring_endpoint_state;
     mutable std::atomic<endpoint_state> local_endpoint_state_{
         endpoint_state::unresolved};
-    endpoint remote_endpoint_;
+    mutable std::atomic<endpoint_state> remote_endpoint_state_{
+        endpoint_state::unresolved};
+    mutable endpoint remote_endpoint_;
 
     // Per-fd op slots — embedded to eliminate per-call heap allocation.
     // Single-pending invariant per slot: at most one read, write, or
@@ -403,6 +405,8 @@ public:
         remote_endpoint_ = endpoint{};
         local_endpoint_state_.store(
             endpoint_state::unresolved, std::memory_order_release);
+        remote_endpoint_state_.store(
+            endpoint_state::unresolved, std::memory_order_release);
         return fd;
     }
 
@@ -431,6 +435,8 @@ public:
         local_endpoint_  = endpoint{};
         remote_endpoint_ = endpoint{};
         local_endpoint_state_.store(
+            endpoint_state::unresolved, std::memory_order_release);
+        remote_endpoint_state_.store(
             endpoint_state::unresolved, std::memory_order_release);
     }
 
@@ -468,6 +474,8 @@ public:
         remote_endpoint_ = endpoint{};
         local_endpoint_state_.store(
             endpoint_state::unresolved, std::memory_order_relaxed);
+        remote_endpoint_state_.store(
+            endpoint_state::unresolved, std::memory_order_relaxed);
         BOOST_COROSIO_ASSERT(!rd_.stop_cb);
         BOOST_COROSIO_ASSERT(!wr_.stop_cb);
         BOOST_COROSIO_ASSERT(!conn_.stop_cb);
@@ -502,6 +510,18 @@ public:
 
     endpoint remote_endpoint() const noexcept override
     {
+        if (remote_endpoint_state_.load(std::memory_order_acquire) ==
+                endpoint_state::lazy_pending &&
+            fd_ >= 0)
+        {
+            sockaddr_storage remote{};
+            socklen_t len = sizeof(remote);
+            if (::getpeername(
+                    fd_, reinterpret_cast<sockaddr*>(&remote), &len) == 0)
+                remote_endpoint_ = sockaddr_to_endpoint(remote);
+            remote_endpoint_state_.store(
+                endpoint_state::resolved, std::memory_order_release);
+        }
         return remote_endpoint_;
     }
 };
@@ -627,6 +647,9 @@ public:
                 sock.fd_, reinterpret_cast<sockaddr*>(&remote), &remote_len) ==
             0)
             sock.remote_endpoint_ = sockaddr_to_endpoint(remote);
+        sock.remote_endpoint_state_.store(
+            uring_tcp_socket::endpoint_state::resolved,
+            std::memory_order_release);
 
         return {};
     }
@@ -659,26 +682,28 @@ public:
 
     /** Wrap an already-accepted fd as a new socket impl.
 
-        Called by the acceptor service (Task 17) after `accept(2)`
-        returns a connected fd. Captures both endpoints via the provided
-        peer address and a `getsockname` call.
+        Called by the acceptor service after `accept(2)` returns a
+        connected fd. Both local and remote endpoints are marked
+        `lazy_pending` and resolved via `getsockname`/`getpeername` on
+        first access.
 
-        @param fd   Accepted file descriptor (must be non-blocking).
-        @param peer Peer endpoint from `accept(2)`.
-        @param family Address family of the accepted socket.
+        @param fd Accepted file descriptor (must be non-blocking).
         @return Raw pointer to the registered impl.
     */
-    uring_tcp_socket* adopt_fd(int fd, endpoint const& peer, int family)
+    uring_tcp_socket* adopt_fd(int fd)
     {
         auto* p = this->acquire_impl();
-        p->fd_ = fd;
-        p->family_          = family;
-        p->remote_endpoint_ = peer;
-        // Mark the local endpoint as authoritative-but-unresolved.
-        // The accessor will fetch it via getsockname on first call.
-        // Accept-heavy workloads that never query the local endpoint
-        // skip the syscall entirely.
+        p->fd_     = fd;
+        p->family_ = AF_UNSPEC;
+        // Mark both endpoints as authoritative-but-unresolved. The
+        // accessors fetch them via getsockname/getpeername on first
+        // call, avoiding syscalls on accept-heavy paths that never
+        // query them and avoiding shared-buffer races in multishot
+        // accept.
         p->local_endpoint_state_.store(
+            uring_tcp_socket::endpoint_state::lazy_pending,
+            std::memory_order_release);
+        p->remote_endpoint_state_.store(
             uring_tcp_socket::endpoint_state::lazy_pending,
             std::memory_order_release);
 
@@ -815,12 +840,10 @@ public:
 
     static io_object::implementation* adopt_thunk(
         void* peer_service,
-        int fd,
-        sockaddr_storage const& peer,
-        socklen_t /*peer_len*/) noexcept
+        int fd) noexcept
     {
         auto* svc = static_cast<uring_tcp_service*>(peer_service);
-        return svc->adopt_fd(fd, sockaddr_to_endpoint(peer), peer.ss_family);
+        return svc->adopt_fd(fd);
     }
 };
 
@@ -1064,7 +1087,10 @@ class BOOST_COROSIO_DECL uring_local_stream_socket final
 
     // fd_ and local_endpoint_ live in native_socket_base, which also
     // provides native_handle/is_open/set_option/get_option/local_endpoint.
-    corosio::local_endpoint remote_endpoint_;
+    using endpoint_state = uring_endpoint_state;
+    mutable std::atomic<endpoint_state> remote_endpoint_state_{
+        endpoint_state::unresolved};
+    mutable corosio::local_endpoint remote_endpoint_;
 
     // Per-fd op slots — embedded to eliminate per-call heap allocation.
     // Single-pending invariant per slot.
@@ -1363,6 +1389,8 @@ public:
         family_          = AF_UNSPEC;
         local_endpoint_  = corosio::local_endpoint{};
         remote_endpoint_ = corosio::local_endpoint{};
+        remote_endpoint_state_.store(
+            endpoint_state::unresolved, std::memory_order_release);
         return fd;
     }
 
@@ -1389,6 +1417,8 @@ public:
         family_          = AF_UNSPEC;
         local_endpoint_  = corosio::local_endpoint{};
         remote_endpoint_ = corosio::local_endpoint{};
+        remote_endpoint_state_.store(
+            endpoint_state::unresolved, std::memory_order_release);
     }
 
     /// Recycle into the owning service's pool. See
@@ -1407,6 +1437,8 @@ public:
         // can still have written these.
         local_endpoint_  = corosio::local_endpoint{};
         remote_endpoint_ = corosio::local_endpoint{};
+        remote_endpoint_state_.store(
+            endpoint_state::unresolved, std::memory_order_relaxed);
         BOOST_COROSIO_ASSERT(!rd_.stop_cb);
         BOOST_COROSIO_ASSERT(!wr_.stop_cb);
         BOOST_COROSIO_ASSERT(!conn_.stop_cb);
@@ -1416,6 +1448,18 @@ public:
 
     corosio::local_endpoint remote_endpoint() const noexcept override
     {
+        if (remote_endpoint_state_.load(std::memory_order_acquire) ==
+                endpoint_state::lazy_pending &&
+            fd_ >= 0)
+        {
+            sockaddr_storage remote{};
+            socklen_t len = sizeof(remote);
+            if (::getpeername(
+                    fd_, reinterpret_cast<sockaddr*>(&remote), &len) == 0)
+                remote_endpoint_ = sockaddr_to_local_endpoint(remote, len);
+            remote_endpoint_state_.store(
+                endpoint_state::resolved, std::memory_order_release);
+        }
         return remote_endpoint_;
     }
 };
@@ -1530,6 +1574,9 @@ public:
             0)
             sock.remote_endpoint_ =
                 sockaddr_to_local_endpoint(remote, remote_len);
+        sock.remote_endpoint_state_.store(
+            uring_local_stream_socket::endpoint_state::resolved,
+            std::memory_order_release);
 
         return {};
     }
@@ -1537,20 +1584,21 @@ public:
     /** Wrap an already-accepted fd as a new socket impl.
 
         Called by the acceptor service after `accept(2)` returns a
-        connected fd. Captures both endpoints via the provided peer
-        address and a `getsockname` call.
+        connected fd. Captures the local endpoint via `getsockname` and
+        marks the remote endpoint `lazy_pending` for `getpeername` on
+        first access.
 
-        @param fd   Accepted file descriptor (must be non-blocking).
-        @param peer Peer endpoint from `accept(2)`.
+        @param fd Accepted file descriptor (must be non-blocking).
         @return Raw pointer to the registered impl.
     */
-    uring_local_stream_socket*
-    adopt_fd(int fd, corosio::local_endpoint const& peer)
+    uring_local_stream_socket* adopt_fd(int fd)
     {
-        auto* p = this->acquire_impl();
-        p->fd_ = fd;
-        p->family_          = AF_UNIX;
-        p->remote_endpoint_ = peer;
+        auto* p    = this->acquire_impl();
+        p->fd_     = fd;
+        p->family_ = AF_UNIX;
+        p->remote_endpoint_state_.store(
+            uring_local_stream_socket::endpoint_state::lazy_pending,
+            std::memory_order_release);
 
         sockaddr_storage local{};
         socklen_t len = sizeof(local);
@@ -1688,12 +1736,10 @@ public:
 
     static io_object::implementation* adopt_thunk(
         void* peer_service,
-        int fd,
-        sockaddr_storage const& peer,
-        socklen_t peer_len) noexcept
+        int fd) noexcept
     {
         auto* svc = static_cast<uring_local_stream_service*>(peer_service);
-        return svc->adopt_fd(fd, sockaddr_to_local_endpoint(peer, peer_len));
+        return svc->adopt_fd(fd);
     }
 };
 

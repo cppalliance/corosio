@@ -75,8 +75,6 @@ protected:
     struct ready_fd_node : intrusive_list<ready_fd_node>::node
     {
         int fd = -1;
-        sockaddr_storage peer{};
-        socklen_t peer_len = 0;
     };
 
     /** Pooled accept node: parked waiter and posted completion in one.
@@ -218,14 +216,12 @@ protected:
         n->owner             = static_cast<Derived*>(this);
         n->queued            = false;
         n->peek              = false;
-        n->err               = 0;
-        n->accepted_fd       = -1;
-        n->peer_len          = 0;
-        n->ec_out            = nullptr;
-        n->impl_out          = nullptr;
-        n->peer_endpoint_out = nullptr;
-        n->peer_service      = nullptr;
-        n->adopt_fn          = nullptr;
+        n->err          = 0;
+        n->accepted_fd  = -1;
+        n->ec_out       = nullptr;
+        n->impl_out     = nullptr;
+        n->peer_service = nullptr;
+        n->adopt_fn     = nullptr;
         n->cancelled.store(false, std::memory_order_relaxed);
         n->object_ref_ = detail::object_ref(this);
         return n;
@@ -252,22 +248,19 @@ protected:
     {
         if (auto* r = free_ready_.pop_front())
         {
-            r->fd       = -1;
-            r->peer_len = 0;
+            r->fd = -1;
             return r;
         }
         // NOLINTNEXTLINE(bugprone-unhandled-exception-at-new) — CQE handler: noexcept, OOM => std::terminate is the intended behavior
         return new ready_fd_node{};
     }
 
-    /// Queue a connection @p op delivered with nobody to take it.
+    /// Queue a connection delivered with nobody to take it.
     /// @pre `mutex_` is held.
-    void push_ready_locked(int fd, uring_multi_accept_op const* op) noexcept
+    void push_ready_locked(int fd) noexcept
     {
-        auto* node     = acquire_ready_locked();
-        node->fd       = fd;
-        node->peer     = op->peer_storage;
-        node->peer_len = op->peer_len;
+        auto* node = acquire_ready_locked();
+        node->fd   = fd;
         ready_fds_.push_back(node);
         ++ready_count_;
     }
@@ -291,8 +284,6 @@ protected:
         w->peer_service = peer_service_;
         w->adopt_fn     = &Derived::adopt_thunk;
         w->accepted_fd  = r->fd;
-        w->peer_storage = r->peer;
-        w->peer_len     = r->peer_len;
         free_ready_.push_front(r);
         return true;
     }
@@ -818,18 +809,13 @@ public:
         }
         if (!armed)
         {
-            sockaddr_storage peer_storage{};
-            socklen_t peer_len = sizeof(peer_storage);
-            int accepted_fd    = ::accept4(
-                fd_, reinterpret_cast<sockaddr*>(&peer_storage), &peer_len,
-                SOCK_NONBLOCK | SOCK_CLOEXEC);
+            int accepted_fd =
+                ::accept4(fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (accepted_fd >= 0)
             {
                 w->peer_service = peer_service_;
                 w->adopt_fn     = &Derived::adopt_thunk;
                 w->accepted_fd  = accepted_fd;
-                w->peer_storage = peer_storage;
-                w->peer_len     = peer_len;
                 sched_->post(w);
                 return;
             }
@@ -934,9 +920,7 @@ private:
     template<class Admit>
     void submit_arming(uring_multi_accept_op* op, Admit admit) noexcept
     {
-        op->peer_storage = sockaddr_storage{};
-        op->peer_len     = sizeof(sockaddr_storage);
-        op->res          = 0;
+        op->res = 0;
         // Deliberately no work_started(): the arming is an internal
         // mechanism; user-visible work is tracked per accept.
         // Once submitted, a re-arm's only reference to this acceptor
@@ -1079,12 +1063,12 @@ protected:
                 }
                 else if (new_fd >= 0)
                 {
-                    push_ready_locked(new_fd, op);
+                    push_ready_locked(new_fd);
                 }
             }
             else if (new_fd >= 0)
             {
-                push_ready_locked(new_fd, op);
+                push_ready_locked(new_fd);
             }
             if (!stale && more && !capped_ && ready_count_ >= max_ready)
             {
@@ -1118,9 +1102,7 @@ protected:
             }
             else if (new_fd >= 0)
             {
-                matched->accepted_fd  = new_fd;
-                matched->peer_storage = op->peer_storage;
-                matched->peer_len     = op->peer_len;
+                matched->accepted_fd = new_fd;
             }
             matched->cancelled.store(false, std::memory_order_release);
             sched_->post(matched);

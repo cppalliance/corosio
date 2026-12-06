@@ -89,13 +89,13 @@ uring_direct_write(int fd, iovec* iovecs, int count) noexcept
     return n;
 }
 
-/** Resolution state of a TCP socket's cached local endpoint.
+/** Resolution state of a socket's cached endpoint.
 
     @li `unresolved`: never set; the accessor returns the default
         endpoint (open-but-unbound socket, failed connect).
-    @li `lazy_pending`: the socket has an authoritative local endpoint
-        that has not been fetched; the accessor calls `getsockname` on
-        first read.
+    @li `lazy_pending`: the socket has an authoritative endpoint that
+        has not been fetched; the accessor calls `getsockname` or
+        `getpeername` on first read.
     @li `resolved`: the cached endpoint is authoritative.
 */
 enum class uring_endpoint_state : int

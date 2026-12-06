@@ -1100,6 +1100,161 @@ struct multishot_acceptor_test
         reap(ioc);
     }
 
+    // Multiple connections delivered by a single multishot arming must
+    // each report their own peer endpoint, not the last peer in the
+    // batch (GitHub #435).
+    void testMultishotBatchDistinctPeers()
+    {
+        native_io_context<uring> ioc;
+        tcp_acceptor acc(ioc, endpoint(ipv4_address::loopback(), 0));
+        auto const port = acc.local_endpoint().port();
+
+        // Park one accept and deliver a connection so the multishot
+        // accept SQE stays armed in the kernel.
+        int armer = arm_listener(ioc, acc);
+
+        auto connect_from = [port](char const* src) -> std::pair<int, endpoint> {
+            int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            BOOST_TEST_GE(fd, 0);
+            sockaddr_in a{};
+            a.sin_family = AF_INET;
+            BOOST_TEST_EQ(::inet_pton(AF_INET, src, &a.sin_addr), 1);
+            BOOST_TEST_EQ(
+                ::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)), 0);
+            sockaddr_in d{};
+            d.sin_family = AF_INET;
+            d.sin_port   = htons(port);
+            BOOST_TEST_EQ(::inet_pton(AF_INET, "127.0.0.1", &d.sin_addr), 1);
+            BOOST_TEST_EQ(
+                ::connect(fd, reinterpret_cast<sockaddr*>(&d), sizeof(d)), 0);
+            sockaddr_in bound{};
+            socklen_t len = sizeof(bound);
+            BOOST_TEST_EQ(
+                ::getsockname(
+                    fd, reinterpret_cast<sockaddr*>(&bound), &len),
+                0);
+            ipv4_address::bytes_type bytes{};
+            std::memcpy(bytes.data(), &bound.sin_addr, 4);
+            return {fd, endpoint(ipv4_address(bytes), ntohs(bound.sin_port))};
+        };
+
+        auto [c1, ep1] = connect_from("127.0.0.2");
+        auto [c2, ep2] = connect_from("127.0.0.3");
+        auto [c3, ep3] = connect_from("127.0.0.4");
+
+        // Let the single armed multishot SQE accept all three before
+        // any accept() consumes them.
+        reap(ioc);
+
+        std::set<endpoint> expected{ep1, ep2, ep3};
+        std::set<endpoint> actual;
+        capy::run_async(ioc.get_executor())(
+            [](tcp_acceptor& a, std::set<endpoint>& out) -> capy::task<> {
+                for (int i = 0; i < 3; ++i)
+                {
+                    auto [ec, peer] = co_await a.accept();
+                    BOOST_TEST(!ec);
+                    if (!ec)
+                        out.insert(peer.remote_endpoint());
+                }
+            }(acc, actual));
+        ioc.restart();
+        ioc.run();
+
+        BOOST_TEST_EQ(actual.size(), expected.size());
+        BOOST_TEST(actual == expected);
+
+        ::close(c1);
+        ::close(c2);
+        ::close(c3);
+        ::close(armer);
+        acc.close();
+        reap(ioc);
+    }
+
+    // An unnamed Unix domain client must not truncate the address of a
+    // subsequent named client accepted on the same multishot arming
+    // (GitHub #435).
+    void testLocalStreamUnnamedThenNamedPeer()
+    {
+        native_io_context<uring> ioc;
+        test::temp_socket_dir tmp_srv;
+        test::temp_socket_dir tmp_cli;
+        std::string const srv_path = tmp_srv.path();
+        std::string const cli_path = tmp_cli.path();
+
+        local_stream_acceptor acc(
+            ioc, test::must(make_local_endpoint(srv_path)));
+
+        sockaddr_un srv_addr{};
+        srv_addr.sun_family = AF_UNIX;
+        std::strncpy(
+            srv_addr.sun_path, srv_path.c_str(), sizeof(srv_addr.sun_path) - 1);
+
+        // Park an accept to arm multishot, then connect an unnamed
+        // client so the arming stays live after delivering it.
+        bool first_done = false;
+        capy::run_async(ioc.get_executor())(
+            [](local_stream_acceptor& a, bool& done) -> capy::task<> {
+                auto [ec, peer] = co_await a.accept();
+                BOOST_TEST(!ec);
+                BOOST_TEST(peer.remote_endpoint().empty());
+                done = !ec;
+            }(acc, first_done));
+        ioc.restart();
+        ioc.poll();
+
+        int unnamed_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        BOOST_TEST_GE(unnamed_fd, 0);
+        BOOST_TEST_EQ(
+            ::connect(
+                unnamed_fd, reinterpret_cast<sockaddr*>(&srv_addr),
+                sizeof(srv_addr)),
+            0);
+        for (int i = 0; i < 10000 && !first_done; ++i)
+        {
+            ioc.restart();
+            ioc.poll();
+        }
+        BOOST_TEST(first_done);
+
+        // Now connect a named client while the same arming is active.
+        int named_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        BOOST_TEST_GE(named_fd, 0);
+        sockaddr_un cli_addr{};
+        cli_addr.sun_family = AF_UNIX;
+        std::strncpy(
+            cli_addr.sun_path, cli_path.c_str(), sizeof(cli_addr.sun_path) - 1);
+        BOOST_TEST_EQ(
+            ::bind(
+                named_fd, reinterpret_cast<sockaddr*>(&cli_addr),
+                sizeof(cli_addr)),
+            0);
+        BOOST_TEST_EQ(
+            ::connect(
+                named_fd, reinterpret_cast<sockaddr*>(&srv_addr),
+                sizeof(srv_addr)),
+            0);
+
+        std::string got_path;
+        capy::run_async(ioc.get_executor())(
+            [](local_stream_acceptor& a, std::string& out) -> capy::task<> {
+                auto [ec, peer] = co_await a.accept();
+                BOOST_TEST(!ec);
+                if (!ec)
+                    out = std::string(peer.remote_endpoint().path());
+            }(acc, got_path));
+        ioc.restart();
+        ioc.run();
+
+        BOOST_TEST_EQ(got_path, cli_path);
+
+        ::close(named_fd);
+        ::close(unnamed_fd);
+        acc.close();
+        reap(ioc);
+    }
+
     void run()
     {
         testContextConstructs();
@@ -1118,6 +1273,8 @@ struct multishot_acceptor_test
         testReadWaitArms();
         testReopenDropsOldConnections();
         testLocalStreamBounded();
+        testMultishotBatchDistinctPeers();
+        testLocalStreamUnnamedThenNamedPeer();
         testMultiThreadedAcceptStress();
     }
 };
