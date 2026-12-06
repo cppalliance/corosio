@@ -97,6 +97,9 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE reactor_scheduler_context
     /// True if no other thread absorbed queued work last cycle.
     bool unassisted;
 
+    /// True if the current work item ran no user handler.
+    bool compensating_work;
+
     /// Construct a context frame linked to @a n.
     reactor_scheduler_context(
         reactor_scheduler const* k, reactor_scheduler_context* n);
@@ -458,6 +461,7 @@ inline reactor_scheduler_context::reactor_scheduler_context(
     , inline_budget(0)
     , inline_budget_max(static_cast<int>(k->inline_budget_initial()))
     , unassisted(false)
+    , compensating_work(false)
 {
 }
 
@@ -758,7 +762,10 @@ reactor_scheduler::compensating_work_started() const noexcept
 {
     auto* ctx = reactor_find_context(this);
     if (ctx)
+    {
         ++ctx->private_outstanding_work;
+        ctx->compensating_work = true;
+    }
 }
 
 inline void
@@ -1138,9 +1145,17 @@ reactor_scheduler::do_one(lock_type& lock, long timeout_us, context_type& ctx)
                 lock.unlock();
             }
 
-            [[maybe_unused]] work_cleanup on_exit{this, &lock, ctx};
-
-            item.resume();
+            ctx.compensating_work = false;
+            {
+                [[maybe_unused]] work_cleanup on_exit{this, &lock, ctx};
+                item.resume();
+            }
+            if (ctx.compensating_work)
+            {
+                if (!lock.owns_lock())
+                    lock.lock();
+                continue;
+            }
             return 1;
         }
 
