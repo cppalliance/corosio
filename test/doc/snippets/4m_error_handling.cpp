@@ -38,8 +38,8 @@
 #include <boost/corosio.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/error.hpp>
-#include <boost/capy/read.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/read.hpp>
+#include <boost/capy/io/write.hpp>
 #include <iostream>
 #include <system_error>
 

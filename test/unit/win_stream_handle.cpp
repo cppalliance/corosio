@@ -21,7 +21,7 @@
 #include <boost/capy/concept/write_stream.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/ex/run_async.hpp>
-#include <boost/capy/read.hpp>
+#include <boost/capy/io/read.hpp>
 #include <boost/capy/task.hpp>
 
 #include <atomic>

@@ -39,8 +39,8 @@
 #include <boost/corosio/test/socket_pair.hpp>
 
 // tag::assume[]
-#include <boost/capy/read.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/read.hpp>
+#include <boost/capy/io/write.hpp>
 #include <boost/capy/buffers.hpp>
 
 namespace corosio = boost::corosio;

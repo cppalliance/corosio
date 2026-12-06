@@ -25,7 +25,7 @@
 
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/task.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 #include <string_view>
 #include <system_error>

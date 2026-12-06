@@ -44,7 +44,7 @@ namespace capy    = boost::capy;
 // end::assume[]
 
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 #include <concepts>
 #include <iostream>

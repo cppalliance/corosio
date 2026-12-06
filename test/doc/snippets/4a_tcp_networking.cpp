@@ -41,9 +41,9 @@
 #include <boost/corosio/test/socket_pair.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
-#include <boost/capy/read.hpp>
+#include <boost/capy/io/read.hpp>
 #include <boost/capy/task.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 #include <cstddef>
 

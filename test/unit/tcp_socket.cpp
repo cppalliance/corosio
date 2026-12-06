@@ -16,8 +16,8 @@
 #include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/family.hpp>
 
-#include <boost/capy/read.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/read.hpp>
+#include <boost/capy/io/write.hpp>
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
 #include <boost/capy/buffers.hpp>

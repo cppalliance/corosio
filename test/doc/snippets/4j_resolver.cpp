@@ -36,8 +36,8 @@
 
 // tag::assume[]
 #include <boost/corosio/resolver.hpp>
-#include <boost/capy/read.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/read.hpp>
+#include <boost/capy/io/write.hpp>
 namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
 // end::assume[]

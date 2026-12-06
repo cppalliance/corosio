@@ -15,7 +15,7 @@
 #include <boost/corosio/wolfssl_stream.hpp>
 #endif
 
-#include <boost/capy/read.hpp>
+#include <boost/capy/io/read.hpp>
 
 #include "must.hpp"
 #include "tls_stream_tests.hpp"

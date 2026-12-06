@@ -17,7 +17,7 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/capy/task.hpp>
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 #include <iostream>
 #include <memory>
 #include <vector>

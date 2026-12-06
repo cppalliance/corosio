@@ -14,8 +14,8 @@
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/error.hpp>
-#include <boost/capy/read.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/read.hpp>
+#include <boost/capy/io/write.hpp>
 
 // end::assume[]
 #include <cstdlib>
