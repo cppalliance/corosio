@@ -719,13 +719,16 @@ win_signals::cancel_wait(win_signal& impl) noexcept
 
     {
         std::lock_guard<win_mutex> lock(mutex_);
-        impl.cancelled_ = true;
         if (impl.waiting_)
         {
             was_waiting   = true;
             impl.waiting_ = false;
             op            = &impl.pending_op_;
             sched_.cancel_posting_begin();
+        }
+        else
+        {
+            impl.cancelled_ = true;
         }
     }
 

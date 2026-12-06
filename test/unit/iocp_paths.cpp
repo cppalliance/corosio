@@ -23,6 +23,7 @@
 #include <boost/corosio/local_stream_socket.hpp>
 #include <boost/corosio/random_access_file.hpp>
 #include <boost/corosio/resolver.hpp>
+#include <boost/corosio/signal_set.hpp>
 #include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/family.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
@@ -43,6 +44,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -889,11 +891,55 @@ struct iocp_paths_test
             t.join();
     }
 
+    // Cancelling a parked signal_set::wait() must not leave a sticky
+    // cancelled flag that immediately cancels the next wait().
+    void testSignalCancelNotSticky()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+        signal_set signals(ioc);
+        BOOST_TEST(!signals.add(SIGINT));
+
+        std::error_code ec1;
+        int sig1 = -1;
+        capy::run_async(ex)([&]() -> capy::task<> {
+            auto [ec, sig] = co_await signals.wait();
+            ec1            = ec;
+            sig1           = sig;
+        }());
+        capy::run_async(ex)([&]() -> capy::task<> {
+            signals.cancel();
+            co_return;
+        }());
+        ioc.run();
+        ioc.restart();
+
+        BOOST_TEST(ec1 == capy::cond::canceled);
+        BOOST_TEST_EQ(sig1, 0);
+
+        std::error_code ec2;
+        int sig2 = -1;
+        capy::run_async(ex)([&]() -> capy::task<> {
+            auto [ec, sig] = co_await signals.wait();
+            ec2            = ec;
+            sig2           = sig;
+        }());
+        capy::run_async(ex)([&]() -> capy::task<> {
+            std::raise(SIGINT);
+            co_return;
+        }());
+        ioc.run();
+
+        BOOST_TEST(!ec2);
+        BOOST_TEST_EQ(sig2, SIGINT);
+    }
+
     void run()
     {
         testConcurrentWsaInit();
         testAcceptStopRaceAfterReopen();
         testSocketCloseStopConnectRace();
+        testSignalCancelNotSticky();
         testStopCancelsLocalStreamOps();
         testStopCancelsAcceptorWaits();
         testAssignValidation();
