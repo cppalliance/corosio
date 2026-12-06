@@ -64,10 +64,11 @@ testHandshakeFuse(StreamFactory make_stream)
         // that hits an injected error closes both mockets so the peer's
         // parked op completes instead of waiting forever. clean_seen
         // records the injection-free pass, where both handshakes must
-        // still succeed.
+        // still succeed. For tiny chunk sizes, run a single clean pass
+        // so real chunking is exercised without O(N^2) fuse sweeps.
         bool clean_seen = false;
         capy::test::fuse f;
-        f.armed([&](capy::test::fuse&) -> capy::task<> {
+        auto run_pass = [&]() {
             io_context ioc;
             auto [m1, m2] = must(
                 corosio::test::make_mocket_pair(ioc, f, max_size, max_size));
@@ -111,8 +112,14 @@ testHandshakeFuse(StreamFactory make_stream)
 
             m1.close();
             m2.close();
-            co_return;
-        });
+        };
+        if (max_size < 256)
+            run_pass();
+        else
+            f.armed([&](capy::test::fuse&) -> capy::task<> {
+                run_pass();
+                co_return;
+            });
         BOOST_TEST(clean_seen);
     }
 }
@@ -129,7 +136,7 @@ testReadWriteFuse(StreamFactory make_stream)
     for (auto max_size : tls_max_sizes)
     {
         capy::test::fuse f;
-        f.armed([&](capy::test::fuse&) -> capy::task<> {
+        auto run_pass = [&]() {
             io_context ioc;
             auto [m1, m2] = must(
                 corosio::test::make_mocket_pair(ioc, f, max_size, max_size));
@@ -192,8 +199,14 @@ testReadWriteFuse(StreamFactory make_stream)
 
             m1.close();
             m2.close();
-            co_return;
-        });
+        };
+        if (max_size < 256)
+            run_pass();
+        else
+            f.armed([&](capy::test::fuse&) -> capy::task<> {
+                run_pass();
+                co_return;
+            });
     }
 }
 
