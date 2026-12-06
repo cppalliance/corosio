@@ -144,59 +144,6 @@ do_internal_work_resume(capy::frame_cb* p);
 
 using op_queue = intrusive_queue<scheduler_op>;
 
-/** An intrusive FIFO queue of scheduler_ops.
-
-    This queue stores scheduler_ops using an intrusive linked list,
-    avoiding additional allocations for queue nodes. Scheduler_ops
-    are popped in the order they were pushed (first-in, first-out).
-
-    The destructor calls `destroy()` on any remaining scheduler_ops.
-
-    @note This is not thread-safe. External synchronization is
-    required for concurrent access.
-
-    @see scheduler_op
-*/
-class scheduler_op_queue
-{
-    op_queue q_;
-
-public:
-    scheduler_op_queue() = default;
-
-    scheduler_op_queue(scheduler_op_queue&& other) noexcept
-        : q_(std::move(other.q_))
-    {
-    }
-
-    scheduler_op_queue(scheduler_op_queue const&)            = delete;
-    scheduler_op_queue& operator=(scheduler_op_queue const&) = delete;
-    scheduler_op_queue& operator=(scheduler_op_queue&&)      = delete;
-
-    ~scheduler_op_queue()
-    {
-        while (auto* h = q_.pop())
-            h->destroy();
-    }
-
-    bool empty() const noexcept
-    {
-        return q_.empty();
-    }
-    void push(scheduler_op* h) noexcept
-    {
-        q_.push(h);
-    }
-    void push(scheduler_op_queue& other) noexcept
-    {
-        q_.splice(other.q_);
-    }
-    scheduler_op* pop() noexcept
-    {
-        return q_.pop();
-    }
-};
-
 } // namespace boost::corosio::detail
 
 #endif

@@ -21,15 +21,20 @@
 
 namespace boost::corosio::detail {
 
-/** Recursive mutex using Windows CRITICAL_SECTION.
+/** Non-recursive mutex using Windows SRWLOCK.
 
-    This mutex can be locked multiple times by the same thread.
-    Each call to `lock()` or successful `try_lock()` must be
-    balanced by a corresponding call to `unlock()`.
+    Uses Slim Reader/Writer Locks (`SRWLOCK`), matching Boost.Asio's
+    modern `win_mutex`. Compared to `CRITICAL_SECTION` (40 bytes on x64,
+    plus constructor/destructor NTDLL calls and the historical
+    `0x80000000` pre-allocation flag that inadvertently sets the low
+    24-bit spin count to zero), `SRWLOCK` is pointer-sized (8 bytes),
+    statically initialized via `SRWLOCK_INIT` with zero syscalls on
+    construction or destruction, and performs adaptive spinning in
+    user space before entering a kernel wait.
 
     When disabled via `set_enabled(false)`, all locking operations
     become no-ops. This supports single-threaded (lockless) mode
-    where cross-thread posting is undefined behavior.
+    where cross-thread access is undefined behavior.
 
     Satisfies the Lockable named requirement and is compatible
     with `std::lock_guard`, `std::unique_lock`, and `std::scoped_lock`.
@@ -37,15 +42,8 @@ namespace boost::corosio::detail {
 class win_mutex
 {
 public:
-    win_mutex()
-    {
-        ::InitializeCriticalSectionAndSpinCount(&cs_, 0x80000000);
-    }
-
-    ~win_mutex()
-    {
-        ::DeleteCriticalSection(&cs_);
-    }
+    constexpr win_mutex() noexcept = default;
+    ~win_mutex()                   = default;
 
     win_mutex(win_mutex const&)            = delete;
     win_mutex& operator=(win_mutex const&) = delete;
@@ -62,23 +60,23 @@ public:
     void lock() noexcept
     {
         if (enabled_)
-            ::EnterCriticalSection(&cs_);
+            ::AcquireSRWLockExclusive(&srw_);
     }
 
     void unlock() noexcept
     {
         if (enabled_)
-            ::LeaveCriticalSection(&cs_);
+            ::ReleaseSRWLockExclusive(&srw_);
     }
 
     bool try_lock() noexcept
     {
-        return !enabled_ || ::TryEnterCriticalSection(&cs_) != 0;
+        return !enabled_ || ::TryAcquireSRWLockExclusive(&srw_) != 0;
     }
 
 private:
-    ::CRITICAL_SECTION cs_;
-    bool enabled_ = true;
+    ::SRWLOCK srw_ = SRWLOCK_INIT;
+    bool enabled_  = true;
 };
 
 } // namespace boost::corosio::detail

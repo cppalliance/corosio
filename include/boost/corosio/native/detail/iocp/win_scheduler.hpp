@@ -83,21 +83,23 @@ public:
     void work_started() noexcept override;
     void work_finished() noexcept override;
 
-    // IOCP has only the dispatch mutex; reactor_io_locking and one_thread do
-    // not apply (the completion port provides its own synchronization).
     void configure_threading(threading_config cfg) noexcept override
     {
         scheduler_locking_disabled_ = !cfg.scheduler_locking;
+        io_locking_enabled_         = cfg.reactor_io_locking;
         dispatch_mutex_.set_enabled(cfg.scheduler_locking);
     }
 
     /// Return true when scheduler locking is disabled (fully-lockless tier).
     bool scheduler_locking_disabled() const noexcept override
     {
-        // LCOV_EXCL_START: consulted only by the POSIX pool-backed
-        // services; the IOCP services do not read it yet.
         return scheduler_locking_disabled_;
-        // LCOV_EXCL_STOP
+    }
+
+    /// Return true when per-object I/O locking is enabled (`locking_mode::safe`).
+    bool io_locking_enabled() const noexcept
+    {
+        return io_locking_enabled_;
     }
 
     /** Signal that an overlapped I/O operation is now pending.
@@ -146,7 +148,7 @@ private:
     std::size_t do_one_wait(unsigned long timeout_ms, bool& took_wake);
 
     void* iocp_;
-    mutable long outstanding_work_;
+    mutable std::atomic<long> outstanding_work_{0};
 
     // Packets in flight to the completion port that reference
     // overlapped-op memory: kernel completions owed after a pending
@@ -154,18 +156,21 @@ private:
     // until this is zero before the services free op storage. The
     // run-loop counter cannot serve that role: frames destroyed at
     // teardown never return their work-guard credits.
-    mutable long pending_io_ = 0;
-    mutable long stopped_;
-    long stop_event_posted_;
-    long stop_failure_ = 0;
-    mutable long dispatch_required_;
+    mutable std::atomic<long> pending_io_{0};
+    mutable std::atomic<long> stopped_{0};
+    std::atomic<long> stop_event_posted_{0};
+    std::atomic<long> stop_failure_{0};
+    mutable std::atomic<long> dispatch_required_{0};
     bool scheduler_locking_disabled_ = false;
+    bool io_locking_enabled_         = true;
+    unsigned fast_streak_            = 0;
 
     BOOST_COROSIO_MSVC_WARNING_PUSH
     BOOST_COROSIO_MSVC_WARNING_DISABLE(
         4251) // std::/detail:: members, dll-interface
     mutable win_mutex dispatch_mutex_;
     mutable op_queue completed_ops_;
+    mutable capy::work_queue fast_ops_;
     std::unique_ptr<win_timers> timers_;
     std::unique_ptr<win_wait_reactor> wait_reactor_;
     BOOST_COROSIO_MSVC_WARNING_POP
@@ -275,14 +280,14 @@ win_scheduler::post(std::coroutine_handle<> h) const
     };
 
     auto* ph = new post_handle_handler(h);
-    ::InterlockedIncrement(&outstanding_work_);
+    outstanding_work_.fetch_add(1, std::memory_order_relaxed);
 
     if (!::PostQueuedCompletionStatus(
             iocp_, 0, key_posted, reinterpret_cast<LPOVERLAPPED>(ph)))
     {
         std::lock_guard<win_mutex> lock(dispatch_mutex_);
         completed_ops_.push(ph);
-        ::InterlockedExchange(&dispatch_required_, 1);
+        dispatch_required_.store(1, std::memory_order_release);
     }
 }
 
@@ -315,39 +320,46 @@ win_scheduler::post_deferred(capy::work_item&& w) const
     };
 
     auto* ph = new post_handler(std::move(w));
-    ::InterlockedIncrement(&outstanding_work_);
+    outstanding_work_.fetch_add(1, std::memory_order_relaxed);
 
     if (!::PostQueuedCompletionStatus(
             iocp_, 0, key_posted, reinterpret_cast<LPOVERLAPPED>(ph)))
     {
         std::lock_guard<win_mutex> lock(dispatch_mutex_);
         completed_ops_.push(ph);
-        ::InterlockedExchange(&dispatch_required_, 1);
+        dispatch_required_.store(1, std::memory_order_release);
     }
 }
 
 inline void
 win_scheduler::post(scheduler_op* h) const
 {
-    ::InterlockedIncrement(&outstanding_work_);
+    outstanding_work_.fetch_add(1, std::memory_order_relaxed);
 
     if (!::PostQueuedCompletionStatus(
             iocp_, 0, key_posted, reinterpret_cast<LPOVERLAPPED>(h)))
     {
         std::lock_guard<win_mutex> lock(dispatch_mutex_);
         completed_ops_.push(h);
-        ::InterlockedExchange(&dispatch_required_, 1);
+        dispatch_required_.store(1, std::memory_order_release);
     }
 }
 
 inline void
 win_scheduler::post(capy::work_item&& w) const
 {
-    auto* node = w.release();
-    if (!node)
+    if (!w)
         return;
 
-    ::InterlockedIncrement(&outstanding_work_);
+    if (scheduler_locking_disabled_)
+    {
+        outstanding_work_.fetch_add(1, std::memory_order_relaxed);
+        fast_ops_.push(std::move(w));
+        return;
+    }
+
+    auto* node = w.release();
+    outstanding_work_.fetch_add(1, std::memory_order_relaxed);
 
     if (!::PostQueuedCompletionStatus(
             iocp_, 0, key_continuation, reinterpret_cast<LPOVERLAPPED>(node)))
@@ -355,7 +367,7 @@ win_scheduler::post(capy::work_item&& w) const
         // completed_ops_ is an op_queue and cannot carry an arbitrary work_node,
         // so on the rare PQCS failure fall back to an allocated wrapper.
         // Drop the increment first; post_deferred counts its own.
-        ::InterlockedDecrement(&outstanding_work_);
+        outstanding_work_.fetch_sub(1, std::memory_order_relaxed);
         post_deferred(capy::work_item{node});
     }
 }
@@ -372,13 +384,13 @@ win_scheduler::running_in_this_thread() const noexcept
 inline void
 win_scheduler::work_started() noexcept
 {
-    ::InterlockedIncrement(&outstanding_work_);
+    outstanding_work_.fetch_add(1, std::memory_order_relaxed);
 }
 
 inline void
 win_scheduler::work_finished() noexcept
 {
-    if (::InterlockedDecrement(&outstanding_work_) != 0)
+    if (outstanding_work_.fetch_sub(1, std::memory_order_acq_rel) != 1)
         return;
     auto err = post_stop();
     if (!err)
@@ -388,7 +400,7 @@ win_scheduler::work_finished() noexcept
     // wake the threads blocked without a timeout.
     if (!running_in_this_thread())
         std::terminate();
-    ::InterlockedExchange(&stop_failure_, static_cast<long>(err));
+    stop_failure_.store(static_cast<long>(err), std::memory_order_release);
 }
 
 inline void
@@ -409,7 +421,7 @@ win_scheduler::on_pending(overlapped_op* op) const
     // Counted before the packet can be consumed: once it can, a context
     // whose thread runs it may finish and be destroyed, so this call
     // touches nothing of the scheduler afterwards.
-    ::InterlockedIncrement(&pending_io_);
+    pending_io_.fetch_add(1, std::memory_order_acq_rel);
     long expected = 0;
     if (op->ready_.compare_exchange_strong(
             expected, 1, std::memory_order_acq_rel, std::memory_order_acquire))
@@ -419,10 +431,10 @@ win_scheduler::on_pending(overlapped_op* op) const
         return;
     std::lock_guard<win_mutex> lock(dispatch_mutex_);
     completed_ops_.push(op);
-    ::InterlockedExchange(&dispatch_required_, 1);
+    dispatch_required_.store(1, std::memory_order_release);
     // Uncounted only once queued, so a shutdown that sees no packet
     // left finds the op in the queue.
-    ::InterlockedDecrement(&pending_io_);
+    pending_io_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 inline void
@@ -436,29 +448,29 @@ win_scheduler::on_completion(overlapped_op* op, DWORD error, DWORD bytes) const
     op->ready_.store(1, std::memory_order_release);
 
     // Counted before the packet can be consumed, as in on_pending.
-    ::InterlockedIncrement(&pending_io_);
+    pending_io_.fetch_add(1, std::memory_order_acq_rel);
     if (::PostQueuedCompletionStatus(
             iocp_, 0, key_result_stored, static_cast<LPOVERLAPPED>(op)))
         return;
     std::lock_guard<win_mutex> lock(dispatch_mutex_);
     completed_ops_.push(op);
-    ::InterlockedExchange(&dispatch_required_, 1);
+    dispatch_required_.store(1, std::memory_order_release);
     // Uncounted only once queued, so a shutdown that sees no packet
     // left finds the op in the queue.
-    ::InterlockedDecrement(&pending_io_);
+    pending_io_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 inline unsigned long
 win_scheduler::post_stop() noexcept
 {
-    ::InterlockedExchange(&stopped_, 1);
+    stopped_.store(1, std::memory_order_release);
     return post_wakeup();
 }
 
 inline unsigned long
 win_scheduler::post_wakeup() noexcept
 {
-    if (::InterlockedExchange(&stop_event_posted_, 1) != 0)
+    if (stop_event_posted_.exchange(1, std::memory_order_acq_rel) != 0)
         return 0;
     if (::PostQueuedCompletionStatus(iocp_, 0, key_shutdown, nullptr))
         return 0;
@@ -468,7 +480,7 @@ win_scheduler::post_wakeup() noexcept
         err = ERROR_INVALID_PARAMETER;
     // No packet is in flight, so a later stop retries the wakeup
     // rather than leaving blocked threads asleep for good.
-    ::InterlockedExchange(&stop_event_posted_, 0);
+    stop_event_posted_.store(0, std::memory_order_release);
     return err;
 }
 
@@ -488,14 +500,15 @@ win_scheduler::throw_wakeup_failure(unsigned long err)
 {
     // Kept recorded, so a later run or poll call on the stopped context
     // retries the wakeup instead of blocking while work remains.
-    ::InterlockedExchange(&stop_failure_, static_cast<long>(err));
+    stop_failure_.store(static_cast<long>(err), std::memory_order_release);
     detail::throw_system_error(make_err(err));
 }
 
 inline void
 win_scheduler::report_stop_failure()
 {
-    if (::InterlockedExchange(&stop_failure_, 0) == 0 || !stopped())
+    if (stop_failure_.load(std::memory_order_relaxed) == 0 ||
+        stop_failure_.exchange(0, std::memory_order_acq_rel) == 0 || !stopped())
         return;
     // Other threads may still be blocked waiting for the lost wakeup,
     // so retry it and report only a retry that fails too.
@@ -506,23 +519,22 @@ win_scheduler::report_stop_failure()
 inline bool
 win_scheduler::stopped() const noexcept
 {
-    // equivalent to atomic read
-    return ::InterlockedExchangeAdd(&stopped_, 0) != 0;
+    return stopped_.load(std::memory_order_acquire) != 0;
 }
 
 inline void
 win_scheduler::restart()
 {
-    ::InterlockedExchange(&stopped_, 0);
-    ::InterlockedExchange(&stop_event_posted_, 0);
-    ::InterlockedExchange(&stop_failure_, 0);
+    stopped_.store(0, std::memory_order_release);
+    stop_event_posted_.store(0, std::memory_order_release);
+    stop_failure_.store(0, std::memory_order_release);
 }
 
 inline std::size_t
 win_scheduler::run()
 {
     report_stop_failure();
-    if (::InterlockedExchangeAdd(&outstanding_work_, 0) == 0)
+    if (outstanding_work_.load(std::memory_order_acquire) == 0)
     {
         stop();
         return 0;
@@ -537,7 +549,7 @@ win_scheduler::run()
             break;
         if (n != (std::numeric_limits<std::size_t>::max)())
             ++n;
-        if (::InterlockedExchangeAdd(&outstanding_work_, 0) == 0)
+        if (outstanding_work_.load(std::memory_order_acquire) == 0)
         {
             stop();
             break;
@@ -551,7 +563,7 @@ inline std::size_t
 win_scheduler::run_one()
 {
     report_stop_failure();
-    if (::InterlockedExchangeAdd(&outstanding_work_, 0) == 0)
+    if (outstanding_work_.load(std::memory_order_acquire) == 0)
     {
         stop();
         return 0;
@@ -567,7 +579,7 @@ inline std::size_t
 win_scheduler::wait_one(long usec)
 {
     report_stop_failure();
-    if (::InterlockedExchangeAdd(&outstanding_work_, 0) == 0)
+    if (outstanding_work_.load(std::memory_order_acquire) == 0)
     {
         stop();
         return 0;
@@ -590,7 +602,7 @@ inline std::size_t
 win_scheduler::poll()
 {
     report_stop_failure();
-    if (::InterlockedExchangeAdd(&outstanding_work_, 0) == 0)
+    if (outstanding_work_.load(std::memory_order_acquire) == 0)
     {
         stop();
         return 0;
@@ -610,7 +622,7 @@ inline std::size_t
 win_scheduler::poll_one()
 {
     report_stop_failure();
-    if (::InterlockedExchangeAdd(&outstanding_work_, 0) == 0)
+    if (outstanding_work_.load(std::memory_order_acquire) == 0)
     {
         stop();
         return 0;
@@ -635,7 +647,7 @@ win_scheduler::post_deferred_completions(op_queue& ops)
         ops.push(h);
         std::lock_guard<win_mutex> lock(dispatch_mutex_);
         completed_ops_.splice(ops);
-        ::InterlockedExchange(&dispatch_required_, 1);
+        dispatch_required_.store(1, std::memory_order_release);
         return;
     }
 }
@@ -673,8 +685,11 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
 
     for (;;)
     {
-        // Check if we need to process timers or deferred ops
-        if (::InterlockedCompareExchange(&dispatch_required_, 0, 1) == 1)
+        // Check if we need to process timers or deferred ops.
+        // Relaxed load first avoids a LOCK CMPXCHG on every iteration
+        // when no timer or deferred op is pending.
+        if (dispatch_required_.load(std::memory_order_relaxed) != 0 &&
+            dispatch_required_.exchange(0, std::memory_order_acquire) != 0)
         {
             op_queue local_ops;
             {
@@ -694,6 +709,22 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
         {
             tsvc->process_expired();
             wait_ms = timer_timeout_ms(*tsvc, timeout_ms);
+        }
+
+        if (scheduler_locking_disabled_ && !fast_ops_.empty())
+        {
+            if (stopped())
+                return 0;
+            if (pending_io_.load(std::memory_order_relaxed) == 0 ||
+                ++fast_streak_ <= 64)
+            {
+                auto item = fast_ops_.pop();
+                finish_on_exit on_exit{this};
+                item.resume();
+                return 1;
+            }
+            fast_streak_ = 0;
+            wait_ms      = 0;
         }
 
         DWORD bytes             = 0;
@@ -736,7 +767,7 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
                         expected, 1, std::memory_order_acq_rel,
                         std::memory_order_acquire))
                 {
-                    ::InterlockedDecrement(&pending_io_);
+                    pending_io_.fetch_sub(1, std::memory_order_acq_rel);
                     finish_on_exit on_exit{this};
                     ov_op->complete(
                         this, ov_op->bytes_transferred, ov_op->dwError);
@@ -779,13 +810,13 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
                 continue;
 
             case key_shutdown:
-                ::InterlockedExchange(&stop_event_posted_, 0);
+                stop_event_posted_.store(0, std::memory_order_release);
                 if (stopped())
                 {
                     // Re-post for other waiting threads
                     if (auto err = post_wakeup())
-                        ::InterlockedExchange(
-                            &stop_failure_, static_cast<long>(err));
+                        stop_failure_.store(
+                            static_cast<long>(err), std::memory_order_release);
                     return 0;
                 }
                 continue;
@@ -804,6 +835,8 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
         // key_shutdown is posted.
         if (dwError != WAIT_TIMEOUT)
             detail::throw_system_error(make_err(dwError));
+        if (scheduler_locking_disabled_ && !fast_ops_.empty())
+            continue;
         if (wait_ms == timeout_ms)
             return 0;
         if (timeout_ms != INFINITE)
@@ -930,8 +963,9 @@ win_scheduler::shutdown()
     // Reap every packet still owed to the port before the services
     // free the op memory those packets reference. Work-guard credits,
     // posted handlers, and queued continuations have no bearing here.
-    while (::InterlockedExchangeAdd(&pending_io_, 0) > 0)
+    while (pending_io_.load(std::memory_order_acquire) > 0)
     {
+        fast_ops_.clear();
         op_queue ops;
         {
             std::lock_guard<win_mutex> lock(dispatch_mutex_);
@@ -962,7 +996,7 @@ win_scheduler::shutdown()
             }
             else
             {
-                ::InterlockedDecrement(&pending_io_);
+                pending_io_.fetch_sub(1, std::memory_order_acq_rel);
                 auto* op = overlapped_to_op(overlapped);
                 op->destroy();
             }
@@ -981,6 +1015,7 @@ win_scheduler::sweep_port() noexcept
 {
     for (;;)
     {
+        fast_ops_.clear();
         op_queue ops;
         {
             std::lock_guard<win_mutex> lock(dispatch_mutex_);

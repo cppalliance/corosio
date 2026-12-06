@@ -162,6 +162,23 @@ create_thread_pool(
 
 // Map the locking tier to the scheduler's threading facilities. one_thread is
 // set only for the lockless tiers, where a single run thread is guaranteed.
+//
+// IOCP optimization notes (for future maintainers):
+// - win_mutex wraps SRWLOCK (8 bytes, SRWLOCK_INIT, zero init/destroy syscalls)
+//   rather than CRITICAL_SECTION (40 bytes, where passing 0x80000000 to
+//   InitializeCriticalSectionAndSpinCount sets the low 24-bit spin count to 0).
+// - win_scheduler uses std::atomic<long> with relaxed/acquire loads before RMWs
+//   on dispatch_required_, stopped_, stop_failure_, and outstanding_work_ so
+//   do_one_wait() does not issue LOCK CMPXCHG / LOCK XADD on every completion.
+// - In locking_mode::unsafe (scheduler_locking == false), cross-thread post() is
+//   disallowed by contract, so win_scheduler::post(capy::work_item&&) pushes to
+//   a userspace capy::work_queue (fast_ops_) instead of issuing a
+//   PostQueuedCompletionStatus + GetQueuedCompletionStatus syscall pair per
+//   work item. When pending_io_ > 0, do_one_wait() polls GQCS(..., 0) every 64
+//   fast_ops_ items so reposting coroutines cannot starve completed kernel I/O.
+// - In locking_mode::safe, post() and stop() continue to route through
+//   PostQueuedCompletionStatus so multi-threaded wakeups and fault-injection
+//   tests (test/unit/fault/iocp_faults.cpp) preserve exact kernel semantics.
 detail::scheduler::threading_config
 make_threading_config(io_context_options const& opts)
 {
