@@ -604,6 +604,7 @@ struct openssl_engine_test
         testDuplicateCrlAllowedAndClearsErrorQueue();
         testInvalidCipherListFailsSetup();
         testInvalidTls13CiphersuitesFailsSetup();
+        testInvalidCipherClearsErrorQueue();
     }
 
     // Convert a PEM cert/key fixture to DER with OpenSSL itself so the
@@ -989,6 +990,20 @@ struct openssl_engine_test
         ossl_engine eng;
         BOOST_TEST(!eng.init(ctx));
         BOOST_TEST(!eng.check_context());
+        BOOST_TEST_EQ(ERR_peek_error(), 0ul);
+    }
+
+    // A failing cipher list in openssl_native_context must leave the
+    // thread-local OpenSSL error queue empty.
+    void testInvalidCipherClearsErrorQueue()
+    {
+        tls_context ctx;
+        std::ignore = ctx.set_ciphersuites("NOT_A_VALID_CIPHER_SPEC");
+
+        ERR_clear_error();
+        ossl_engine eng;
+        BOOST_TEST(!eng.init(ctx));
+        BOOST_TEST(!!eng.check_context());
         BOOST_TEST_EQ(ERR_peek_error(), 0ul);
     }
 };

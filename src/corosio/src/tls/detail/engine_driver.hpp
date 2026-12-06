@@ -275,6 +275,11 @@ class engine_driver
                     ec = wec;
                     break;
                 }
+                if (k == 0 && !wec)
+                {
+                    ec = make_error_code(std::errc::no_buffer_space);
+                    break;
+                }
                 if (wn < n && orphaned())
                 {
                     ec = make_error_code(capy::error::canceled);
