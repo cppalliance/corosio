@@ -22,6 +22,7 @@
 #include <stop_token>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 
 #include <netinet/in.h>
@@ -255,7 +256,10 @@ struct reactor_wait_op : Base
             err = (errno == EAGAIN || errno == EWOULDBLOCK) ? ENOMEM : errno;
             return true;
         }
-        if (r > 0 && (pfd.revents & POLLNVAL))
+        // Darwin poll() reports POLLNVAL on valid character devices such
+        // as /dev/zero; verify the descriptor is actually invalid via
+        // fcntl(F_GETFD) before reporting EBADF.
+        if (r > 0 && (pfd.revents & POLLNVAL) && ::fcntl(fd, F_GETFD) < 0)
         {
             err = EBADF;
             return true;
