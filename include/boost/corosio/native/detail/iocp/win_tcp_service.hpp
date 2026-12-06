@@ -181,6 +181,12 @@ public:
         return accept_ex_;
     }
 
+    /** Return the GetAcceptExSockaddrs function pointer. */
+    LPFN_GETACCEPTEXSOCKADDRS get_accept_ex_sockaddrs() const noexcept
+    {
+        return get_accept_ex_sockaddrs_;
+    }
+
     /** Post an overlapped operation for completion. */
     void post(overlapped_op* op);
 
@@ -207,8 +213,9 @@ private:
 
     win_scheduler& sched_;
     void* iocp_;
-    LPFN_CONNECTEX connect_ex_ = nullptr;
-    LPFN_ACCEPTEX accept_ex_   = nullptr;
+    LPFN_CONNECTEX connect_ex_                           = nullptr;
+    LPFN_ACCEPTEX accept_ex_                             = nullptr;
+    LPFN_GETACCEPTEXSOCKADDRS get_accept_ex_sockaddrs_ = nullptr;
     BOOST_COROSIO_MSVC_WARNING_PUSH
     BOOST_COROSIO_MSVC_WARNING_DISABLE(4251) // detail:: members, dll-interface
     object_pool<win_tcp_socket> pool_;
@@ -465,7 +472,6 @@ win_tcp_socket::set_socket(SOCKET s, int family) noexcept
 inline void
 win_tcp_socket::set_endpoints(endpoint local, endpoint remote) noexcept
 {
-    std::lock_guard<win_mutex> lock(socket_mutex_);
     local_endpoint_  = local;
     remote_endpoint_ = remote;
 }
@@ -1158,6 +1164,13 @@ win_tcp_service::load_extension_functions()
     ::WSAIoctl(
         sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &accept_ex_guid,
         sizeof(accept_ex_guid), &accept_ex_, sizeof(accept_ex_), &bytes,
+        nullptr, nullptr);
+
+    GUID get_accept_ex_sockaddrs_guid = WSAID_GETACCEPTEXSOCKADDRS;
+    ::WSAIoctl(
+        sock, SIO_GET_EXTENSION_FUNCTION_POINTER,
+        &get_accept_ex_sockaddrs_guid, sizeof(get_accept_ex_sockaddrs_guid),
+        &get_accept_ex_sockaddrs_, sizeof(get_accept_ex_sockaddrs_), &bytes,
         nullptr, nullptr);
 
     ::closesocket(sock);

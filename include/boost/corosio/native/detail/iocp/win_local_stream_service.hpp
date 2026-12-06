@@ -374,7 +374,6 @@ inline void
 win_local_stream_socket::set_endpoints(
     corosio::local_endpoint local, corosio::local_endpoint remote) noexcept
 {
-    std::lock_guard<win_mutex> lock(socket_mutex_);
     local_endpoint_  = local;
     remote_endpoint_ = remote;
 }

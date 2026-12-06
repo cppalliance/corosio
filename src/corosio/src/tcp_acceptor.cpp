@@ -30,6 +30,15 @@ namespace boost::corosio {
 
 namespace {
 
+// IOCP accept completion notes (for future maintainers):
+// - AcceptEx writes both the local and remote sockaddr structures into
+//   accept_op::addr_buf before completing. accept_op::do_complete parses those
+//   addresses in user space with GetAcceptExSockaddrs (matching Boost.Asio's
+//   complete_iocp_accept) rather than issuing getsockname() and getpeername()
+//   syscalls on every accepted connection, and populates peer_wrapper's
+//   endpoints directly before publishing peer_wrapper to *impl_out.
+// - SO_UPDATE_ACCEPT_CONTEXT is still set on the accepted socket so shutdown(),
+//   socket option queries, and native handle inspection work as expected.
 #if BOOST_COROSIO_HAS_IOCP
 using tcp_peer_service = detail::win_tcp_service;
 #else

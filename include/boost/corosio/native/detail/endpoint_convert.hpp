@@ -208,6 +208,33 @@ from_sockaddr(sockaddr_storage const& storage) noexcept
     return endpoint{};
 }
 
+/** Create endpoint from a raw sockaddr pointer and length.
+
+    Used with `GetAcceptExSockaddrs`, which returns pointers directly into
+    the `AcceptEx` output buffer without copying through `sockaddr_storage`.
+*/
+inline endpoint
+from_sockaddr(sockaddr const* addr, int len) noexcept
+{
+    if (!addr)
+        return endpoint{};
+    if (addr->sa_family == AF_INET &&
+        len >= static_cast<int>(sizeof(sockaddr_in)))
+    {
+        sockaddr_in sa;
+        std::memcpy(&sa, addr, sizeof(sa));
+        return from_sockaddr_in(sa);
+    }
+    if (addr->sa_family == AF_INET6 &&
+        len >= static_cast<int>(sizeof(sockaddr_in6)))
+    {
+        sockaddr_in6 sa6;
+        std::memcpy(&sa6, addr, sizeof(sa6));
+        return from_sockaddr_in6(sa6);
+    }
+    return endpoint{};
+}
+
 /** Convert a native address family to the portable one.
 
     @param af The native family (`AF_INET`, `AF_INET6`, or anything

@@ -172,20 +172,47 @@ accept_op::do_complete(
 
         op->peer_wrapper->set_socket(op->accepted_socket, op->accepted_family);
 
-        sockaddr_storage local_storage{};
-        int local_len = sizeof(local_storage);
-        sockaddr_storage remote_storage{};
-        int remote_len = sizeof(remote_storage);
-
+        // Parse local and remote endpoints in user space from AcceptEx's
+        // output buffer via GetAcceptExSockaddrs, avoiding two kernel
+        // syscalls (getsockname + getpeername) per accepted connection.
         endpoint local_ep, remote_ep;
-        if (::getsockname(
-                op->accepted_socket,
-                reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-            local_ep = from_sockaddr(local_storage);
-        if (::getpeername(
-                op->accepted_socket,
-                reinterpret_cast<sockaddr*>(&remote_storage), &remote_len) == 0)
-            remote_ep = from_sockaddr(remote_storage);
+        if (auto get_addrs =
+                op->acceptor.socket_service().get_accept_ex_sockaddrs())
+        {
+            DWORD const addr_size = static_cast<DWORD>(
+                (op->accepted_family == AF_INET6 ? sizeof(sockaddr_in6)
+                                                 : sizeof(sockaddr_in)) +
+                16);
+            sockaddr* local_addr  = nullptr;
+            int local_len         = 0;
+            sockaddr* remote_addr = nullptr;
+            int remote_len        = 0;
+            get_addrs(
+                op->addr_buf, 0, addr_size, addr_size, &local_addr, &local_len,
+                &remote_addr, &remote_len);
+
+            local_ep  = from_sockaddr(local_addr, local_len);
+            remote_ep = from_sockaddr(remote_addr, remote_len);
+        }
+
+        if (local_ep == endpoint{})
+        {
+            sockaddr_storage local_storage{};
+            int len = sizeof(local_storage);
+            if (::getsockname(
+                    op->accepted_socket,
+                    reinterpret_cast<sockaddr*>(&local_storage), &len) == 0)
+                local_ep = from_sockaddr(local_storage);
+        }
+        if (remote_ep == endpoint{})
+        {
+            sockaddr_storage remote_storage{};
+            int len = sizeof(remote_storage);
+            if (::getpeername(
+                    op->accepted_socket,
+                    reinterpret_cast<sockaddr*>(&remote_storage), &len) == 0)
+                remote_ep = from_sockaddr(remote_storage);
+        }
 
         op->peer_wrapper->set_endpoints(local_ep, remote_ep);
         op->accepted_socket = INVALID_SOCKET;
