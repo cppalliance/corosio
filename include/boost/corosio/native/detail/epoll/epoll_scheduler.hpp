@@ -310,7 +310,13 @@ epoll_scheduler::interrupt_reactor() const
             std::memory_order_relaxed))
     {
         std::uint64_t val = 1;
-        if (::write(event_fd_, &val, sizeof(val)) < 0)
+        ssize_t n;
+        do
+        {
+            n = ::write(event_fd_, &val, sizeof(val));
+        }
+        while (n < 0 && errno == EINTR);
+        if (n < 0)
         {
             // The flag is what coalesces later interrupts into a byte
             // already in the eventfd; a write that failed put no byte

@@ -398,10 +398,17 @@ drain_signal_pipe()
 {
     signal_state* state = get_signal_state();
     int signal_number;
-    while (::read(state->read_fd, &signal_number, sizeof(int)) ==
-           static_cast<ssize_t>(sizeof(int)))
+    for (;;)
     {
-        posix_signal_service::deliver_signal(signal_number);
+        ssize_t n = ::read(state->read_fd, &signal_number, sizeof(int));
+        if (n == static_cast<ssize_t>(sizeof(int)))
+        {
+            posix_signal_service::deliver_signal(signal_number);
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
     }
 }
 

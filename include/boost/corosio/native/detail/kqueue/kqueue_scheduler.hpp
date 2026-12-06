@@ -310,7 +310,13 @@ kqueue_add_filter(int kq, int fd, short filter, void* udata) noexcept
     kqueue_event ch;
     kqueue_set(ch, fd, filter, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, udata);
     kqueue_event receipt;
-    if (kqueue_call(kq, &ch, 1, &receipt, 1, nullptr) < 0)
+    int r;
+    do
+    {
+        r = kqueue_call(kq, &ch, 1, &receipt, 1, nullptr);
+    }
+    while (r < 0 && errno == EINTR);
+    if (r < 0)
         return errno;
     return (receipt.flags & EV_ERROR) ? static_cast<int>(receipt.data) : 0;
 }
@@ -397,7 +403,13 @@ kqueue_scheduler::deregister_descriptor(int fd) const
     kqueue_set(
         changes[1], fd, EVFILT_WRITE, EV_DELETE | EV_RECEIPT, 0, nullptr);
     kqueue_event receipts[2];
-    kqueue_call(kq_fd_, changes, 2, receipts, 2, nullptr);
+    int r;
+    do
+    {
+        r = kqueue_call(kq_fd_, changes, 2, receipts, 2, nullptr);
+    }
+    while (r < 0 && errno == EINTR);
+    (void)r;
 }
 
 inline void
@@ -410,7 +422,13 @@ kqueue_scheduler::interrupt_reactor() const
     {
         kqueue_event ev;
         kqueue_set(ev, 0, EVFILT_USER, 0, NOTE_TRIGGER, nullptr);
-        if (kqueue_call(kq_fd_, &ev, 1, nullptr, 0, nullptr) < 0)
+        int r;
+        do
+        {
+            r = kqueue_call(kq_fd_, &ev, 1, nullptr, 0, nullptr);
+        }
+        while (r < 0 && errno == EINTR);
+        if (r < 0)
         {
             // The flag is what coalesces later interrupts into a
             // trigger already queued on the kqueue; a kevent that

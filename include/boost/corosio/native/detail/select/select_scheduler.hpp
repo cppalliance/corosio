@@ -298,8 +298,14 @@ select_scheduler::notify_reactor() const
 inline void
 select_scheduler::interrupt_reactor() const
 {
-    char byte               = 1;
-    [[maybe_unused]] auto r = ::write(pipe_fds_[1], &byte, 1);
+    char byte = 1;
+    ssize_t r;
+    do
+    {
+        r = ::write(pipe_fds_[1], &byte, 1);
+    }
+    while (r < 0 && errno == EINTR);
+    (void)r;
 }
 
 inline long
