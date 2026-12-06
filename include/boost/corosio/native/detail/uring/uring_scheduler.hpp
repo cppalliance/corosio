@@ -642,6 +642,10 @@ private:
     // can take effect before io_uring_queue_init_params chooses flags.
     mutable std::once_flag ring_init_once_;
     mutable std::atomic<bool> ring_inited_{false};
+    // Guarded by ring_mutex_. True while run_task() is in Phase 2
+    // (io_uring_wait_cqe_timeout without ring_mutex_), preventing
+    // follower submit_sqes_op from advancing ring_.cq.khead concurrently.
+    bool waiting_cqe_ = false;
 
     std::size_t do_one(long timeout_us);
 
@@ -1510,10 +1514,10 @@ uring_scheduler::run_task(long timeout_us)
             if (has_deferred_cancels_.load(std::memory_order_acquire))
                 queue_deferred_cancels();
             ::io_uring_submit(&ring_);
+            if (stopped_.load(std::memory_order_acquire))
+                return;
+            waiting_cqe_ = true;
         }
-
-        if (stopped_.load(std::memory_order_acquire))
-            return;
 
         // Phase 2 — wait for at least one CQE without holding the
         // mutex. wait_cqe_timeout only peeks the CQ ring;
@@ -1529,6 +1533,7 @@ uring_scheduler::run_task(long timeout_us)
         bool const transient = rc == -ETIME || rc == -EINTR || rc == -EBUSY;
         {
             lock_type ring_lock(ring_mutex_);
+            waiting_cqe_ = false;
             if (rc == 0 || transient)
                 process_completions();
         }
@@ -1675,6 +1680,8 @@ uring_scheduler::submit_sqes_op::do_handler(
     uring_scheduler::lock_type ring_lock(sched->ring_mutex_);
     sched->submit_op_posted_.store(false, std::memory_order_relaxed);
     ::io_uring_submit_and_get_events(&sched->ring_);
+    if (!sched->waiting_cqe_)
+        sched->process_completions();
 }
 
 inline void
