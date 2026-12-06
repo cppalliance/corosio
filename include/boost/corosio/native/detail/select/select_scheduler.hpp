@@ -327,8 +327,7 @@ select_scheduler::calculate_timeout(long requested_timeout_us) const
         return 0;
 
     auto timer_timeout_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(nearest - now)
-            .count();
+        std::chrono::ceil<std::chrono::microseconds>(nearest - now).count();
 
     // macOS/BSD select() rejects tv_sec >= 100'000'000 with EINVAL.
     constexpr long long max_select_us = 3600LL * 24 * 1000000;
