@@ -344,8 +344,13 @@ signal_op::do_complete(
     {
         // The held reference outlives the destroy: the coroutine may
         // own the set this op is embedded in.
+        auto* service = std::exchange(op->svc, nullptr);
+        if (keep)
+            static_cast<win_signal*>(keep.get())->disarm_stop();
         auto dc = std::move(op->cont);
         dc.reset();
+        if (service)
+            service->work_finished();
         return;
     }
 
@@ -358,6 +363,9 @@ signal_op::do_complete(
     op->svc       = nullptr;
     auto c        = std::move(op->cont);
     auto ex       = op->d;
+
+    if (keep)
+        static_cast<win_signal*>(keep.get())->disarm_stop();
 
     // A handler that throws has still consumed the service's work.
     struct finish_on_exit
@@ -399,7 +407,7 @@ win_signal::wait(
     // Outside start_wait's lock on purpose: ~stop_callback blocks until a
     // concurrently running callback returns, and that callback takes the
     // service mutex.
-    stop_cb_.reset();
+    disarm_stop();
 
     // Check for immediate cancellation
     if (token.stop_requested())
@@ -419,7 +427,7 @@ win_signal::wait(
     // above.
     svc_.reset_token_cancel(*this);
     if (token.stop_possible())
-        stop_cb_.emplace(token, token_canceller{this});
+        arm_stop(token);
 
     svc_.start_wait(*this, &pending_op_);
     // Every completion -- delivery, cancel() or a stop request -- is
@@ -480,6 +488,7 @@ win_signals::shutdown()
     // waits on a token_canceller that takes mutex_.
     std::vector<win_signal*> doomed;
     capy::chain_queue parked;
+    std::size_t parked_work = 0;
 
     {
         signal_detail::signal_state* state = signal_detail::get_signal_state();
@@ -498,7 +507,9 @@ win_signals::shutdown()
             // drop: its unwind can destroy the set, which takes them.
             if (std::exchange(impl->waiting_, false))
             {
+                impl->pending_op_.svc = nullptr;
                 parked.push(std::move(impl->pending_op_.cont));
+                ++parked_work;
             }
 
             while (auto* reg = impl->signals_)
@@ -530,7 +541,13 @@ win_signals::shutdown()
             registrations_[i] = nullptr;
     }
 
+    for (auto* impl : doomed)
+        impl->disarm_stop();
+
     parked.clear();
+
+    for (std::size_t i = 0; i < parked_work; ++i)
+        sched_.work_finished();
 
     for (auto* impl : doomed)
         release(impl);
@@ -716,6 +733,7 @@ win_signals::cancel_wait(win_signal& impl) noexcept
 
     if (was_waiting)
     {
+        impl.disarm_stop();
         if (op->ec_out)
             *op->ec_out = make_error_code(capy::error::canceled);
         if (op->signal_out)
@@ -768,6 +786,7 @@ inline void
 win_signals::start_wait(win_signal& impl, signal_op* op)
 {
     bool was_cancelled = false;
+    bool post_op       = false;
 
     {
         std::lock_guard<win_mutex> lock(mutex_);
@@ -808,26 +827,36 @@ win_signals::start_wait(win_signal& impl, signal_op* op)
                     op->svc = nullptr; // No extra work_finished needed
                     // The caller's wait() holds the handle's reference.
                     op->keep = detail::object_ref(&impl);
-                    // Post for immediate completion - post() handles work tracking
-                    post(op);
-                    return;
+                    post_op  = true;
+                    break;
                 }
                 reg = reg->next_in_set;
             }
 
-            // No queued signals, wait for delivery
-            // We call work_started() to keep io_context alive while waiting.
-            // Set svc so signal_op::operator() will call work_finished().
-            impl.waiting_ = true;
-            op->svc       = this;
-            sched_.work_started();
+            if (!post_op)
+            {
+                // No queued signals, wait for delivery
+                // We call work_started() to keep io_context alive while waiting.
+                // Set svc so signal_op::operator() will call work_finished().
+                impl.waiting_ = true;
+                op->svc       = this;
+                sched_.work_started();
+            }
         }
     }
 
     // Posted outside the lock: this runs inside the caller's own
     // suspend, so resuming it here would nest frames.
     if (was_cancelled)
+    {
+        impl.disarm_stop();
         op->d.post(std::move(op->cont));
+    }
+    else if (post_op)
+    {
+        impl.disarm_stop();
+        post(op);
+    }
 }
 
 inline void

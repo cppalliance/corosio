@@ -425,6 +425,9 @@ signal_op::operator()() noexcept
     auto ex       = d;
     auto k        = std::move(keep);
 
+    if (k)
+        static_cast<posix_signal*>(k.get())->disarm_stop();
+
     // A throw terminates: the wait is no longer parked, so nothing else
     // could resume or abandon the coroutine.
     ex.post(std::move(c));
@@ -437,11 +440,16 @@ signal_op::operator()() noexcept
 inline void
 signal_op::destroy()
 {
-    // Embedded in posix_signal: the queued reference keeps it alive
-    // while the awaiting coroutine, which may own the set, is destroyed.
-    auto c = std::move(cont);
-    auto k = std::move(keep);
+    // Embedded in posix_signal: copy out before releasing keep or
+    // unwinding the coroutine (which may own the set).
+    auto* service = std::exchange(svc, nullptr);
+    auto c        = std::move(cont);
+    auto k        = std::move(keep);
+    if (k)
+        static_cast<posix_signal*>(k.get())->disarm_stop();
     c.reset();
+    if (service)
+        service->work_finished();
 }
 
 // posix_signal implementation
@@ -471,7 +479,7 @@ posix_signal::wait(
     // Outside start_wait's lock on purpose: ~stop_callback blocks until a
     // concurrently running callback returns, and that callback takes
     // posix_signal_service::mutex_.
-    stop_cb_.reset();
+    disarm_stop();
 
     if (token.stop_requested())
     {
@@ -489,7 +497,7 @@ posix_signal::wait(
     // above.
     svc_.reset_token_cancel(*this);
     if (token.stop_possible())
-        stop_cb_.emplace(token, token_canceller{this});
+        arm_stop(token);
 
     svc_.start_wait(*this, &pending_op_);
     // completion is always posted to scheduler queue, never inline.
@@ -550,6 +558,7 @@ posix_signal_service::shutdown()
     // waits on a token_canceller that takes mutex_.
     std::vector<posix_signal*> doomed;
     capy::chain_queue parked;
+    std::size_t parked_work = 0;
 
     {
         posix_signal_detail::signal_state* state =
@@ -569,7 +578,9 @@ posix_signal_service::shutdown()
             // drop: destroying it can destroy the set, which takes them.
             if (std::exchange(impl->waiting_, false))
             {
+                impl->pending_op_.svc = nullptr;
                 parked.push(std::move(impl->pending_op_.cont));
+                ++parked_work;
             }
 
             while (auto* reg = impl->signals_)
@@ -609,7 +620,13 @@ posix_signal_service::shutdown()
             registrations_[i] = nullptr;
     }
 
+    for (auto* impl : doomed)
+        impl->disarm_stop();
+
     parked.clear();
+
+    for (std::size_t i = 0; i < parked_work; ++i)
+        sched_->work_finished();
 
     for (auto* impl : doomed)
         release(impl);
@@ -857,6 +874,7 @@ posix_signal_service::cancel_wait(posix_signal& impl) noexcept
 
     if (was_waiting)
     {
+        impl.disarm_stop();
         if (op->ec_out)
             *op->ec_out = make_error_code(capy::error::canceled);
         if (op->signal_out)
@@ -909,6 +927,9 @@ posix_signal::token_canceller::operator()() const noexcept
 inline void
 posix_signal_service::start_wait(posix_signal& impl, signal_op* op)
 {
+    bool was_cancelled = false;
+    bool post_op       = false;
+
     {
         std::lock_guard lock(mutex_);
 
@@ -916,50 +937,63 @@ posix_signal_service::start_wait(posix_signal& impl, signal_op* op)
         if (impl.cancelled_)
         {
             impl.cancelled_ = false;
+            was_cancelled   = true;
             if (op->ec_out)
                 *op->ec_out = make_error_code(capy::error::canceled);
             if (op->signal_out)
                 *op->signal_out = 0;
-            op->d.post(std::move(op->cont));
-            return;
         }
-
-        // A stop request that arrived between wait() arming the callback
-        // and this lock: complete now rather than parking forever.
-        if (impl.token_cancelled_)
+        else if (impl.token_cancelled_)
         {
+            // A stop request that arrived between wait() arming the callback
+            // and this lock: complete now rather than parking forever.
             impl.token_cancelled_ = false;
+            was_cancelled         = true;
             if (op->ec_out)
                 *op->ec_out = make_error_code(capy::error::canceled);
             if (op->signal_out)
                 *op->signal_out = 0;
-            op->d.post(std::move(op->cont));
-            return;
         }
-
-        // Check for queued signals first (signal arrived before wait started)
-        signal_registration* reg = impl.signals_;
-        while (reg)
+        else
         {
-            if (reg->undelivered > 0)
+            // Check for queued signals first (signal arrived before wait started)
+            signal_registration* reg = impl.signals_;
+            while (reg)
             {
-                --reg->undelivered;
-                op->signal_number = reg->signal_number;
-                // svc=nullptr: no work_finished needed since we never called work_started
-                op->svc = nullptr;
-                // The caller's wait() holds the handle's reference.
-                op->keep = detail::object_ref(&impl);
-                sched_->post(op);
-                return;
+                if (reg->undelivered > 0)
+                {
+                    --reg->undelivered;
+                    op->signal_number = reg->signal_number;
+                    // svc=nullptr: no work_finished needed since we never called work_started
+                    op->svc = nullptr;
+                    // The caller's wait() holds the handle's reference.
+                    op->keep = detail::object_ref(&impl);
+                    post_op  = true;
+                    break;
+                }
+                reg = reg->next_in_set;
             }
-            reg = reg->next_in_set;
-        }
 
-        // No queued signals - wait for delivery
-        impl.waiting_ = true;
-        // svc=this: signal_op::operator() will call work_finished() to balance this
-        op->svc = this;
-        sched_->work_started();
+            if (!post_op)
+            {
+                // No queued signals - wait for delivery
+                impl.waiting_ = true;
+                // svc=this: signal_op::operator() will call work_finished() to balance this
+                op->svc = this;
+                sched_->work_started();
+            }
+        }
+    }
+
+    if (was_cancelled)
+    {
+        impl.disarm_stop();
+        op->d.post(std::move(op->cont));
+    }
+    else if (post_op)
+    {
+        impl.disarm_stop();
+        sched_->post(op);
     }
 }
 
