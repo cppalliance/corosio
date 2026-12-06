@@ -1100,12 +1100,22 @@ engine::perform(engine_op op, void* data, std::size_t len)
                 {},
                 0};
 
-        // Once the peer's close_notify is latched the bidirectional
-        // close is complete, so never park for more input: some
-        // wolfSSL builds report SHUTDOWN_NOT_DONE or WANT_READ from a
-        // second shutdown on an already-closed session, which would
-        // otherwise read the transport for bytes that never come.
-        if (received_shutdown())
+        int const err = ret == WOLFSSL_SHUTDOWN_NOT_DONE
+            ? 0
+            : wolfSSL_get_error(ssl_, ret);
+
+        if (err == WOLFSSL_ERROR_WANT_WRITE)
+            return {engine_want::output_then_retry, {}, 0};
+
+        // Once both sides have exchanged close_notify, never park for
+        // more input: some wolfSSL builds report SHUTDOWN_NOT_DONE or
+        // WANT_READ from a second shutdown on an already-closed
+        // session, which would otherwise read the transport for bytes
+        // that never come.
+        if (received_shutdown() &&
+            (wolfSSL_get_shutdown(ssl_) & WOLFSSL_SENT_SHUTDOWN) != 0 &&
+            (ret == WOLFSSL_SHUTDOWN_NOT_DONE ||
+             err == WOLFSSL_ERROR_WANT_READ))
             return {
                 pending_output() > 0 ? engine_want::output_then_done
                                      : engine_want::done,
@@ -1121,16 +1131,11 @@ engine::perform(engine_op op, void* data, std::size_t len)
                 {},
                 0};
 
-        int const err = wolfSSL_get_error(ssl_, ret);
-
         // A shutdown queried with nothing staged reports WANT_READ
         // while it awaits the peer's close_notify; the retry protocol
         // reaches this state (it re-runs the shutdown after a flush,
         // before new input arrives), so route it to the same
         // flush-then-fill treatment as SHUTDOWN_NOT_DONE.
-        if (err == WOLFSSL_ERROR_WANT_WRITE)
-            return {engine_want::output_then_retry, {}, 0};
-
         if (err == WOLFSSL_ERROR_WANT_READ)
             return {
                 pending_output() > 0 ? engine_want::output_then_retry

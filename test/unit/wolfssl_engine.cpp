@@ -687,6 +687,53 @@ struct wolfssl_engine_test
         BOOST_TEST_EQ(client.pending_output(), filled);
     }
 
+    void testShutdownWantWriteAfterPeerCloseNotify()
+    {
+        // Peer sends close_notify first, latching received_shutdown(),
+        // while our outbound staging is full so wolfSSL_shutdown cannot
+        // queue our close_notify and reports WANT_WRITE. perform() must
+        // return output_then_retry rather than reporting early success.
+        auto client_ctx = test::make_client_context();
+        auto server_ctx = test::make_server_context();
+        wssl_engine client;
+        wssl_engine server;
+        BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+        BOOST_TEST(test::run_engine_handshake(client, server));
+
+        // Peer sends close_notify first.
+        auto sr = server.perform(engine_op::shutdown, nullptr, 0);
+        BOOST_TEST(!sr.ec);
+        BOOST_TEST(test::shuttle_bytes(server, client) > 0);
+
+        char rbuf[16]{};
+        auto cr = client.perform(engine_op::read, rbuf, sizeof(rbuf));
+        BOOST_TEST(cr.ec == capy::error::eof);
+        BOOST_TEST(client.received_shutdown());
+
+        // Fill client's outbound staging so our close_notify cannot fit.
+        std::vector<char> chunk(4096, 'x');
+        std::size_t const staging_size = std::size_t{17} * 1024;
+        for (int i = 0; i < 16 && client.pending_output() < staging_size; ++i)
+            client.perform(engine_op::write, chunk.data(), chunk.size());
+        std::size_t const filled = client.pending_output();
+        BOOST_TEST(filled > 0);
+
+        auto const r1 = client.perform(engine_op::shutdown, nullptr, 0);
+        BOOST_TEST(!r1.ec);
+        BOOST_TEST(r1.want == engine_want::output_then_retry);
+        BOOST_TEST_EQ(client.pending_output(), filled);
+
+        // Drain staging so client can queue and send its close_notify.
+        std::vector<unsigned char> discard(staging_size);
+        while (client.get_output(discard.data(), discard.size()) > 0)
+        {
+        }
+
+        auto const r2 = client.perform(engine_op::shutdown, nullptr, 0);
+        BOOST_TEST(!r2.ec);
+        BOOST_TEST(test::engine_step_done(r2.want));
+    }
+
     void testShutdownZeroReturnNoOutput()
     {
         // Same zero-return-fatal completion as
@@ -767,6 +814,7 @@ struct wolfssl_engine_test
         testPartialPutInputNoLoss();
         testWriteImplicitHandshakeNeedsRead();
         testShutdownWantWrite();
+        testShutdownWantWriteAfterPeerCloseNotify();
         testShutdownZeroReturnNoOutput();
         testHandshakeFatalGarbageInput();
         testGarbageDerCertificateFailsSetup();
