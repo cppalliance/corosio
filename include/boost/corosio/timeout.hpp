@@ -69,7 +69,15 @@ timeout(A a, std::chrono::duration<Rep, Period> dur)
     // Narrow reps wrap if nanoseconds::max() is converted into them;
     // a double comparison clamps safely in both directions.
     using dsec = duration<double>;
-    auto ns    = dsec(dur) >= dsec((nanoseconds::max)()) ? (nanoseconds::max)()
+    if constexpr (std::is_floating_point_v<Rep>)
+    {
+        // NaN fails both clamp comparisons and would reach the cast;
+        // treat it as an immediate timeout rather than undefined behavior.
+        if (dur != dur)
+            return detail::timeout_awaitable<A>(
+                std::move(a), nanoseconds::zero());
+    }
+    auto ns = dsec(dur) >= dsec((nanoseconds::max)()) ? (nanoseconds::max)()
         : dsec(dur) <= dsec((nanoseconds::min)())
         ? (nanoseconds::min)()
         : duration_cast<nanoseconds>(dur);

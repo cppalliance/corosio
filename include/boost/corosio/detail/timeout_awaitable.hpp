@@ -246,8 +246,12 @@ struct timeout_awaitable
         // its parent_token_ (aliasing our stop_src_), and would
         // otherwise make its read of "parent" look like a
         // cancellation that never happened.
-        bool const parent = parent_token_.stop_requested();
+        // Read fired before parent: stop_forwarder only signals
+        // stop_src_ after parent_token_.stop_requested() is already
+        // visible, so reading in this order prevents a concurrent
+        // parent stop from looking like a timeout.
         bool const fired  = stop_src_.stop_requested();
+        bool const parent = parent_token_.stop_requested();
 
         // If inner_.await_resume() throws below, request_stop() is
         // skipped; the still-armed timeout coroutine is then drained

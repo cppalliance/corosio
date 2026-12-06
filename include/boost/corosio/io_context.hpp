@@ -548,9 +548,28 @@ public:
         @return The number of handlers executed.
     */
     template<class Rep, class Period>
+    static std::chrono::steady_clock::time_point
+    saturate_deadline(std::chrono::duration<Rep, Period> const& rel_time)
+    {
+        using clock        = std::chrono::steady_clock;
+        using dur          = clock::duration;
+        using dsec         = std::chrono::duration<double>;
+        auto const now     = clock::now();
+        auto const max_rel = (clock::time_point::max)() - now;
+        if (dsec(rel_time) >= dsec(max_rel))
+            return (clock::time_point::max)();
+        auto const d = std::chrono::duration_cast<dur>(rel_time);
+        if (d >= max_rel)
+            return (clock::time_point::max)();
+        return now + d;
+    }
+
+    template<class Rep, class Period>
     std::size_t run_for(std::chrono::duration<Rep, Period> const& rel_time)
     {
-        return run_until(std::chrono::steady_clock::now() + rel_time);
+        if (!(rel_time > std::chrono::duration<Rep, Period>::zero()))
+            return 0;
+        return run_until(saturate_deadline(rel_time));
     }
 
     /** Process work items until the specified time.
@@ -611,7 +630,9 @@ public:
     template<class Rep, class Period>
     std::size_t run_one_for(std::chrono::duration<Rep, Period> const& rel_time)
     {
-        return run_one_until(std::chrono::steady_clock::now() + rel_time);
+        if (!(rel_time > std::chrono::duration<Rep, Period>::zero()))
+            return 0;
+        return run_one_until(saturate_deadline(rel_time));
     }
 
     /** Process at most one work item until the specified time.
@@ -650,8 +671,7 @@ public:
 
             std::size_t s = sched_->wait_one(
                 static_cast<long>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        rel_time)
+                    std::chrono::ceil<std::chrono::microseconds>(rel_time)
                         .count()));
 
             if (s || stopped())

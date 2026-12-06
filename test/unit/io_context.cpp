@@ -1850,11 +1850,39 @@ struct io_context_shutdown_test
         BOOST_TEST(!ioc.stopped());
     }
 
+    // run_for / run_one_for with extreme durations must saturate the
+    // deadline rather than overflowing steady_clock::time_point.
+    void testRunForMaxDuration()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        bool ran1 = false;
+        capy::run_async(ex)([](bool& f) -> capy::task<> {
+            f = true;
+            co_return;
+        }(ran1));
+        std::size_t n1 = ioc.run_for((std::chrono::hours::max)());
+        BOOST_TEST(ran1);
+        BOOST_TEST_GE(n1, 1u);
+
+        ioc.restart();
+        bool ran2 = false;
+        capy::run_async(ex)([](bool& f) -> capy::task<> {
+            f = true;
+            co_return;
+        }(ran2));
+        std::size_t n2 = ioc.run_one_for((std::chrono::hours::max)());
+        BOOST_TEST(ran2);
+        BOOST_TEST_EQ(n2, 1u);
+    }
+
     void run()
     {
         testShutdownDestroysPostedCoroutineFrames();
         testShutdownAfterStopDestroysPostedFrames();
         testConstructionWithBackendAndOptions();
+        testRunForMaxDuration();
     }
 };
 
