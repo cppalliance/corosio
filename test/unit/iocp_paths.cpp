@@ -717,8 +717,42 @@ struct iocp_paths_test
         BOOST_TEST_EQ(resumed, 0);
     }
 
+    void testConcurrentWsaInit()
+    {
+        constexpr int num_threads = 8;
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::atomic<int> ok{0};
+        std::vector<std::thread> threads;
+        threads.reserve(num_threads);
+
+        for (int i = 0; i < num_threads; ++i)
+        {
+            threads.emplace_back([&] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+
+                io_context ioc(iocp);
+                tcp_socket s(ioc);
+                if (!s.open(family::v4))
+                    ok.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+
+        while (ready.load(std::memory_order_acquire) < num_threads)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+
+        for (auto& t : threads)
+            t.join();
+
+        BOOST_TEST_EQ(ok.load(), num_threads);
+    }
+
     void run()
     {
+        testConcurrentWsaInit();
         testStopCancelsLocalStreamOps();
         testStopCancelsAcceptorWaits();
         testAssignValidation();

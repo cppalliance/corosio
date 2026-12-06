@@ -25,8 +25,13 @@ namespace boost::corosio::detail {
 
 /** RAII class for Winsock initialization.
 
-    Uses reference counting to ensure WSAStartup is called once on
-    first construction and WSACleanup on last destruction.
+    Uses C++11 thread-safe function-local static initialization to
+    ensure WSAStartup is called once before any socket operations.
+    Winsock is held for the life of the process and never released
+    with WSACleanup: an asynchronous GetAddrInfoExW keeps settling
+    inside ws2_32 past its completion routine, with no way to observe
+    when, and a WSACleanup under it faults on a system DNS thread.
+    Process teardown reclaims Winsock without it.
 
     Derive from this class to ensure Winsock is initialized before
     any socket operations.
@@ -41,53 +46,24 @@ protected:
     win_wsa_init& operator=(win_wsa_init const&) = delete;
 };
 
-// Process-wide Winsock init refcount. Kept as an inline function-local
-// static (one shared instance across TUs) rather than a static data member
-// so win_wsa_init can carry BOOST_COROSIO_DECL: an exported/imported static
-// data member defined in a header is rejected by MSVC and clang-cl
-// ("definition of dllimport static field not allowed").
-inline long&
-win_wsa_init_count() noexcept
-{
-    static long count = 0;
-    return count;
-}
-
-// Hold Winsock for the life of the process and never release it, so the
-// count never falls to zero. An asynchronous GetAddrInfoExW keeps
-// settling inside ws2_32 past its completion routine, with no way to
-// observe when, and a WSACleanup under it faults on a system DNS thread.
-// That includes one run from a static destructor at exit; process
-// teardown reclaims Winsock without it.
 inline void
-win_wsa_hold_process() noexcept
+win_wsa_ensure_init()
 {
-    [[maybe_unused]] static bool const held =
-        (::InterlockedIncrement(&win_wsa_init_count()), true);
+    [[maybe_unused]] static bool const initialized = []() -> bool {
+        WSADATA wsaData;
+        int result = ::WSAStartup(MAKEWORD(2, 2), &wsaData);
+        if (result != 0)
+            throw_system_error(make_err(result));
+        return true;
+    }();
 }
 
 inline win_wsa_init::win_wsa_init()
 {
-    if (::InterlockedIncrement(&win_wsa_init_count()) == 1)
-    {
-        WSADATA wsaData;
-        int result = ::WSAStartup(MAKEWORD(2, 2), &wsaData);
-        if (result != 0)
-        {
-            ::InterlockedDecrement(&win_wsa_init_count());
-            throw_system_error(make_err(result));
-        }
-    }
-
-    // After the startup above, which must own the first count.
-    win_wsa_hold_process();
+    win_wsa_ensure_init();
 }
 
-inline win_wsa_init::~win_wsa_init()
-{
-    if (::InterlockedDecrement(&win_wsa_init_count()) == 0)
-        ::WSACleanup();
-}
+inline win_wsa_init::~win_wsa_init() = default;
 
 } // namespace boost::corosio::detail
 
