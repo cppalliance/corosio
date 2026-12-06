@@ -441,6 +441,9 @@ struct reactor_send_op : Base
     /// User-supplied message flags.
     int msg_flags = 0;
 
+    /// Scratch byte for 0-byte datagram iovec on BSD/macOS.
+    char empty_buf = 0;
+
     void reset() noexcept
     {
         Base::reset();
@@ -497,6 +500,12 @@ struct reactor_recv_op : Base
     /// User-supplied message flags.
     int msg_flags = 0;
 
+    /// Scratch byte for 0-byte datagram iovec on BSD/macOS.
+    char empty_buf = 0;
+
+    /// True when caller supplied a 0-byte receive buffer.
+    bool empty_buffer = false;
+
     /// Return true (this is a read-direction operation).
     // LCOV_EXCL_START: devirtualized and inlined at the templated
     // completion call site; the out-of-line body is never entered.
@@ -509,8 +518,9 @@ struct reactor_recv_op : Base
     void reset() noexcept
     {
         Base::reset();
-        iovec_count = 0;
-        msg_flags   = 0;
+        iovec_count  = 0;
+        msg_flags    = 0;
+        empty_buffer = false;
     }
 
     void perform_io() noexcept override
@@ -527,7 +537,7 @@ struct reactor_recv_op : Base
         while (n < 0 && errno == EINTR);
 
         if (n >= 0)
-            this->complete(0, static_cast<std::size_t>(n));
+            this->complete(0, empty_buffer ? 0 : static_cast<std::size_t>(n));
         else
             this->complete(errno, 0);
     }
@@ -559,6 +569,9 @@ struct reactor_send_to_op : Base
 
     /// User-supplied message flags.
     int msg_flags = 0;
+
+    /// Scratch byte for 0-byte datagram iovec on BSD/macOS.
+    char empty_buf = 0;
 
     void reset() noexcept
     {
@@ -628,6 +641,12 @@ struct reactor_recv_from_op : Base
     /// User-supplied message flags.
     int msg_flags = 0;
 
+    /// Scratch byte for 0-byte datagram iovec on BSD/macOS.
+    char empty_buf = 0;
+
+    /// True when caller supplied a 0-byte receive buffer.
+    bool empty_buffer = false;
+
     /// Return true (this is a read-direction operation).
     // LCOV_EXCL_START: devirtualized and inlined at the templated
     // completion call site; the out-of-line body is never entered.
@@ -645,6 +664,7 @@ struct reactor_recv_from_op : Base
         source_addrlen = 0;
         source_out     = nullptr;
         msg_flags      = 0;
+        empty_buffer   = false;
     }
 
     void perform_io() noexcept override
@@ -665,7 +685,7 @@ struct reactor_recv_from_op : Base
         if (n >= 0)
         {
             source_addrlen = msg.msg_namelen;
-            this->complete(0, static_cast<std::size_t>(n));
+            this->complete(0, empty_buffer ? 0 : static_cast<std::size_t>(n));
         }
         else
             this->complete(errno, 0);

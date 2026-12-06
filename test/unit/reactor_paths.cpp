@@ -552,17 +552,21 @@ struct reactor_paths_test
         BOOST_TEST(wait_ec == capy::cond::canceled);
     }
 
-    // UDP recv_from with a zero-length buffer should complete immediately
-    // with zero bytes. Exercises the empty-buffer branch in do_recv_from.
+    // UDP recv_from with a zero-length buffer should wait for and dequeue
+    // a zero-length datagram and capture the source endpoint.
     void testUdpRecvFromEmpty()
     {
         io_context ioc(Backend);
         auto ex = ioc.get_executor();
 
         udp_socket sock(ioc);
+        udp_socket sender(ioc);
         BOOST_TEST(!sock.open(family::v4));
+        BOOST_TEST(!sender.open(family::v4));
         auto bec = sock.bind(endpoint(ipv4_address::loopback(), 0));
         BOOST_TEST(!bec);
+        auto sbec = sender.bind(endpoint(ipv4_address::loopback(), 0));
+        BOOST_TEST(!sbec);
 
         std::error_code rf_ec;
         std::size_t rf_n = 1;
@@ -575,11 +579,18 @@ struct reactor_paths_test
             rf_n  = n;
         };
 
+        auto writer = [&]() -> capy::task<> {
+            std::ignore = co_await sender.send_to(
+                capy::const_buffer(nullptr, 0), sock.local_endpoint());
+        };
+
         capy::run_async(ex)(reader());
+        capy::run_async(ex)(writer());
         ioc.run();
 
         BOOST_TEST(!rf_ec);
         BOOST_TEST_EQ(rf_n, 0u);
+        BOOST_TEST_EQ(src, sender.local_endpoint());
     }
 
     // UDP send with a zero-length buffer should complete immediately.
@@ -671,7 +682,13 @@ struct reactor_paths_test
             recv_n       = n;
         };
 
+        auto writer = [&]() -> capy::task<> {
+            std::ignore = co_await s2.send_to(
+                capy::const_buffer(nullptr, 0), s1.local_endpoint());
+        };
+
         capy::run_async(ex)(receiver());
+        capy::run_async(ex)(writer());
         ioc.run();
 
         BOOST_TEST(!recv_ec);
@@ -1592,7 +1609,12 @@ struct reactor_paths_test
             recv_n       = n;
         };
 
+        auto writer = [&]() -> capy::task<> {
+            std::ignore = co_await s2.send(capy::const_buffer(nullptr, 0));
+        };
+
         capy::run_async(ex)(receiver());
+        capy::run_async(ex)(writer());
         ioc.run();
 
         BOOST_TEST(!recv_ec);

@@ -426,10 +426,19 @@ win_udp_socket::send_to(
     op.wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, send_to_op::max_buffers));
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    if (op.wsabuf_count == 0)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        op.wsabufs[0].buf = nullptr;
+        op.wsabufs[0].len = 0;
+        op.wsabuf_count   = 1;
+    }
+    else
+    {
+        for (DWORD i = 0; i < op.wsabuf_count; ++i)
+        {
+            op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        }
     }
 
     // Prepare destination address
@@ -491,18 +500,19 @@ win_udp_socket::recv_from(
     op.wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, recv_from_op::max_buffers));
 
-    // Handle empty buffer: complete immediately with 0 bytes
-    if (op.wsabuf_count == 0 || (op.wsabuf_count == 1 && bufs[0].size() == 0))
+    if (op.wsabuf_count == 0)
     {
-        op.empty_buffer = true;
-        svc_.on_completion(&op, 0, 0);
-        return std::noop_coroutine();
+        op.wsabufs[0].buf = nullptr;
+        op.wsabufs[0].len = 0;
+        op.wsabuf_count   = 1;
     }
-
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    else
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        for (DWORD i = 0; i < op.wsabuf_count; ++i)
+        {
+            op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        }
     }
 
     op.flags = static_cast<DWORD>(to_native_msg_flags(flags));
@@ -595,10 +605,19 @@ win_udp_socket::send(
     op.wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, udp_send_op::max_buffers));
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    if (op.wsabuf_count == 0)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        op.wsabufs[0].buf = nullptr;
+        op.wsabufs[0].len = 0;
+        op.wsabuf_count   = 1;
+    }
+    else
+    {
+        for (DWORD i = 0; i < op.wsabuf_count; ++i)
+        {
+            op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        }
     }
 
     int result = ::WSASend(
@@ -651,17 +670,19 @@ win_udp_socket::recv(
     op.wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, udp_recv_op::max_buffers));
 
-    if (op.wsabuf_count == 0 || (op.wsabuf_count == 1 && bufs[0].size() == 0))
+    if (op.wsabuf_count == 0)
     {
-        op.empty_buffer = true;
-        svc_.on_completion(&op, 0, 0);
-        return std::noop_coroutine();
+        op.wsabufs[0].buf = nullptr;
+        op.wsabufs[0].len = 0;
+        op.wsabuf_count   = 1;
     }
-
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    else
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        for (DWORD i = 0; i < op.wsabuf_count; ++i)
+        {
+            op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        }
     }
 
     op.flags = static_cast<DWORD>(to_native_msg_flags(flags));

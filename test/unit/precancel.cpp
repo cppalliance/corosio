@@ -171,7 +171,8 @@ struct precancel_test
         ss.request_stop();
 
         char buf[8];
-        endpoint source;
+        endpoint const sentinel(ipv4_address::loopback(), 12345);
+        endpoint source = sentinel;
         std::error_code send_to_ec, recv_from_ec, conn_ec, wait_ec;
         int done = 0;
 
@@ -182,9 +183,17 @@ struct precancel_test
             ++done;
         };
         auto recv_from_task = [&]() -> capy::task<> {
-            [[maybe_unused]] auto [ec, n] = co_await s1.recv_from(
-                capy::mutable_buffer(buf, sizeof(buf)), source);
-            recv_from_ec = ec;
+            // Run enough iterations to exhaust inline budget and exercise
+            // both inline and queued pre-cancel completion paths.
+            for (int i = 0; i < 4; ++i)
+            {
+                source = sentinel;
+                [[maybe_unused]] auto [ec, n] = co_await s1.recv_from(
+                    capy::mutable_buffer(buf, sizeof(buf)), source);
+                recv_from_ec = ec;
+                BOOST_TEST(ec == capy::cond::canceled);
+                BOOST_TEST_EQ(source, sentinel);
+            }
             ++done;
         };
         auto connector = [&]() -> capy::task<> {
@@ -402,7 +411,9 @@ struct precancel_test
         ss.request_stop();
 
         char buf[8];
-        local_endpoint source;
+        local_endpoint const sentinel =
+            test::must(make_local_endpoint("/tmp/corosio_precancel_sentinel"));
+        local_endpoint source = sentinel;
         std::error_code send_to_ec, recv_from_ec;
         int done = 0;
 
@@ -414,9 +425,17 @@ struct precancel_test
             ++done;
         };
         auto recv_from_task = [&]() -> capy::task<> {
-            [[maybe_unused]] auto [ec, n] = co_await s1.recv_from(
-                capy::mutable_buffer(buf, sizeof(buf)), source);
-            recv_from_ec = ec;
+            // Run enough iterations to exhaust inline budget and exercise
+            // both inline and queued pre-cancel completion paths.
+            for (int i = 0; i < 4; ++i)
+            {
+                source = sentinel;
+                [[maybe_unused]] auto [ec, n] = co_await s1.recv_from(
+                    capy::mutable_buffer(buf, sizeof(buf)), source);
+                recv_from_ec = ec;
+                BOOST_TEST(ec == capy::cond::canceled);
+                BOOST_TEST_EQ(source, sentinel);
+            }
             ++done;
         };
 

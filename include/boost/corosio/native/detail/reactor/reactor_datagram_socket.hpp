@@ -495,6 +495,12 @@ reactor_datagram_socket<
         op.iovecs[i].iov_base = bufs[i].data();
         op.iovecs[i].iov_len  = bufs[i].size();
     }
+    if (op.iovec_count == 0)
+    {
+        op.iovecs[0].iov_base = &op.empty_buf;
+        op.iovecs[0].iov_len  = 0;
+        op.iovec_count        = 1;
+    }
 
     // Set up destination address
     op.dest_len  = to_sockaddr(dest, this->native_family(), op.dest_storage);
@@ -600,23 +606,17 @@ reactor_datagram_socket<
     op.iovec_count =
         static_cast<int>(param.copy_to(bufs, RecvFromOp::max_buffers));
 
-    if (op.iovec_count == 0 || (op.iovec_count == 1 && bufs[0].size() == 0))
-    {
-        op.cont      = std::move(cont);
-        op.ex        = ex;
-        op.ec_out    = ec;
-        op.bytes_out = bytes_out;
-        op.start(token, static_cast<Derived*>(this));
-        op.object_ref_ = detail::object_ref(this);
-        op.complete(0, 0);
-        this->svc_.post(&op);
-        return std::noop_coroutine();
-    }
-
     for (int i = 0; i < op.iovec_count; ++i)
     {
         op.iovecs[i].iov_base = bufs[i].data();
         op.iovecs[i].iov_len  = bufs[i].size();
+    }
+    if (op.iovec_count == 0)
+    {
+        op.empty_buffer       = true;
+        op.iovecs[0].iov_base = &op.empty_buf;
+        op.iovecs[0].iov_len  = 1;
+        op.iovec_count        = 1;
     }
 
     op.fd         = this->fd_;
@@ -640,7 +640,9 @@ reactor_datagram_socket<
     if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
     {
         int err    = (n < 0) ? errno : 0;
-        auto bytes = (n > 0) ? static_cast<std::size_t>(n) : std::size_t(0);
+        auto bytes = (n > 0 && !op.empty_buffer)
+            ? static_cast<std::size_t>(n)
+            : std::size_t(0);
         if (n >= 0)
             op.source_addrlen = msg.msg_namelen;
 
@@ -799,6 +801,12 @@ reactor_datagram_socket<
         op.iovecs[i].iov_base = bufs[i].data();
         op.iovecs[i].iov_len  = bufs[i].size();
     }
+    if (op.iovec_count == 0)
+    {
+        op.iovecs[0].iov_base = &op.empty_buf;
+        op.iovecs[0].iov_len  = 0;
+        op.iovec_count        = 1;
+    }
 
     op.fd        = this->fd_;
     op.msg_flags = to_native_msg_flags(flags);
@@ -898,23 +906,17 @@ reactor_datagram_socket<
     capy::mutable_buffer bufs[RecvOp::max_buffers];
     op.iovec_count = static_cast<int>(param.copy_to(bufs, RecvOp::max_buffers));
 
-    if (op.iovec_count == 0 || (op.iovec_count == 1 && bufs[0].size() == 0))
-    {
-        op.cont      = std::move(cont);
-        op.ex        = ex;
-        op.ec_out    = ec;
-        op.bytes_out = bytes_out;
-        op.start(token, static_cast<Derived*>(this));
-        op.object_ref_ = detail::object_ref(this);
-        op.complete(0, 0);
-        this->svc_.post(&op);
-        return std::noop_coroutine();
-    }
-
     for (int i = 0; i < op.iovec_count; ++i)
     {
         op.iovecs[i].iov_base = bufs[i].data();
         op.iovecs[i].iov_len  = bufs[i].size();
+    }
+    if (op.iovec_count == 0)
+    {
+        op.empty_buffer       = true;
+        op.iovecs[0].iov_base = &op.empty_buf;
+        op.iovecs[0].iov_len  = 1;
+        op.iovec_count        = 1;
     }
 
     op.fd        = this->fd_;
@@ -935,7 +937,9 @@ reactor_datagram_socket<
     if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
     {
         int err    = (n < 0) ? errno : 0;
-        auto bytes = (n > 0) ? static_cast<std::size_t>(n) : std::size_t(0);
+        auto bytes = (n > 0 && !op.empty_buffer)
+            ? static_cast<std::size_t>(n)
+            : std::size_t(0);
 
         if (this->svc_.scheduler().try_consume_inline_budget())
         {

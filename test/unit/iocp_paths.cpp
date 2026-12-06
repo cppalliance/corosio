@@ -370,7 +370,7 @@ struct iocp_paths_test
         bool done = false;
         std::error_code rec;
         std::size_t rn = 99;
-        auto task      = [&]() -> capy::task<> {
+        auto recv_task = [&]() -> capy::task<> {
             auto [cec]   = co_await u1.connect(u2.local_endpoint());
             std::ignore  = cec;
             auto [ec, n] = co_await u1.recv(capy::mutable_buffer(nullptr, 0));
@@ -378,7 +378,12 @@ struct iocp_paths_test
             rn           = n;
             done         = true;
         };
-        capy::run_async(ex)(task());
+        auto send_task = [&]() -> capy::task<> {
+            std::ignore = co_await u2.send_to(
+                capy::const_buffer(nullptr, 0), u1.local_endpoint());
+        };
+        capy::run_async(ex)(recv_task());
+        capy::run_async(ex)(send_task());
         ioc.run();
 
         BOOST_TEST(done);

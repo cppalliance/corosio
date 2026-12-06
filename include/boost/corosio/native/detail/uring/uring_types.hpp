@@ -2254,11 +2254,10 @@ private:
         iovec iovecs[uring_max_iov];
         int iovec_count = copy_to_iovec(buffers, iovecs);
         bool stop_now   = token.stop_possible() && token.stop_requested();
-        bool empty_buf  = (iovec_count == 0);
 
         ssize_t n          = 0;
         int err            = 0;
-        bool have_sync_res = stop_now || empty_buf;
+        bool have_sync_res = stop_now;
         if (!have_sync_res && spec_.may_speculate_write())
         {
             msghdr msg{};
@@ -2343,11 +2342,10 @@ private:
         iovec iovecs[uring_max_iov];
         int iovec_count = copy_to_iovec(buffers, iovecs);
         bool stop_now   = token.stop_possible() && token.stop_requested();
-        bool empty_buf  = (iovec_count == 0);
 
         ssize_t n          = 0;
         int err            = 0;
-        bool have_sync_res = stop_now || empty_buf;
+        bool have_sync_res = stop_now;
         sockaddr_storage src_storage{};
         socklen_t src_namelen = 0;
         if (!have_sync_res && spec_.may_speculate_read())
@@ -2388,7 +2386,7 @@ private:
                     err ? make_err(err) : std::error_code{},
                     /*is_read=*/false, n < 0 ? 0u : static_cast<std::size_t>(n),
                     /*empty_buffer=*/false);
-                if (n >= 0 && want_source && source_out && !empty_buf)
+                if (!stop_now && n >= 0 && want_source && source_out)
                     *source_out = sockaddr_to_endpoint(src_storage);
                 return dispatch_coro(ex, std::move(cont));
             }
@@ -2424,8 +2422,7 @@ private:
             buffers, source_out, want_source ? &write_ip_source : nullptr,
             to_native_msg_flags(flags), token);
         sched_->work_started();
-        if (recv_.iovec_count == 0 ||
-            recv_.cancelled.load(std::memory_order_acquire))
+        if (recv_.cancelled.load(std::memory_order_acquire))
         {
             uring_scheduler::lock_type lock(sched_->dispatch_mutex());
             sched_->push_completed_locked(&recv_);
@@ -2917,11 +2914,10 @@ private:
         iovec iovecs[uring_max_iov];
         int iovec_count = copy_to_iovec(buffers, iovecs);
         bool stop_now   = token.stop_possible() && token.stop_requested();
-        bool empty_buf  = (iovec_count == 0);
 
         ssize_t n          = 0;
         int err            = 0;
-        bool have_sync_res = stop_now || empty_buf;
+        bool have_sync_res = stop_now;
         if (!have_sync_res && spec_.may_speculate_write())
         {
             msghdr msg{};
@@ -3006,11 +3002,10 @@ private:
         iovec iovecs[uring_max_iov];
         int iovec_count = copy_to_iovec(buffers, iovecs);
         bool stop_now   = token.stop_possible() && token.stop_requested();
-        bool empty_buf  = (iovec_count == 0);
 
         ssize_t n          = 0;
         int err            = 0;
-        bool have_sync_res = stop_now || empty_buf;
+        bool have_sync_res = stop_now;
         sockaddr_storage src_storage{};
         socklen_t src_namelen = 0;
         if (!have_sync_res && spec_.may_speculate_read())
@@ -3051,7 +3046,7 @@ private:
                     err ? make_err(err) : std::error_code{},
                     /*is_read=*/false, n < 0 ? 0u : static_cast<std::size_t>(n),
                     /*empty_buffer=*/false);
-                if (n >= 0 && want_source && source_out && !empty_buf)
+                if (!stop_now && n >= 0 && want_source && source_out)
                     *source_out =
                         sockaddr_to_local_endpoint(src_storage, src_namelen);
                 return dispatch_coro(ex, std::move(cont));
@@ -3088,8 +3083,7 @@ private:
             buffers, source_out, want_source ? &write_local_source : nullptr,
             to_native_msg_flags(flags), token);
         sched_->work_started();
-        if (recv_.iovec_count == 0 ||
-            recv_.cancelled.load(std::memory_order_acquire))
+        if (recv_.cancelled.load(std::memory_order_acquire))
         {
             uring_scheduler::lock_type lock(sched_->dispatch_mutex());
             sched_->push_completed_locked(&recv_);
