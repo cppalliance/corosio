@@ -361,10 +361,13 @@ protected:
             std::uint32_t /*error*/)
         {
             auto* op = static_cast<slot_op*>(base);
-            op->in_flight.store(false, std::memory_order_release);
             if (!owner)
             {
-                op->destroy_awaiting();
+                auto keep = std::move(op->object_ref_);
+                op->stop_cb.reset();
+                auto c = std::move(op->cont);
+                op->in_flight.store(false, std::memory_order_release);
+                c.reset();
                 return;
             }
 
@@ -378,9 +381,21 @@ protected:
                 self->offset_.fetch_add(
                     op->bytes_transferred, std::memory_order_acq_rel);
 
-            op->dwError = normalize_handle_error(op->dwError, op->is_read);
-            auto prevent_premature_destruction = std::move(op->object_ref_);
-            op->invoke_handler();
+            op->stop_cb.reset();
+            DWORD const err = normalize_handle_error(op->dwError, op->is_read);
+            decode_results(
+                op->ec_out, op->bytes_out,
+                op->cancelled.load(std::memory_order_acquire),
+                err != 0 ? iocp_make_err(err, /*accept_path=*/false)
+                         : std::error_code{},
+                op->is_read, static_cast<std::size_t>(op->bytes_transferred),
+                op->empty_buffer);
+
+            auto c                = std::move(op->cont);
+            capy::executor_ref ex = op->ex;
+            auto keep             = std::move(op->object_ref_);
+            op->in_flight.store(false, std::memory_order_release);
+            dispatch_coro(ex, std::move(c)).resume();
         }
     };
 
