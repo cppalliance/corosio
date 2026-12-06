@@ -563,11 +563,33 @@ win_signal::retire() noexcept
     svc_.pool_.recycle(this);
 }
 
+inline bool
+is_supported_win_signal(int signal_number) noexcept
+{
+    switch (signal_number)
+    {
+    case SIGINT:
+    case SIGILL:
+    case SIGFPE:
+    case SIGSEGV:
+    case SIGTERM:
+    case SIGBREAK:
+    case SIGABRT:
+#ifdef SIGABRT_COMPAT
+    case SIGABRT_COMPAT:
+#endif
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline std::error_code
 win_signals::add_signal(
     win_signal& impl, int signal_number, signal_set::flags_t flags)
 {
-    if (signal_number < 0 || signal_number >= max_signal_number)
+    if (signal_number < 0 || signal_number >= max_signal_number ||
+        !is_supported_win_signal(signal_number))
         return make_error_code(std::errc::invalid_argument);
 
     // Windows only supports none and dont_care flags
