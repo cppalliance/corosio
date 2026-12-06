@@ -1464,6 +1464,8 @@ uring_scheduler::run_task(long timeout_us)
                                .count();
             if (timeout_us > 0 && timeout_us < delta_ns / 1000)
                 delta_ns = static_cast<decltype(delta_ns)>(timeout_us) * 1000;
+            else if (timeout_us < 0 && delta_ns > 1'000'000'000)
+                delta_ns = 1'000'000'000;
             ts.tv_sec  = delta_ns / 1'000'000'000;
             ts.tv_nsec = delta_ns % 1'000'000'000;
             ts_ptr     = &ts;
@@ -1504,6 +1506,9 @@ uring_scheduler::run_task(long timeout_us)
                 queue_deferred_cancels();
             ::io_uring_submit(&ring_);
         }
+
+        if (stopped_.load(std::memory_order_acquire))
+            return;
 
         // Phase 2 — wait for at least one CQE without holding the
         // mutex. wait_cqe_timeout only peeks the CQ ring;
@@ -1647,7 +1652,6 @@ uring_scheduler::submit_sqes_op::do_handler(
     uring_scheduler::lock_type ring_lock(sched->ring_mutex_);
     sched->submit_op_posted_.store(false, std::memory_order_relaxed);
     ::io_uring_submit_and_get_events(&sched->ring_);
-    sched->process_completions();
 }
 
 inline void

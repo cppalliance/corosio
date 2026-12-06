@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <stop_token>
 #include <thread>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
@@ -422,6 +423,63 @@ struct uring_mt_scheduler_test
         ::close(sv[1]);
     }
 
+    // With a long timer pending and active I/O across multiple runner
+    // threads, ioc.stop() must wake the leader promptly instead of
+    // blocking until the timer expires.
+    void testStopReturnsPromptlyWithLongTimerAndActiveOps()
+    {
+        for (int iter = 0; iter < 5; ++iter)
+        {
+            native_io_context<uring> ioc;
+            auto ex = ioc.get_executor();
+            auto [s1, s2] = test::must(
+                test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+            std::stop_source timer_stop;
+            capy::run_async(ex, timer_stop.get_token())([]() -> capy::task<> {
+                std::ignore = co_await delay(std::chrono::seconds(60));
+            }());
+
+            std::atomic<bool> stop_io{false};
+            capy::run_async(ex)(
+                [](tcp_socket& a, tcp_socket& b,
+                   std::atomic<bool>& done) -> capy::task<> {
+                    char wbuf[8] = "ping!!!";
+                    char rbuf[8]{};
+                    while (!done.load(std::memory_order_relaxed))
+                    {
+                        auto [wec, wn] = co_await a.write_some(
+                            capy::const_buffer(wbuf, sizeof(wbuf)));
+                        if (wec || wn == 0)
+                            co_return;
+                        auto [rec, rn] = co_await b.read_some(
+                            capy::mutable_buffer(rbuf, sizeof(rbuf)));
+                        if (rec || rn == 0)
+                            co_return;
+                    }
+                }(s1, s2, stop_io));
+
+            std::vector<std::thread> runners;
+            for (int i = 0; i < 4; ++i)
+                runners.emplace_back([&] { ioc.run(); });
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+            auto const t0 = std::chrono::steady_clock::now();
+            ioc.stop();
+            for (auto& t : runners)
+                t.join();
+            auto const elapsed = std::chrono::steady_clock::now() - t0;
+
+            BOOST_TEST(elapsed < std::chrono::seconds(5));
+
+            stop_io.store(true, std::memory_order_relaxed);
+            timer_stop.request_stop();
+            s1.close();
+            s2.close();
+        }
+    }
+
     void run()
     {
         testRingDefersCompletionWorkWhenSupported();
@@ -431,6 +489,7 @@ struct uring_mt_scheduler_test
         testForeignPostWakesParkedFollower();
         testForeignPostWakesUnsafeIoRun();
         testSqpollCloseCancelsParkedRead();
+        testStopReturnsPromptlyWithLongTimerAndActiveOps();
     }
 };
 
