@@ -745,6 +745,63 @@ struct openssl_stream_test
         }
     }
 
+    struct zero_write_stream
+    {
+        corosio::test::mocket* m_ = nullptr;
+        bool return_zero_         = false;
+
+        template<class MutableBufferSequence>
+        capy::task<capy::results<std::size_t>>
+        read_some(MutableBufferSequence buffers)
+        {
+            co_return co_await m_->read_some(buffers);
+        }
+
+        template<class ConstBufferSequence>
+        capy::task<capy::results<std::size_t>>
+        write_some(ConstBufferSequence buffers)
+        {
+            if (return_zero_)
+                co_return {std::error_code{}, 0};
+            co_return co_await m_->write_some(buffers);
+        }
+    };
+
+    void testZeroByteWriteSomeFailsCleanly()
+    {
+        zero_write_stream zws{};
+        runWrappedSession(
+            zws,
+            [&zws](io_context& ioc, auto& client, auto&, auto& m1, auto& m2) {
+                zws.return_zero_ = true;
+                std::error_code wec;
+                bool done = false;
+                auto writer = [&]() -> capy::task<> {
+                    // First write buffers the flush error because the
+                    // payload fits in one record; second write surfaces it.
+                    auto [ec1, n1] = co_await client.write_some(
+                        capy::const_buffer("hello", 5));
+                    std::ignore = n1;
+                    if (ec1)
+                        wec = ec1;
+                    else
+                    {
+                        auto [ec2, n2] = co_await client.write_some(
+                            capy::const_buffer("x", 1));
+                        std::ignore = n2;
+                        wec         = ec2;
+                    }
+                    done = true;
+                };
+                capy::run_async(ioc.get_executor())(writer());
+                ioc.run();
+                BOOST_TEST(done);
+                BOOST_TEST(wec == std::errc::no_buffer_space);
+                m1.close();
+                m2.close();
+            });
+    }
+
     void run()
     {
         test::testIoBeforeHandshake(make_stream);
@@ -828,6 +885,7 @@ struct openssl_stream_test
         testOversizedWriteRoundTrips();
         testShutdownOnDeadTransportReportsTruncation();
         testEofWithDataDeliveredToReadAndShutdown();
+        testZeroByteWriteSomeFailsCleanly();
 
         test::testReset(make_stream, cert_modes);
         test::testResetViaHandshake(make_stream, cert_modes);

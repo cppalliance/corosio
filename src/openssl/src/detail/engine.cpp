@@ -692,6 +692,10 @@ public:
         if (!cd.ciphersuites_tls13.empty() &&
             !SSL_CTX_set_ciphersuites(ctx_, cd.ciphersuites_tls13.c_str()))
             setup_failed_ = true;
+
+        // Clear any errors pushed onto the thread-local queue during
+        // context configuration so callers do not observe stale errors.
+        ERR_clear_error();
     }
 
     ~openssl_native_context() override
@@ -739,11 +743,13 @@ engine::init(tls_context const& ctx)
         return std::make_error_code(std::errc::not_enough_memory);
     }
 
+    ERR_clear_error();
     ssl_ = SSL_new(nc_->ctx_);
     if (!ssl_)
     {
         unsigned long err = ERR_get_error();
-        return make_openssl_error(err);
+        return err ? make_openssl_error(err)
+                   : std::make_error_code(std::errc::not_enough_memory);
     }
 
     BIO* int_bio = nullptr;
@@ -752,7 +758,8 @@ engine::init(tls_context const& ctx)
         unsigned long err = ERR_get_error();
         SSL_free(ssl_);
         ssl_ = nullptr;
-        return make_openssl_error(err);
+        return err ? make_openssl_error(err)
+                   : std::make_error_code(std::errc::not_enough_memory);
     }
 
     SSL_set_bio(ssl_, int_bio, int_bio);
@@ -982,7 +989,8 @@ engine::perform(engine_op op, void* data, std::size_t len)
         }
         else
         {
-            ec = make_openssl_error(ssl_err);
+            ec = ssl_err ? make_openssl_error(ssl_err)
+                         : make_error_code(capy::error::stream_truncated);
         }
     }
     else

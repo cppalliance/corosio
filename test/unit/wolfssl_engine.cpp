@@ -734,6 +734,17 @@ struct wolfssl_engine_test
         BOOST_TEST(test::engine_step_done(r2.want));
     }
 
+    // Hostnames longer than 255 bytes must be rejected instead of
+    // truncating to unsigned short in wolfSSL_UseSNI.
+    void testOversizedHostnameRejected()
+    {
+        auto client_ctx = test::make_client_context();
+        wssl_engine client;
+        std::string const huge_host(65537, 'a');
+        auto ec = client.init(client_ctx, tls_role::client, huge_host);
+        BOOST_TEST(ec == std::errc::invalid_argument);
+    }
+
     void testShutdownZeroReturnNoOutput()
     {
         // Same zero-return-fatal completion as
@@ -815,6 +826,7 @@ struct wolfssl_engine_test
         testWriteImplicitHandshakeNeedsRead();
         testShutdownWantWrite();
         testShutdownWantWriteAfterPeerCloseNotify();
+        testOversizedHostnameRejected();
         testShutdownZeroReturnNoOutput();
         testHandshakeFatalGarbageInput();
         testGarbageDerCertificateFailsSetup();

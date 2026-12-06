@@ -933,6 +933,12 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
         }
         else
         {
+            if (hostname.size() > 255)
+            {
+                wolfSSL_free(ssl_);
+                ssl_ = nullptr;
+                return std::make_error_code(std::errc::invalid_argument);
+            }
             // Set SNI extension so server knows which cert to present
             int ret = wolfSSL_UseSNI(
                 ssl_, WOLFSSL_SNI_HOST_NAME, hostname.data(),
