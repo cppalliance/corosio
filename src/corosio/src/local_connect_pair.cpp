@@ -194,6 +194,12 @@ make_pair_sockets(SOCKET& a_sock, SOCKET& b_sock) noexcept
     if (auto ec = pick_pair_path(dir, file, path))
         return ec;
 
+    if (path.size() >= sizeof(detail::un_sa_t::sun_path))
+    {
+        remove_pair_path(dir, file);
+        return std::make_error_code(std::errc::filename_too_long);
+    }
+
     SOCKET listen_sock =
         ::WSASocketW(AF_UNIX, SOCK_STREAM, 0, nullptr, 0, WSA_FLAG_OVERLAPPED);
     if (listen_sock == INVALID_SOCKET)
@@ -205,9 +211,7 @@ make_pair_sockets(SOCKET& a_sock, SOCKET& b_sock) noexcept
 
     detail::un_sa_t addr{};
     addr.sun_family = AF_UNIX;
-    std::memcpy(
-        addr.sun_path, path.c_str(),
-        (std::min)(path.size(), sizeof(addr.sun_path) - 1));
+    std::memcpy(addr.sun_path, path.c_str(), path.size());
     int addr_len =
         static_cast<int>(offsetof(detail::un_sa_t, sun_path) + path.size() + 1);
 
@@ -257,9 +261,7 @@ make_pair_sockets(SOCKET& a_sock, SOCKET& b_sock) noexcept
         {
             detail::un_sa_t caddr{};
             caddr.sun_family = AF_UNIX;
-            std::memcpy(
-                caddr.sun_path, path.c_str(),
-                (std::min)(path.size(), sizeof(caddr.sun_path) - 1));
+            std::memcpy(caddr.sun_path, path.c_str(), path.size());
             int caddr_len = static_cast<int>(
                 offsetof(detail::un_sa_t, sun_path) + path.size() + 1);
 
