@@ -147,6 +147,7 @@ send_to_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<send_to_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
@@ -158,6 +159,7 @@ recv_from_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<recv_from_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
@@ -228,6 +230,7 @@ udp_send_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<udp_send_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
@@ -239,6 +242,7 @@ udp_recv_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<udp_recv_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
@@ -250,9 +254,12 @@ udp_wait_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<udp_wait_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
-    if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        }
     }
     op->internal.svc_.scheduler().cancel_wait(op);
 }
@@ -279,13 +286,18 @@ udp_connect_op::do_complete(
         (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
     if (success)
     {
-        sockaddr_storage local_storage{};
-        int local_len = sizeof(local_storage);
-        if (::getsockname(
-                op->internal.socket_,
-                reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-            op->internal.local_endpoint_ = from_sockaddr(local_storage);
-        op->internal.remote_endpoint_ = op->target_endpoint;
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            sockaddr_storage local_storage{};
+            int local_len = sizeof(local_storage);
+            if (::getsockname(
+                    op->internal.socket_,
+                    reinterpret_cast<sockaddr*>(&local_storage),
+                    &local_len) == 0)
+                op->internal.local_endpoint_ = from_sockaddr(local_storage);
+            op->internal.remote_endpoint_ = op->target_endpoint;
+        }
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
@@ -382,18 +394,21 @@ win_udp_socket::reuse() noexcept
 inline native_handle_type
 win_udp_socket::native_handle() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return static_cast<native_handle_type>(socket_);
 }
 
 inline endpoint
 win_udp_socket::local_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return local_endpoint_;
 }
 
 inline endpoint
 win_udp_socket::remote_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return remote_endpoint_;
 }
 
@@ -751,9 +766,12 @@ win_udp_socket::wait(
 inline void
 win_udp_socket::cancel() noexcept
 {
-    if (socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        if (socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+        }
     }
 
     wr_.request_cancel();
@@ -779,6 +797,7 @@ win_udp_socket::close_socket() noexcept
     wt_.request_cancel();
     svc_.scheduler().cancel_wait(&wt_);
 
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     if (socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
@@ -818,16 +837,28 @@ win_udp_socket::shutdown(udp_socket::shutdown_type what) noexcept
 inline native_handle_type
 win_udp_socket::release_socket() noexcept
 {
-    SOCKET s = socket_;
-    if (s != INVALID_SOCKET)
+    SOCKET s = INVALID_SOCKET;
     {
-        cancel();
-        dissociate_from_iocp(s);
-        socket_          = INVALID_SOCKET;
-        family_          = AF_UNSPEC;
-        local_endpoint_  = endpoint{};
-        remote_endpoint_ = endpoint{};
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        s = socket_;
+        if (s != INVALID_SOCKET)
+        {
+            wr_.request_cancel();
+            rd_.request_cancel();
+            conn_.request_cancel();
+            send_wr_.request_cancel();
+            recv_rd_.request_cancel();
+            wt_.request_cancel();
+            ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+            dissociate_from_iocp(s);
+            socket_          = INVALID_SOCKET;
+            family_          = AF_UNSPEC;
+            local_endpoint_  = endpoint{};
+            remote_endpoint_ = endpoint{};
+        }
     }
+    if (s != INVALID_SOCKET)
+        svc_.scheduler().cancel_wait(&wt_);
     return static_cast<native_handle_type>(s);
 }
 

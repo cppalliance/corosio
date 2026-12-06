@@ -21,10 +21,12 @@
 #include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 
 #include <coroutine>
+#include <mutex>
 
 #include <mswsock.h>
 
@@ -129,6 +131,7 @@ class win_local_stream_socket final
     local_stream_read_op rd_;
     local_stream_write_op wr_;
     local_stream_wait_op wt_;
+    mutable win_mutex socket_mutex_;
     SOCKET socket_ = INVALID_SOCKET;
     corosio::local_endpoint local_endpoint_;
     corosio::local_endpoint remote_endpoint_;

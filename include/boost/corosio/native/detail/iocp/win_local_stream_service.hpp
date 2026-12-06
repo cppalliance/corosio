@@ -162,6 +162,7 @@ local_stream_connect_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<local_stream_connect_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
@@ -173,6 +174,7 @@ local_stream_read_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<local_stream_read_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
@@ -184,6 +186,7 @@ local_stream_write_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<local_stream_write_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
@@ -195,9 +198,12 @@ local_stream_wait_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<local_stream_wait_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
-    if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        }
     }
     op->internal.svc_.scheduler().cancel_wait(op);
 }
@@ -223,22 +229,28 @@ local_stream_connect_op::do_complete(
 
     bool success =
         (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
-    if (success && op->internal.socket_ != INVALID_SOCKET)
+    if (success)
     {
-        // Required after ConnectEx
-        ::setsockopt(
-            op->internal.socket_, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
-            nullptr, 0);
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            // Required after ConnectEx
+            ::setsockopt(
+                op->internal.socket_, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
+                nullptr, 0);
 
-        corosio::local_endpoint local_ep;
-        sockaddr_storage local_storage{};
-        int local_len = sizeof(local_storage);
-        if (::getsockname(
-                op->internal.socket_,
-                reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-            local_ep = from_sockaddr_local(
-                local_storage, static_cast<socklen_t>(local_len));
-        op->internal.set_endpoints(local_ep, op->target_endpoint);
+            corosio::local_endpoint local_ep;
+            sockaddr_storage local_storage{};
+            int local_len = sizeof(local_storage);
+            if (::getsockname(
+                    op->internal.socket_,
+                    reinterpret_cast<sockaddr*>(&local_storage),
+                    &local_len) == 0)
+                local_ep = from_sockaddr_local(
+                    local_storage, static_cast<socklen_t>(local_len));
+            op->internal.local_endpoint_  = local_ep;
+            op->internal.remote_endpoint_ = op->target_endpoint;
+        }
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
@@ -357,6 +369,7 @@ inline void
 win_local_stream_socket::set_endpoints(
     corosio::local_endpoint local, corosio::local_endpoint remote) noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     local_endpoint_  = local;
     remote_endpoint_ = remote;
 }
@@ -645,9 +658,12 @@ win_local_stream_socket::wait(
 inline void
 win_local_stream_socket::cancel() noexcept
 {
-    if (socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        if (socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+        }
     }
 
     conn_.request_cancel();
@@ -669,6 +685,7 @@ win_local_stream_socket::close_socket() noexcept
     wt_.request_cancel();
     svc_.scheduler().cancel_wait(&wt_);
 
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     if (socket_ != INVALID_SOCKET)
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
@@ -707,24 +724,35 @@ win_local_stream_socket::shutdown(
 inline native_handle_type
 win_local_stream_socket::native_handle() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return static_cast<native_handle_type>(socket_);
 }
 
 inline native_handle_type
 win_local_stream_socket::release_socket() noexcept
 {
-    SOCKET s = socket_;
-    if (s != INVALID_SOCKET)
+    SOCKET s = INVALID_SOCKET;
     {
-        cancel();
-        // Sever the port association so the descriptor can be
-        // adopted again; best-effort, the caller keeps a working
-        // socket either way.
-        dissociate_from_iocp(s);
-        socket_          = INVALID_SOCKET;
-        local_endpoint_  = corosio::local_endpoint{};
-        remote_endpoint_ = corosio::local_endpoint{};
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        s = socket_;
+        if (s != INVALID_SOCKET)
+        {
+            conn_.request_cancel();
+            rd_.request_cancel();
+            wr_.request_cancel();
+            wt_.request_cancel();
+            ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+            // Sever the port association so the descriptor can be
+            // adopted again; best-effort, the caller keeps a working
+            // socket either way.
+            dissociate_from_iocp(s);
+            socket_          = INVALID_SOCKET;
+            local_endpoint_  = corosio::local_endpoint{};
+            remote_endpoint_ = corosio::local_endpoint{};
+        }
     }
+    if (s != INVALID_SOCKET)
+        svc_.scheduler().cancel_wait(&wt_);
     return static_cast<native_handle_type>(s);
 }
 
@@ -754,12 +782,14 @@ win_local_stream_socket::get_option(
 inline corosio::local_endpoint
 win_local_stream_socket::local_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return local_endpoint_;
 }
 
 inline corosio::local_endpoint
 win_local_stream_socket::remote_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return remote_endpoint_;
 }
 

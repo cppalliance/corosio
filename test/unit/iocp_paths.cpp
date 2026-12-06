@@ -817,10 +817,83 @@ struct iocp_paths_test
             t.join();
     }
 
+    // Racing close(), stop_source.request_stop(), and connect() completion
+    // across worker threads must not race on socket_ or endpoints.
+    void testSocketCloseStopConnectRace()
+    {
+        io_context ioc(iocp, 2);
+        auto ex = ioc.get_executor();
+
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(family::v4));
+        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+        auto const target_ep = acc.local_endpoint();
+
+        std::atomic<bool> quit{false};
+        std::vector<std::thread> runners;
+        for (int i = 0; i < 2; ++i)
+            runners.emplace_back([&] {
+                while (!quit.load(std::memory_order_acquire))
+                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
+            });
+
+        // Keep accepting connections in the background so ConnectEx completes.
+        std::stop_source acc_ss;
+        std::atomic<bool> acc_done{false};
+        capy::run_async(ex, acc_ss.get_token())(
+            [](tcp_acceptor& a, std::atomic<bool>& d) -> capy::task<> {
+                for (;;)
+                {
+                    tcp_socket peer(a.context());
+                    auto [ec] = co_await a.accept(peer);
+                    if (ec)
+                        break;
+                }
+                d.store(true, std::memory_order_release);
+            }(acc, acc_done));
+
+        for (int i = 0; i < 100; ++i)
+        {
+            tcp_socket sock(ioc);
+            BOOST_TEST(!sock.open(family::v4));
+
+            std::stop_source ss;
+            std::atomic<bool> done{false};
+            capy::run_async(ex, ss.get_token())(
+                [](tcp_socket& s, endpoint ep,
+                   std::atomic<bool>& d) -> capy::task<> {
+                    std::ignore = co_await s.connect(ep);
+                    d.store(true, std::memory_order_release);
+                }(sock, target_ep, done));
+
+            std::thread stopper([&] { ss.request_stop(); });
+            sock.close();
+            stopper.join();
+
+            for (int k = 0; k < 400 && !done.load(std::memory_order_acquire); ++k)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            BOOST_TEST(done.load(std::memory_order_acquire));
+            BOOST_TEST(sock.local_endpoint() == endpoint{});
+            BOOST_TEST(sock.remote_endpoint() == endpoint{});
+        }
+
+        acc_ss.request_stop();
+        acc.close();
+        for (int k = 0; k < 400 && !acc_done.load(std::memory_order_acquire); ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        BOOST_TEST(acc_done.load(std::memory_order_acquire));
+
+        quit.store(true, std::memory_order_release);
+        for (auto& t : runners)
+            t.join();
+    }
+
     void run()
     {
         testConcurrentWsaInit();
         testAcceptStopRaceAfterReopen();
+        testSocketCloseStopConnectRace();
         testStopCancelsLocalStreamOps();
         testStopCancelsAcceptorWaits();
         testAssignValidation();
