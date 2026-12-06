@@ -783,6 +783,10 @@ struct wolfssl_engine_test
         testInvalidCipherListFailsSetup();
         testInvalidTls13CiphersuitesFailsSetup();
         testNoCrossContextSessionResumption();
+#if defined(WOLFSSL_ALWAYS_VERIFY_CB)
+        testVerifyCallbackWithoutExData();
+        testVerifyCallbackFailClosedWhenContextMissing();
+#endif
     }
 
     // A certificate that does not parse in the declared format must
@@ -1085,6 +1089,79 @@ struct wolfssl_engine_test
         BOOST_TEST(!resumed_ok);
         BOOST_TEST_EQ(reused, 0);
     }
+
+#if defined(WOLFSSL_ALWAYS_VERIFY_CB)
+    // Verify callbacks must not depend on HAVE_EX_DATA: even when no
+    // WOLFSSL_CTX ex_data is available (as on --enable-opensslextra
+    // builds without HAVE_EX_DATA), a callback that rejects a trusted
+    // certificate must still be invoked and fail the handshake.
+    void testVerifyCallbackWithoutExData()
+    {
+        auto client_ctx = test::make_client_context();
+        std::ignore     = client_ctx.set_verify_mode(tls_verify_mode::peer);
+        bool called     = false;
+        client_ctx.set_verify_callback(
+            [&called](bool, verify_context&) -> bool {
+                called = true;
+                return false;
+            });
+
+        auto server_ctx = test::make_server_context();
+
+        wssl_engine client;
+        wssl_engine server;
+        BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+
+#if defined(HAVE_EX_DATA)
+#if defined(LIBWOLFSSL_VERSION_HEX) && LIBWOLFSSL_VERSION_HEX >= 0x05009000
+        // On wolfSSL 5.9+, wolfSSL_SetCertCbCtx populates store->userCtx
+        // even without ex_data. Simulate a non-HAVE_EX_DATA build by
+        // clearing all ex_data slots on the WOLFSSL_CTX before handshake.
+        WOLFSSL_CTX* wctx = wolfSSL_get_SSL_CTX(client.native_handle());
+        BOOST_TEST(wctx != nullptr);
+        if (wctx)
+        {
+            for (int i = 0; i < MAX_EX_DATA; ++i)
+                wolfSSL_CTX_set_ex_data(wctx, i, nullptr);
+        }
+#endif
+#endif
+
+        BOOST_TEST(!test::run_engine_handshake(client, server));
+        BOOST_TEST(called);
+    }
+
+    // If the verify trampoline cannot recover its context data, it must
+    // fail closed (reject the certificate) rather than fall back to
+    // preverified and silently accept.
+    void testVerifyCallbackFailClosedWhenContextMissing()
+    {
+        auto client_ctx = test::make_client_context();
+        std::ignore     = client_ctx.set_verify_mode(tls_verify_mode::peer);
+        client_ctx.set_verify_callback(
+            [](bool preverified, verify_context&) -> bool {
+                return preverified;
+            });
+
+        auto server_ctx = test::make_server_context();
+
+        wssl_engine client;
+        wssl_engine server;
+        BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+
+        WOLFSSL* ssl      = client.native_handle();
+        WOLFSSL_CTX* wctx = wolfSSL_get_SSL_CTX(ssl);
+        wolfSSL_SetCertCbCtx(ssl, nullptr);
+        if (wctx)
+        {
+            wolfSSL_CTX_SetCertCbCtx(wctx, nullptr);
+            for (int i = 0; i < 5; ++i)
+                wolfSSL_CTX_set_ex_data(wctx, i, nullptr);
+        }
+
+        BOOST_TEST(!test::run_engine_handshake(client, server));
+    }
+#endif
 };
 
 TEST_SUITE(wolfssl_engine_test, "boost.corosio.wolfssl_engine");

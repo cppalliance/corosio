@@ -162,10 +162,6 @@ wolfssl_crl_soft_fail_cb(
 #endif
 
 #if defined(WOLFSSL_ALWAYS_VERIFY_CB)
-// WOLFSSL_CTX ex_data slot holding the portable tls_context_data pointer,
-// used to reach the user's verify callback from the trampoline. Allocated
-// once on first use rather than hardcoded, because slot 0 is the
-// OpenSSL-compat app-data slot.
 static int
 verify_cd_ex_index() noexcept
 {
@@ -197,24 +193,32 @@ verify_cd_ex_index() noexcept
 // that tightens verification would silently fail open; on such builds the
 // callback is refused entirely (see engine::init).
 //
-// The context data is recovered via the OpenSSL-compatible ex_data chain
-// (store -> WOLFSSL -> WOLFSSL_CTX -> ex_data), which those builds provide.
-// The native store->userCtx field is NOT used: it is left unset by WolfSSL
-// on OPENSSL_EXTRA builds, so relying on it silently drops the callback.
+// The context data is passed through WolfSSL's native cert callback context
+// (wolfSSL_SetCertCbCtx / wolfSSL_CTX_SetCertCbCtx -> store->userCtx), with
+// an ex_data fallback (compiled unconditionally because builds like vcpkg
+// pass -DHAVE_EX_DATA via CMAKE_C_FLAGS without defining it in options.h).
+// If the context pointer is ever missing when this trampoline runs, fail
+// closed rather than fall back to preverified.
 static int
 wolfssl_verify_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
 {
-    WOLFSSL* ssl = static_cast<WOLFSSL*>(wolfSSL_X509_STORE_CTX_get_ex_data(
-        store, wolfSSL_get_ex_data_X509_STORE_CTX_idx()));
-    if (!ssl)
-        return preverified;
-
-    WOLFSSL_CTX* wctx = wolfSSL_get_SSL_CTX(ssl);
-    auto* cd = wctx ? static_cast<tls_context_data const*>(
-                          wolfSSL_CTX_get_ex_data(wctx, verify_cd_ex_index()))
-                    : nullptr;
+    tls_context_data const* cd = store
+        ? static_cast<tls_context_data const*>(store->userCtx)
+        : nullptr;
+    if (!cd && store)
+    {
+        auto* ssl = static_cast<WOLFSSL*>(wolfSSL_X509_STORE_CTX_get_ex_data(
+            store, wolfSSL_get_ex_data_X509_STORE_CTX_idx()));
+        if (ssl)
+        {
+            WOLFSSL_CTX* wctx = wolfSSL_get_SSL_CTX(ssl);
+            if (wctx)
+                cd = static_cast<tls_context_data const*>(
+                    wolfSSL_CTX_get_ex_data(wctx, verify_cd_ex_index()));
+        }
+    }
     if (!cd || !cd->verify_callback)
-        return preverified;
+        return 0;
 
     // Expose the current certificate's DER so the callback can inspect it.
     // On OPENSSL_EXTRA builds (the only builds this trampoline runs on) the
@@ -300,15 +304,19 @@ public:
             verify_mode_flag =
                 WOLFSSL_VERIFY_PEER | WOLFSSL_VERIFY_FAIL_IF_NO_PEER_CERT;
 
-        // On capable builds install the verify trampoline and stash the
-        // context data in the WOLFSSL_CTX ex_data, where the trampoline
-        // recovers it. On builds that cannot honor the callback the
-        // handshake is refused in engine::init instead.
+        // On capable builds install the verify trampoline and attach the
+        // context data via WolfSSL's native cert callback context, where
+        // the trampoline recovers it from store->userCtx. On builds that
+        // cannot honor the callback the handshake is refused in
+        // engine::init instead.
 #if defined(WOLFSSL_ALWAYS_VERIFY_CB)
         if (cd.verify_callback)
         {
+            wolfSSL_CTX_SetCertCbCtx(
+                ctx, const_cast<tls_context_data*>(&cd));
             wolfSSL_CTX_set_ex_data(
-                ctx, verify_cd_ex_index(), const_cast<tls_context_data*>(&cd));
+                ctx, verify_cd_ex_index(),
+                const_cast<tls_context_data*>(&cd));
             wolfSSL_CTX_set_verify(
                 ctx, verify_mode_flag, wolfssl_verify_callback);
         }
@@ -811,9 +819,9 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
     if (cd.verify_callback)
     {
 #if defined(WOLFSSL_ALWAYS_VERIFY_CB)
-        // Capable build: the trampoline and its context data are already
-        // installed on the WOLFSSL_CTX (see apply_common_settings); the
-        // session inherits them. Nothing to do per-session.
+        // Set per-session cert callback context so store->userCtx is
+        // populated on all wolfSSL versions even without HAVE_EX_DATA.
+        wolfSSL_SetCertCbCtx(ssl_, const_cast<tls_context_data*>(&cd));
 #else
         // This WolfSSL build invokes the verify callback only on failure,
         // never on success, so a callback that tightens verification
