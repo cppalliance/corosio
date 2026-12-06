@@ -225,13 +225,12 @@ struct overlapped_op
         dwError           = err;
     }
 
-    /** Write results to output parameters and resume coroutine. */
-    void invoke_handler()
+    /** Write results to output parameters and resume coroutine, using a
+        previously snapshotted cancellation flag (caller already reset stop_cb). */
+    void invoke_handler(bool is_cancelled)
     {
-        stop_cb.reset();
-
         decode_results(
-            ec_out, bytes_out, cancelled.load(std::memory_order_acquire),
+            ec_out, bytes_out, is_cancelled,
             dwError != 0 ? iocp_make_err(dwError, /*accept_path=*/false)
                          : std::error_code{},
             is_read, static_cast<std::size_t>(bytes_transferred), empty_buffer);
@@ -239,6 +238,13 @@ struct overlapped_op
         auto c = std::move(cont);
         auto e = ex;
         dispatch_coro(e, std::move(c)).resume();
+    }
+
+    /** Write results to output parameters and resume coroutine. */
+    void invoke_handler()
+    {
+        stop_cb.reset();
+        invoke_handler(cancelled.load(std::memory_order_acquire));
     }
 };
 

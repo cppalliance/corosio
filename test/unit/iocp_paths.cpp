@@ -1043,6 +1043,124 @@ struct iocp_paths_test
         }
     }
 
+    // Racing stop_token against accept(), connect(), and recv_from()
+    // completions must agree on cancellation: a cancelled completion must
+    // never leave mutated endpoints or an open accepted peer behind.
+    void testCancelledCompletionDoesNotMutateEndpoints()
+    {
+        io_context ioc(iocp, 2);
+        auto ex = ioc.get_executor();
+
+        std::atomic<bool> quit{false};
+        std::vector<std::thread> runners;
+        for (int i = 0; i < 2; ++i)
+            runners.emplace_back([&] {
+                while (!quit.load(std::memory_order_acquire))
+                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
+            });
+
+        // 1. recv_from() race: cancelled op must not overwrite source endpoint.
+        {
+            udp_socket u1(ioc), u2(ioc);
+            BOOST_TEST(!u1.open(family::v4));
+            BOOST_TEST(!u2.open(family::v4));
+            BOOST_TEST(!u1.bind(endpoint(ipv4_address::loopback(), 0)));
+            BOOST_TEST(!u2.bind(endpoint(ipv4_address::loopback(), 0)));
+            auto const u1_ep = u1.local_endpoint();
+            endpoint const sentinel(ipv4_address({192, 0, 2, 1}), 12345);
+
+            for (int i = 0; i < 100; ++i)
+            {
+                std::stop_source ss;
+                std::atomic<bool> done{false};
+                std::error_code rec;
+                endpoint src = sentinel;
+                char rbuf[16]{};
+
+                capy::run_async(ex, ss.get_token())(
+                    [&]() -> capy::task<> {
+                        auto [ec, n] = co_await u1.recv_from(
+                            capy::mutable_buffer(rbuf, sizeof(rbuf)), src);
+                        std::ignore = n;
+                        rec         = ec;
+                        done.store(true, std::memory_order_release);
+                    }());
+
+                // Race a datagram send with a stop request.
+                char const msg[4] = {'a', 'b', 'c', 'd'};
+                std::atomic<bool> sent{false};
+                capy::run_async(ex)([&]() -> capy::task<> {
+                    std::ignore = co_await u2.send_to(
+                        capy::const_buffer(msg, sizeof(msg)), u1_ep);
+                    sent.store(true, std::memory_order_release);
+                }());
+                ss.request_stop();
+
+                for (int k = 0;
+                     k < 400 && (!done.load(std::memory_order_acquire) ||
+                                 !sent.load(std::memory_order_acquire));
+                     ++k)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                BOOST_TEST(done.load(std::memory_order_acquire));
+                if (rec == capy::cond::canceled)
+                    BOOST_TEST(src == sentinel);
+            }
+        }
+
+        // 2. accept() & connect() race: cancelled accept must not open peer,
+        //    cancelled connect must not populate remote_endpoint().
+        {
+            tcp_acceptor acc(ioc);
+            BOOST_TEST(!acc.open(family::v4));
+            BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+            BOOST_TEST(!acc.listen());
+            auto const target_ep = acc.local_endpoint();
+
+            for (int i = 0; i < 100; ++i)
+            {
+                tcp_socket client(ioc), peer(ioc);
+                BOOST_TEST(!client.open(family::v4));
+
+                std::stop_source ss_acc, ss_conn;
+                std::atomic<bool> acc_done{false}, conn_done{false};
+                std::error_code aec, cec;
+
+                capy::run_async(ex, ss_acc.get_token())(
+                    [&]() -> capy::task<> {
+                        auto [ec] = co_await acc.accept(peer);
+                        aec       = ec;
+                        acc_done.store(true, std::memory_order_release);
+                    }());
+                capy::run_async(ex, ss_conn.get_token())(
+                    [&]() -> capy::task<> {
+                        auto [ec] = co_await client.connect(target_ep);
+                        cec       = ec;
+                        conn_done.store(true, std::memory_order_release);
+                    }());
+
+                ss_acc.request_stop();
+                ss_conn.request_stop();
+
+                for (int k = 0;
+                     k < 400 && (!acc_done.load(std::memory_order_acquire) ||
+                                 !conn_done.load(std::memory_order_acquire));
+                     ++k)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                BOOST_TEST(acc_done.load(std::memory_order_acquire));
+                BOOST_TEST(conn_done.load(std::memory_order_acquire));
+
+                if (aec == capy::cond::canceled)
+                    BOOST_TEST(!peer.is_open());
+                if (cec == capy::cond::canceled)
+                    BOOST_TEST(client.remote_endpoint() == endpoint{});
+            }
+        }
+
+        quit.store(true, std::memory_order_release);
+        for (auto& t : runners)
+            t.join();
+    }
+
     void run()
     {
         testConcurrentWsaInit();
@@ -1051,6 +1169,7 @@ struct iocp_paths_test
         testSignalCancelNotSticky();
         testDualStackUdpConnect();
         testConnectRetryAfterRefused();
+        testCancelledCompletionDoesNotMutateEndpoints();
         testStopCancelsLocalStreamOps();
         testStopCancelsAcceptorWaits();
         testAssignValidation();
