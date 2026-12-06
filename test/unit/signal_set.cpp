@@ -1558,6 +1558,16 @@ struct signal_set_test
         BOOST_TEST(ec == std::errc::invalid_argument);
     }
 
+#ifdef SIGRTMAX
+    void testAddSigrtmax()
+    {
+        io_context ioc(Backend);
+        signal_set s(ioc);
+        BOOST_TEST(!s.add(SIGRTMAX));
+        BOOST_TEST(!s.remove(SIGRTMAX));
+    }
+#endif
+
 #else // !BOOST_COROSIO_POSIX
     // Signal flags tests (Windows only)
 
@@ -2066,6 +2076,9 @@ struct signal_set_test
         testMultipleSetsWithDontCare();
         testWaitWithFlagsWorks();
         testDontCareUpgradesToConcreteFlags();
+#ifdef SIGRTMAX
+        testAddSigrtmax();
+#endif
 #else
         // Signal flags tests (Windows only)
         testFlagsNotSupportedOnWindows();

@@ -23,6 +23,8 @@
 #include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 
+#include <signal.h>
+
 #include <coroutine>
 #include <cstddef>
 #include <mutex>
@@ -37,10 +39,16 @@ namespace detail {
 // Forward declarations
 class posix_signal_service;
 
-// Maximum signal number supported (NSIG is typically 64 on Linux)
+// Maximum signal number supported (NSIG is 65 on Linux, covering SIGRTMAX = 64)
 enum
 {
+#if defined(NSIG)
+    max_signal_number = NSIG
+#elif defined(__linux__)
+    max_signal_number = 65
+#else
     max_signal_number = 64
+#endif
 };
 
 // signal_op - pending wait operation

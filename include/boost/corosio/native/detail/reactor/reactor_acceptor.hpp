@@ -391,7 +391,7 @@ reactor_acceptor<
     Endpoint>::do_bind(Endpoint const& ep)
 {
     sockaddr_storage storage{};
-    socklen_t addrlen = to_sockaddr(ep, storage);
+    socklen_t addrlen = to_sockaddr(ep, socket_family(fd_), storage);
     if (::bind(fd_, reinterpret_cast<sockaddr*>(&storage), addrlen) < 0)
         return make_err(errno);
 
