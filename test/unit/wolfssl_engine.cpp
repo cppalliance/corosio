@@ -587,6 +587,7 @@ struct wolfssl_engine_test
         testGarbageCrlFailsSetup();
         testInvalidCipherListFailsSetup();
         testInvalidTls13CiphersuitesFailsSetup();
+        testNoCrossContextSessionResumption();
     }
 
     // A certificate that does not parse in the declared format must
@@ -832,6 +833,62 @@ struct wolfssl_engine_test
             wssl_engine eng;
             BOOST_TEST(!!eng.init(ctx, tls_role::server, std::string()));
         }
+    }
+
+    // A TLS 1.2 session established with one server tls_context must not
+    // resume against a different server tls_context in the same process
+    // (otherwise a client without a certificate can bypass require_peer).
+    void testNoCrossContextSessionResumption()
+    {
+        auto client_ctx = test::make_client_context();
+        std::ignore =
+            client_ctx.set_min_protocol_version(tls_version::tls_1_2);
+        std::ignore =
+            client_ctx.set_max_protocol_version(tls_version::tls_1_2);
+
+        // Context A: does not verify client certificates.
+        auto server_ctx_a = test::make_server_context();
+        std::ignore =
+            server_ctx_a.set_min_protocol_version(tls_version::tls_1_2);
+        std::ignore =
+            server_ctx_a.set_max_protocol_version(tls_version::tls_1_2);
+
+        // Context B: requires a client certificate signed by the CA.
+        auto server_ctx_b = test::make_server_context();
+        std::ignore =
+            server_ctx_b.add_certificate_authority(test::ca_cert_pem);
+        std::ignore =
+            server_ctx_b.set_verify_mode(tls_verify_mode::require_peer);
+        std::ignore =
+            server_ctx_b.set_min_protocol_version(tls_version::tls_1_2);
+        std::ignore =
+            server_ctx_b.set_max_protocol_version(tls_version::tls_1_2);
+
+        // Complete a full TLS 1.2 handshake with context A (no client cert).
+        wssl_engine client1;
+        wssl_engine server_a;
+        BOOST_TEST(init_pair(client1, server_a, client_ctx, server_ctx_a));
+        BOOST_TEST(test::run_engine_handshake(client1, server_a));
+
+        WOLFSSL_SESSION* sess = wolfSSL_get1_session(client1.native_handle());
+        BOOST_TEST(sess != nullptr);
+        if (!sess)
+            return;
+
+        // Offer that session to context B (require_peer) with no client cert.
+        wssl_engine client2;
+        wssl_engine server_b;
+        BOOST_TEST(init_pair(client2, server_b, client_ctx, server_ctx_b));
+        BOOST_TEST_EQ(
+            wolfSSL_set_session(client2.native_handle(), sess),
+            WOLFSSL_SUCCESS);
+
+        bool const resumed_ok = test::run_engine_handshake(client2, server_b);
+        int const reused      = wolfSSL_session_reused(client2.native_handle());
+        wolfSSL_SESSION_free(sess);
+
+        BOOST_TEST(!resumed_ok);
+        BOOST_TEST_EQ(reused, 0);
     }
 };
 

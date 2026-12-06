@@ -616,6 +616,15 @@ public:
             apply_common_settings(client_ctx_, cd);
             apply_common_settings(server_ctx_, cd);
 
+            // WolfSSL's server session cache is process-global and matches
+            // by session ID without isolating sessions per WOLFSSL_CTX.
+            // Disable it so a session established on one tls_context
+            // cannot resume on another (which would bypass require_peer
+            // and cipher restrictions).
+            if (server_ctx_)
+                wolfSSL_CTX_set_session_cache_mode(
+                    server_ctx_, WOLFSSL_SESS_CACHE_OFF);
+
             // Encode the ALPN protocol list once (comma-separated); each
             // session installs it via wolfSSL_UseALPN in engine::init.
             for (auto const& p : cd.alpn_protocols)
