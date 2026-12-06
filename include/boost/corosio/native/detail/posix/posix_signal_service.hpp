@@ -707,8 +707,24 @@ posix_signal_service::add_signal(
     // (same signal_set adding same signal twice with different flags)
     if (reg && reg->signal_number == signal_number)
     {
-        if (!posix_signal_detail::flags_compatible(reg->flags, flags))
+        if (!posix_signal_detail::flags_compatible(reg->flags, flags) ||
+            !posix_signal_detail::flags_compatible(
+                state->registered_flags[signal_number], flags))
             return make_error_code(std::errc::invalid_argument);
+        if ((state->registered_flags[signal_number] & signal_set::dont_care) &&
+            !(flags & signal_set::dont_care))
+        {
+            struct sigaction sa = {};
+            sa.sa_handler       = posix_signal_detail::corosio_posix_signal_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = posix_signal_detail::to_sigaction_flags(flags);
+            if (::sigaction(signal_number, &sa, nullptr) < 0)
+                return make_error_code(std::errc::invalid_argument);
+            state->registered_flags[signal_number] = flags;
+        }
+        if ((reg->flags & signal_set::dont_care) &&
+            !(flags & signal_set::dont_care))
+            reg->flags = flags;
         return {};
     }
 
@@ -727,8 +743,13 @@ posix_signal_service::add_signal(
     new_reg->owner         = &impl;
     new_reg->undelivered   = 0;
 
-    // Install signal handler on first global registration
-    if (state->registration_count[signal_number] == 0)
+    // Install signal handler on first global registration, or upgrade
+    // from dont_care when concrete flags are requested.
+    bool const install_handler =
+        state->registration_count[signal_number] == 0 ||
+        ((state->registered_flags[signal_number] & signal_set::dont_care) &&
+         !(flags & signal_set::dont_care));
+    if (install_handler)
     {
         struct sigaction sa = {};
         sa.sa_handler       = posix_signal_detail::corosio_posix_signal_handler;
@@ -741,7 +762,7 @@ posix_signal_service::add_signal(
             return make_error_code(std::errc::invalid_argument);
         }
 
-        // Store the flags used for first registration
+        // Store the concrete (or initial dont_care) flags.
         state->registered_flags[signal_number] = flags;
     }
 
