@@ -71,7 +71,7 @@ class native_resolver : public resolver
             native_resolver& self,
             std::string_view host,
             std::string_view service,
-            resolve_flags flags) noexcept
+            resolve_flags flags)
             : self_(self)
             , host_(host)
             , service_(service)
@@ -100,7 +100,7 @@ class native_resolver : public resolver
         native_resolve_host_awaitable(
             native_resolver& self,
             std::string_view host,
-            resolve_flags flags) noexcept
+            resolve_flags flags)
             : self_(self)
             , host_(host)
             , flags_(flags)

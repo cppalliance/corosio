@@ -196,6 +196,25 @@ local_stream_acceptor::local_endpoint() const noexcept
     return get().local_endpoint();
 }
 
+capy::results<local_stream_socket>
+local_stream_acceptor::take_peer(
+    local_stream_acceptor& acc,
+    std::error_code ec,
+    io_object::implementation*& impl) noexcept
+{
+    if (ec || !impl)
+        return {ec, local_stream_socket()};
+
+    return {
+        ec,
+        local_stream_socket(handle(
+            acc.ctx_,
+            detail::use_backend_service<
+                detail::local_stream_service_of, detail::local_stream_service>(
+                acc.ctx_),
+            std::exchange(impl, nullptr)))};
+}
+
 void
 local_stream_acceptor::discard_peer(
     local_stream_acceptor& acc, io_object::implementation* impl) noexcept

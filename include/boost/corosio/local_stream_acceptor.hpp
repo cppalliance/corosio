@@ -128,12 +128,7 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         [[nodiscard]] capy::results<local_stream_socket>
         await_resume() const noexcept
         {
-            if (this->ec_ || !peer_impl_)
-                return {this->ec_, local_stream_socket()};
-
-            local_stream_socket peer(acc_.ctx_);
-            reset_peer_impl(peer, std::exchange(peer_impl_, nullptr));
-            return {this->ec_, std::move(peer)};
+            return take_peer(acc_, this->ec_, peer_impl_);
         }
     };
 
@@ -716,6 +711,12 @@ protected:
         if (impl)
             peer.h_.reset(impl);
     }
+
+    /// Take ownership of an accepted peer without constructing a throwaway socket.
+    static capy::results<local_stream_socket> take_peer(
+        local_stream_acceptor& acc,
+        std::error_code ec,
+        io_object::implementation*& impl) noexcept;
 
     /// Close and release a non-null accepted peer no socket took over.
     static void discard_peer(

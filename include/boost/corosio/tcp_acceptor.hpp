@@ -780,15 +780,7 @@ protected:
     static capy::results<tcp_socket> take_peer(
         tcp_acceptor& acc,
         std::error_code ec,
-        io_object::implementation*& impl) noexcept
-    {
-        if (ec || !impl)
-            return {ec, tcp_socket()};
-
-        tcp_socket peer(acc.context());
-        peer.h_.reset(std::exchange(impl, nullptr));
-        return {ec, std::move(peer)};
-    }
+        io_object::implementation*& impl) noexcept;
 
     /// Close and release a non-null accepted peer no socket took over.
     static void

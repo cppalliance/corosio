@@ -1467,6 +1467,16 @@ struct resolver_test
 #endif
 
         testDestroyWithLiveResolver();
+        testResolveAwaitablesNotNothrow();
+    }
+
+    void testResolveAwaitablesNotNothrow()
+    {
+        io_context ioc;
+        resolver r(ioc);
+        static_assert(!noexcept(r.resolve("localhost", "80")));
+        static_assert(!noexcept(r.resolve("localhost")));
+        BOOST_TEST(true);
     }
 };
 

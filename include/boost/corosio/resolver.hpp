@@ -206,7 +206,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
             resolver& r,
             std::string_view host,
             std::string_view service,
-            resolve_flags flags) noexcept
+            resolve_flags flags)
             : r_(r)
             , host_(host)
             , service_(service)
@@ -236,7 +236,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         friend resolver;
 
         resolve_host_awaitable(
-            resolver& r, std::string_view host, resolve_flags flags) noexcept
+            resolver& r, std::string_view host, resolve_flags flags)
             : r_(r)
             , host_(host)
             , flags_(flags)

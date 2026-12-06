@@ -2517,6 +2517,55 @@ struct tcp_acceptor_test
         testRelease();
         testReleaseClosedFails();
         testAssignV6Listener();
+        testMoveAcceptDirectAdopt();
+    }
+
+    void testMoveAcceptDirectAdopt()
+    {
+        io_context ioc(Backend);
+        tcp_acceptor acc(ioc, endpoint(ipv4_address::loopback(), 0));
+        auto const ep = acc.local_endpoint();
+
+        tcp_socket client(ioc);
+        bool accepted = false;
+        bool echoed   = false;
+
+        auto server_task = [&]() -> capy::task<> {
+            auto [ec, peer] = co_await acc.accept();
+            BOOST_TEST(!ec);
+            BOOST_TEST(peer.is_open());
+            accepted = !ec && peer.is_open();
+            if (accepted)
+            {
+                char buf[8]{};
+                auto [rec, rn] = co_await peer.read_some(
+                    capy::mutable_buffer(buf, sizeof(buf)));
+                BOOST_TEST(!rec);
+                BOOST_TEST_EQ(std::string_view(buf, rn), "ping");
+                echoed = !rec && std::string_view(buf, rn) == "ping";
+            }
+            peer.close();
+            acc.close();
+        };
+        auto client_task = [&]() -> capy::task<> {
+            auto [ec] = co_await client.connect(ep);
+            BOOST_TEST(!ec);
+            if (!ec)
+            {
+                auto [wec, wn] =
+                    co_await client.write_some(capy::const_buffer("ping", 4));
+                BOOST_TEST(!wec);
+                BOOST_TEST_EQ(wn, 4u);
+            }
+            client.close();
+        };
+
+        capy::run_async(ioc.get_executor())(server_task());
+        capy::run_async(ioc.get_executor())(client_task());
+        ioc.run();
+
+        BOOST_TEST(accepted);
+        BOOST_TEST(echoed);
     }
 };
 
