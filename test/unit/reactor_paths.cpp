@@ -46,6 +46,7 @@
 #include <boost/corosio/local_endpoint.hpp>
 #include <boost/corosio/local_stream_acceptor.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
+#include <boost/corosio/native/native_local_stream_acceptor.hpp>
 
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -1841,6 +1842,39 @@ struct reactor_paths_test
         // Sockets and io_context destruct here with the ops parked.
         BOOST_TEST_PASS();
     }
+
+    void testNativeLocalAcceptorWaitClosedAndMovedFrom()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        native_local_stream_acceptor<Backend> acc(ioc);
+        native_local_stream_acceptor<Backend> moved_from(ioc);
+        native_local_stream_acceptor<Backend> moved_to(std::move(moved_from));
+        std::ignore = moved_to;
+
+        std::error_code closed_rd_ec;
+        std::error_code closed_wr_ec;
+        std::error_code moved_rd_ec;
+        std::error_code moved_wr_ec;
+        bool done = false;
+
+        auto waiter = [&]() -> capy::task<> {
+            std::tie(closed_rd_ec) = co_await acc.wait(wait_type::read);
+            std::tie(closed_wr_ec) = co_await acc.wait(wait_type::write);
+            std::tie(moved_rd_ec)  = co_await moved_from.wait(wait_type::read);
+            std::tie(moved_wr_ec)  = co_await moved_from.wait(wait_type::write);
+            done                   = true;
+        };
+        capy::run_async(ex)(waiter());
+        ioc.run();
+
+        BOOST_TEST(done);
+        BOOST_TEST(closed_rd_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(closed_wr_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(moved_rd_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(moved_wr_ec == std::errc::bad_file_descriptor);
+    }
 #endif
 
     void testUnopenedSocketOpsBeforeRun()
@@ -1936,6 +1970,7 @@ struct reactor_paths_test
         testStopTokenLocalStreamRead();
         testLocalStreamWriteEAGAIN();
         testShutdownWithParkedOps();
+        testNativeLocalAcceptorWaitClosedAndMovedFrom();
 #endif
     }
 };

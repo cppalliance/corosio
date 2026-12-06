@@ -310,7 +310,10 @@ public:
     */
     [[nodiscard]] auto wait(wait_type w)
     {
-        return native_wait_awaitable(*this, w);
+        native_wait_awaitable aw(*this, w);
+        if (!is_open())
+            aw.ec_ = make_error_code(std::errc::bad_file_descriptor);
+        return aw;
     }
 };
 

@@ -462,6 +462,26 @@ reactor_acceptor<
         std::stop_token const& token,
         std::error_code* ec)
 {
+    if (this->fd_ < 0)
+    {
+        auto& op = (w == wait_type::write) ? wait_wr_
+                 : (w == wait_type::read)  ? wait_rd_
+                                           : wait_er_;
+        op.reset();
+        op.wait_event = (w == wait_type::write) ? reactor_event_write
+                      : (w == wait_type::read)  ? reactor_event_read
+                                                : reactor_event_error;
+        op.cont        = std::move(cont);
+        op.ex          = ex;
+        op.ec_out      = ec;
+        op.fd          = this->fd_;
+        op.start(token, static_cast<Derived*>(this));
+        op.object_ref_ = detail::object_ref(this);
+        op.complete(EBADF, 0);
+        svc_.post(&op);
+        return std::noop_coroutine();
+    }
+
     // Writability carries no meaning for a listening socket; some
     // backends could only lie about it and others could never report
     // it, so the wait fails the same way everywhere instead.
