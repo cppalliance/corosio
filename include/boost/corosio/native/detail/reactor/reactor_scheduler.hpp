@@ -1113,7 +1113,7 @@ reactor_scheduler::do_one(lock_type& lock, long timeout_us, context_type& ctx)
             settle_retired(lock);
             // A bounded call blocks at most once, then finishes as a poll
             // does, running what its pass queued.
-            if (timeout_us > 0)
+            if (!more_handlers && timeout_us > 0)
                 timeout_us = 0;
             // A poll ends once a pass leaves nothing queued; going round
             // again would only repeat the pass. A peer that found the

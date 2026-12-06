@@ -461,8 +461,7 @@ kqueue_scheduler::calculate_timeout(long requested_timeout_us) const
         return 0;
 
     auto timer_timeout_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(nearest - now)
-            .count();
+        std::chrono::ceil<std::chrono::microseconds>(nearest - now).count();
 
     constexpr auto long_max =
         static_cast<long long>((std::numeric_limits<long>::max)());

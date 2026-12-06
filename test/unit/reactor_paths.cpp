@@ -48,6 +48,7 @@
 #include <boost/corosio/local_stream_acceptor.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
 #include <boost/corosio/native/native_local_stream_acceptor.hpp>
+#include <boost/corosio/native/detail/reactor/reactor_scheduler.hpp>
 
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -2025,6 +2026,74 @@ struct reactor_paths_test
         BOOST_TEST(wait_ec);
         BOOST_TEST(wait_ec != capy::cond::canceled);
     }
+
+    void testSubMicrosecondTimerAndWaitOneBudget()
+    {
+        // Sub-microsecond timer must complete cleanly via wait_one().
+        {
+            io_context ioc(Backend);
+            auto ex     = ioc.get_executor();
+            auto& sched = detail::get_scheduler(ioc);
+
+            bool fired = false;
+            auto t     = [&]() -> capy::task<> {
+                std::ignore =
+                    co_await corosio::delay(std::chrono::nanoseconds(500));
+                fired = true;
+            };
+            capy::run_async(ex)(t());
+            BOOST_TEST_EQ(ioc.run_one(), 1u);
+            if (!fired)
+                BOOST_TEST_EQ(sched.wait_one(500'000), 1u);
+            BOOST_TEST(fired);
+        }
+
+        // A non-blocking reactor pass (more_handlers == true) must not
+        // zero wait_one()'s timeout_us before it ever blocks.
+        {
+            io_context ioc(Backend);
+            auto ex     = ioc.get_executor();
+            auto& sched = static_cast<detail::reactor_scheduler&>(
+                detail::get_scheduler(ioc));
+
+            bool fired = false;
+            auto t     = [&]() -> capy::task<> {
+                std::ignore =
+                    co_await corosio::delay(std::chrono::milliseconds(30));
+                fired = true;
+            };
+            capy::run_async(ex)(t());
+            BOOST_TEST_EQ(ioc.poll(), 1u);
+
+            struct comp_op final : detail::scheduler_op
+            {
+                detail::reactor_scheduler* s;
+                comp_op* next_to_post = nullptr;
+                void operator()() override
+                {
+                    if (next_to_post)
+                        s->post(next_to_post);
+                    s->compensating_work_started();
+                }
+                void destroy() override {}
+            };
+
+            comp_op c2;
+            c2.s = &sched;
+            comp_op c1;
+            c1.s            = &sched;
+            c1.next_to_post = &c2;
+
+            // Queue is [task_op_, c1]. task_op_ defers once, c1 runs
+            // and posts c2 behind task_op_, then task_op_ runs with
+            // more_handlers == true (non-blocking), then c2 runs and
+            // loops. wait_one() must still have its timeout to wait for
+            // the 30ms timer.
+            sched.post(&c1);
+            BOOST_TEST_EQ(sched.wait_one(500'000), 1u);
+            BOOST_TEST(fired);
+        }
+    }
 #endif
 
     void testUnopenedSocketOpsBeforeRun()
@@ -2124,6 +2193,7 @@ struct reactor_paths_test
         testLargeTimeoutClamping();
         testRunOneIgnoresZeroHandlerWakeup();
         testWaitErrorPeerResetWakesPromptly();
+        testSubMicrosecondTimerAndWaitOneBudget();
 #endif
     }
 };
