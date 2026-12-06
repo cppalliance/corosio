@@ -110,23 +110,34 @@ public:
 
     HANDLE native_handle() const noexcept
     {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
         return handle_;
     }
 
     bool is_open() const noexcept
     {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
         return handle_ != INVALID_HANDLE_VALUE;
     }
 
     /// Close the handle; pending ops complete with ERROR_OPERATION_ABORTED.
     void close_handle() noexcept
     {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
         if (handle_ != INVALID_HANDLE_VALUE)
         {
             ::CancelIoEx(handle_, nullptr);
             ::CloseHandle(handle_);
             handle_ = INVALID_HANDLE_VALUE;
         }
+    }
+
+    /// Cancel an overlapped operation (or all if @p op is null) under handle_mutex_.
+    void cancel_op(OVERLAPPED* op) noexcept
+    {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
+        if (handle_ != INVALID_HANDLE_VALUE)
+            ::CancelIoEx(handle_, op);
     }
 
 protected:
@@ -162,6 +173,7 @@ protected:
     */
     capy::results<HANDLE> detach_or_error(bool idle) noexcept
     {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
         if (!idle)
             return {
                 std::make_error_code(std::errc::device_or_resource_busy),
@@ -235,6 +247,7 @@ protected:
 
     win_scheduler& sched_;
     io_object::implementation& io_;
+    mutable win_mutex handle_mutex_;
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 };
 
@@ -248,8 +261,8 @@ handle_io_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<handle_io_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
-    if (op->owner && op->owner->is_open())
-        ::CancelIoEx(op->owner->native_handle(), op);
+    if (op->owner)
+        op->owner->cancel_op(op);
 }
 
 /** One read and one write in flight: stream_file, win_stream_handle. */
@@ -293,8 +306,7 @@ public:
 
     void cancel() noexcept
     {
-        if (handle_ != INVALID_HANDLE_VALUE)
-            ::CancelIoEx(handle_, nullptr);
+        cancel_op(nullptr);
         rd_.request_cancel();
         wr_.request_cancel();
     }
@@ -453,8 +465,7 @@ public:
 
     void cancel() noexcept
     {
-        if (handle_ != INVALID_HANDLE_VALUE)
-            ::CancelIoEx(handle_, nullptr);
+        cancel_op(nullptr);
         request_cancel_all();
     }
 
