@@ -1538,6 +1538,26 @@ struct signal_set_test
         BOOST_TEST_EQ(received_signal, SIGINT);
     }
 
+    void testDontCareUpgradesToConcreteFlags()
+    {
+        io_context ioc(Backend);
+        signal_set s1(ioc);
+        signal_set s2(ioc);
+        signal_set s3(ioc);
+
+        BOOST_TEST(!s1.add(SIGUSR1, signal_set::dont_care));
+        BOOST_TEST(!s2.add(SIGUSR1, signal_set::restart));
+
+        // SA_RESTART must now be active on the installed sigaction.
+        struct sigaction current = {};
+        BOOST_TEST_EQ(::sigaction(SIGUSR1, nullptr, &current), 0);
+        BOOST_TEST((current.sa_flags & SA_RESTART) != 0);
+
+        // A third set requesting incompatible concrete flags must fail.
+        auto ec = s3.add(SIGUSR1, signal_set::none);
+        BOOST_TEST(ec == std::errc::invalid_argument);
+    }
+
 #else // !BOOST_COROSIO_POSIX
     // Signal flags tests (Windows only)
 
@@ -2045,6 +2065,7 @@ struct signal_set_test
         testMultipleSetsIncompatibleFlags();
         testMultipleSetsWithDontCare();
         testWaitWithFlagsWorks();
+        testDontCareUpgradesToConcreteFlags();
 #else
         // Signal flags tests (Windows only)
         testFlagsNotSupportedOnWindows();
