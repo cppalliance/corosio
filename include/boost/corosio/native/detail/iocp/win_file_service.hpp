@@ -31,6 +31,7 @@
 #include <boost/capy/buffers.hpp>
 
 #include <filesystem>
+#include <limits>
 
 namespace boost::corosio::detail {
 
@@ -157,25 +158,40 @@ win_stream_file_internal::seek(
     std::int64_t offset, file_base::seek_basis origin) noexcept
 {
     // We manage offset_ ourselves (same as POSIX impl).
-    std::int64_t new_pos;
+    std::int64_t base;
 
     if (origin == file_base::seek_set)
     {
-        new_pos = offset;
+        base = 0;
     }
     else if (origin == file_base::seek_cur)
     {
-        new_pos = static_cast<std::int64_t>(
-                      offset_.load(std::memory_order_acquire)) +
-            offset;
+        auto cur = offset_.load(std::memory_order_acquire);
+        if (cur > static_cast<std::uint64_t>(
+                      (std::numeric_limits<std::int64_t>::max)()))
+            return {std::make_error_code(std::errc::value_too_large), 0};
+        base = static_cast<std::int64_t>(cur);
     }
-    else // seek_end
+    else if (origin == file_base::seek_end)
     {
         LARGE_INTEGER li;
         if (!::GetFileSizeEx(handle_, &li))
             return {make_err(::GetLastError()), 0};
-        new_pos = li.QuadPart + offset;
+        if (li.QuadPart < 0)
+            return {std::make_error_code(std::errc::value_too_large), 0};
+        base = li.QuadPart;
     }
+    else
+    {
+        return {std::make_error_code(std::errc::invalid_argument), 0};
+    }
+
+    if (offset > 0 &&
+        base > (std::numeric_limits<std::int64_t>::max)() - offset)
+        return {std::make_error_code(std::errc::value_too_large), 0};
+
+    // base >= 0, so base + offset cannot underflow INT64_MIN.
+    std::int64_t new_pos = base + offset;
 
     if (new_pos < 0)
         return {make_err(ERROR_NEGATIVE_SEEK), 0};

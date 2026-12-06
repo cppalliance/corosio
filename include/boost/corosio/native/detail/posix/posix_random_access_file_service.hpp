@@ -170,7 +170,7 @@ posix_random_access_file::read_some_at(
     {
         *ec        = make_error_code(std::errc::bad_file_descriptor);
         *bytes_out = 0;
-        return cont.release_handle();
+        return dispatch_coro(ex, std::move(cont));
     }
 
     capy::mutable_buffer bufs[max_buffers];
@@ -180,7 +180,7 @@ posix_random_access_file::read_some_at(
     {
         *ec        = {};
         *bytes_out = 0;
-        return cont.release_handle();
+        return dispatch_coro(ex, std::move(cont));
     }
 
     auto* op    = acquire_op();
@@ -220,11 +220,11 @@ posix_random_access_file::read_some_at(
         // than through a completion the scheduler has to carry back.
         // The op never reached the queue: it unlinks, unwinds the
         // work count and recycles, and the coroutine resumes below.
-        auto h = op->cont.release_handle();
+        auto c = std::move(op->cont);
         op->discard();
         *ec        = pec;
         *bytes_out = 0;
-        return h;
+        return dispatch_coro(ex, std::move(c));
     }
     return std::noop_coroutine();
 }
@@ -244,7 +244,7 @@ posix_random_access_file::write_some_at(
     {
         *ec        = make_error_code(std::errc::bad_file_descriptor);
         *bytes_out = 0;
-        return cont.release_handle();
+        return dispatch_coro(ex, std::move(cont));
     }
 
     capy::mutable_buffer bufs[max_buffers];
@@ -254,7 +254,7 @@ posix_random_access_file::write_some_at(
     {
         *ec        = {};
         *bytes_out = 0;
-        return cont.release_handle();
+        return dispatch_coro(ex, std::move(cont));
     }
 
     auto* op    = acquire_op();
@@ -294,11 +294,11 @@ posix_random_access_file::write_some_at(
         // than through a completion the scheduler has to carry back.
         // The op never reached the queue: it unlinks, unwinds the
         // work count and recycles, and the coroutine resumes below.
-        auto h = op->cont.release_handle();
+        auto c = std::move(op->cont);
         op->discard();
         *ec        = pec;
         *bytes_out = 0;
-        return h;
+        return dispatch_coro(ex, std::move(c));
     }
     return std::noop_coroutine();
 }

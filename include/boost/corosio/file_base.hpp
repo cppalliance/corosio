@@ -52,7 +52,7 @@ struct file_base
     };
 
     /** Origin for seek operations. */
-    enum seek_basis
+    enum seek_basis : int
     {
         /// Seek relative to the beginning of the file.
         seek_set,

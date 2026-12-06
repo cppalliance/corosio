@@ -289,6 +289,8 @@ posix_stream_file::open_file(
     if ((mode & file_base::sync_all_on_write) != file_base::flags(0))
         oflags |= O_SYNC;
 
+    oflags |= O_CLOEXEC;
+
     int fd = ::open(path.c_str(), oflags | large_file_open_flag, 0666);
     if (fd < 0)
         return make_err(errno);
@@ -397,23 +399,42 @@ posix_stream_file::seek(
 {
     // We track offset_ ourselves (not the kernel fd offset)
     // because preadv/pwritev use explicit offsets.
-    std::int64_t new_pos;
+    std::int64_t base;
 
     if (origin == file_base::seek_set)
     {
-        new_pos = offset;
+        base = 0;
     }
     else if (origin == file_base::seek_cur)
     {
-        new_pos = static_cast<std::int64_t>(offset_) + offset;
+        if (offset_ > static_cast<std::uint64_t>(
+                          (std::numeric_limits<std::int64_t>::max)()))
+            return {make_err(EOVERFLOW), 0};
+        base = static_cast<std::int64_t>(offset_);
     }
-    else
+    else if (origin == file_base::seek_end)
     {
         file_stat_t st;
         if (file_fstat(fd_, &st) < 0)
             return {make_err(errno), 0};
-        new_pos = st.st_size + offset;
+        if (st.st_size < 0 ||
+            static_cast<std::uint64_t>(st.st_size) >
+                static_cast<std::uint64_t>(
+                    (std::numeric_limits<std::int64_t>::max)()))
+            return {make_err(EOVERFLOW), 0};
+        base = static_cast<std::int64_t>(st.st_size);
     }
+    else
+    {
+        return {make_err(EINVAL), 0};
+    }
+
+    if (offset > 0 &&
+        base > (std::numeric_limits<std::int64_t>::max)() - offset)
+        return {make_err(EOVERFLOW), 0};
+
+    // base >= 0, so base + offset cannot underflow INT64_MIN.
+    std::int64_t new_pos = base + offset;
 
     if (new_pos < 0)
         return {make_err(EINVAL), 0};

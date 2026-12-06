@@ -1042,6 +1042,157 @@ struct random_access_file_test
         pool.join();
     }
 
+    // Executor that forwards to io_context's executor while counting dispatches.
+    struct counting_executor
+    {
+        io_context::executor_type inner_;
+        int* dispatches_;
+
+        bool operator==(counting_executor const& o) const noexcept
+        {
+            return inner_ == o.inner_ && dispatches_ == o.dispatches_;
+        }
+
+        io_context& context() const noexcept
+        {
+            return inner_.context();
+        }
+
+        void on_work_started() const noexcept
+        {
+            inner_.on_work_started();
+        }
+
+        void on_work_finished() const noexcept
+        {
+            inner_.on_work_finished();
+        }
+
+        std::coroutine_handle<> dispatch(capy::coro_chain&& c) const
+        {
+            ++(*dispatches_);
+            return inner_.dispatch(std::move(c));
+        }
+
+        void post(capy::coro_chain&& c) const
+        {
+            inner_.post(std::move(c));
+        }
+    };
+
+    void testEarlyReturnDispatchesThroughExecutor()
+    {
+        temp_file tmp("raf_early_ex_", "hello");
+        io_context ioc(Backend);
+        int dispatches = 0;
+        counting_executor ex{ioc.get_executor(), &dispatches};
+
+        random_access_file open_f(ioc);
+        BOOST_TEST(!open_f.open(tmp.path, file_base::read_write));
+
+        bool done = false;
+        auto task = [&]() -> capy::task<> {
+            char buf[8] = {};
+
+            // Closed fd (close after creating awaitable so it reaches impl): read_some_at
+            {
+                random_access_file f(ioc);
+                BOOST_TEST(!f.open(tmp.path, file_base::read_write));
+                auto aw = f.read_some_at(
+                    0, capy::mutable_buffer(buf, sizeof(buf)));
+                f.close();
+                int before   = dispatches;
+                auto [ec, n] = co_await std::move(aw);
+                BOOST_TEST(ec == std::errc::bad_file_descriptor);
+                BOOST_TEST_EQ(n, 0u);
+                BOOST_TEST(dispatches > before);
+            }
+
+            // Closed fd (close after creating awaitable so it reaches impl): write_some_at
+            {
+                random_access_file f(ioc);
+                BOOST_TEST(!f.open(tmp.path, file_base::read_write));
+                auto aw = f.write_some_at(0, capy::const_buffer("x", 1));
+                f.close();
+                int before   = dispatches;
+                auto [ec, n] = co_await std::move(aw);
+                BOOST_TEST(ec == std::errc::bad_file_descriptor);
+                BOOST_TEST_EQ(n, 0u);
+                BOOST_TEST(dispatches > before);
+            }
+
+            // Empty buffer: read_some_at
+            {
+                int before   = dispatches;
+                auto [ec, n] = co_await open_f.read_some_at(
+                    0, capy::mutable_buffer(buf, 0));
+                BOOST_TEST(!ec);
+                BOOST_TEST_EQ(n, 0u);
+                BOOST_TEST(dispatches > before);
+            }
+
+            // Empty buffer: write_some_at
+            {
+                int before   = dispatches;
+                auto [ec, n] = co_await open_f.write_some_at(
+                    0, capy::const_buffer(buf, 0));
+                BOOST_TEST(!ec);
+                BOOST_TEST_EQ(n, 0u);
+                BOOST_TEST(dispatches > before);
+            }
+
+#if BOOST_COROSIO_POSIX
+            // Pool shutdown refusal: read_some_at and write_some_at
+            bool is_uring = false;
+#if BOOST_COROSIO_HAS_URING
+            if constexpr (
+                std::is_same_v<std::remove_const_t<decltype(Backend)>, uring_t>)
+                is_uring = true;
+#endif
+            if (!is_uring)
+            {
+                ioc.use_service<detail::thread_pool>().shutdown();
+
+                {
+                    int before   = dispatches;
+                    auto [ec, n] = co_await open_f.read_some_at(
+                        0, capy::mutable_buffer(buf, sizeof(buf)));
+                    BOOST_TEST(ec == capy::cond::canceled);
+                    BOOST_TEST_EQ(n, 0u);
+                    BOOST_TEST(dispatches > before);
+                }
+                {
+                    int before   = dispatches;
+                    auto [ec, n] = co_await open_f.write_some_at(
+                        0, capy::const_buffer("x", 1));
+                    BOOST_TEST(ec == capy::cond::canceled);
+                    BOOST_TEST_EQ(n, 0u);
+                    BOOST_TEST(dispatches > before);
+                }
+            }
+#endif
+            done = true;
+        };
+
+        capy::run_async(ex)(task());
+        ioc.run();
+        BOOST_TEST(done);
+    }
+
+#if BOOST_COROSIO_POSIX
+    void testOpenSetsCloexec()
+    {
+        temp_file tmp("raf_cloexec_", "data");
+        io_context ioc(Backend);
+        random_access_file f(ioc);
+
+        BOOST_TEST(!f.open(tmp.path, file_base::read_only));
+        int flags = ::fcntl(f.native_handle(), F_GETFD);
+        BOOST_TEST(flags >= 0);
+        BOOST_TEST((flags & FD_CLOEXEC) != 0);
+    }
+#endif
+
 #if BOOST_COROSIO_POSIX
     // Adopting a descriptor is refused in the unsafe tier for the
     // same reason opening is, and the caller keeps the descriptor.
@@ -1074,6 +1225,10 @@ struct random_access_file_test
 #endif
         testAssignOnOpenIsAlreadyOpen();
         testResumesOnAwaitingExecutor();
+        testEarlyReturnDispatchesThroughExecutor();
+#if BOOST_COROSIO_POSIX
+        testOpenSetsCloexec();
+#endif
         testConstruction();
         testConstructionFromExecutor();
         testMoveConstruct();

@@ -272,6 +272,8 @@ posix_random_access_file::open_file(
         oflags |= O_SYNC;
     // Note: no O_APPEND for random access files
 
+    oflags |= O_CLOEXEC;
+
     int fd = ::open(path.c_str(), oflags | large_file_open_flag, 0666);
     if (fd < 0)
         return make_err(errno);

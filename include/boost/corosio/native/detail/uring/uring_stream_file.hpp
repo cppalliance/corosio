@@ -202,11 +202,15 @@ public:
     capy::results<std::uint64_t>
     seek(std::int64_t offset, file_base::seek_basis origin) noexcept override
     {
-        int whence = SEEK_SET;
-        if (origin == file_base::seek_cur)
+        int whence;
+        if (origin == file_base::seek_set)
+            whence = SEEK_SET;
+        else if (origin == file_base::seek_cur)
             whence = SEEK_CUR;
         else if (origin == file_base::seek_end)
             whence = SEEK_END;
+        else
+            return {make_err(EINVAL), 0};
 
         file_off_t r = file_lseek(fd_, static_cast<file_off_t>(offset), whence);
         if (r == static_cast<file_off_t>(-1))
