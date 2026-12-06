@@ -133,6 +133,7 @@ class win_local_stream_socket final
     local_stream_wait_op wt_;
     mutable win_mutex socket_mutex_;
     SOCKET socket_ = INVALID_SOCKET;
+    bool bound_    = false;
     corosio::local_endpoint local_endpoint_;
     corosio::local_endpoint remote_endpoint_;
 

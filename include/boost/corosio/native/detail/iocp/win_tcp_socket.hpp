@@ -147,6 +147,7 @@ class win_tcp_socket final
     mutable win_mutex socket_mutex_;
     SOCKET socket_ = INVALID_SOCKET;
     int family_    = AF_UNSPEC;
+    bool bound_    = false;
     endpoint local_endpoint_;
     endpoint remote_endpoint_;
 

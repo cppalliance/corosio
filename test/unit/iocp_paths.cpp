@@ -934,12 +934,123 @@ struct iocp_paths_test
         BOOST_TEST_EQ(sig2, SIGINT);
     }
 
+    // A dual-stack IPv6 UDP socket must be able to connect() to an IPv4
+    // endpoint via IPv4-mapped IPv6 sockaddr conversion.
+    void testDualStackUdpConnect()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        udp_socket u1(ioc), u2(ioc);
+        BOOST_TEST(!u1.open(family::v6));
+        BOOST_TEST(!u1.set_option(socket_option::v6_only(false)));
+        BOOST_TEST(!u2.open(family::v4));
+        BOOST_TEST(!u2.bind(endpoint(ipv4_address::loopback(), 0)));
+
+        std::error_code cec;
+        capy::run_async(ex)([&]() -> capy::task<> {
+            auto [ec] = co_await u1.connect(u2.local_endpoint());
+            cec       = ec;
+        }());
+        ioc.run();
+
+        BOOST_TEST(!cec);
+    }
+
+    // Retrying connect() on the same socket after a failed ConnectEx must
+    // not call bind() a second time and fail with WSAEINVAL.
+    void testConnectRetryAfterRefused()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        // TCP retry
+        {
+            std::uint16_t closed_port = 0;
+            {
+                tcp_acceptor probe(ioc);
+                BOOST_TEST(!probe.open(family::v4));
+                BOOST_TEST(!probe.bind(endpoint(ipv4_address::loopback(), 0)));
+                closed_port = probe.local_endpoint().port();
+            }
+
+            tcp_acceptor acc(ioc);
+            BOOST_TEST(!acc.open(family::v4));
+            BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+            BOOST_TEST(!acc.listen());
+
+            tcp_socket client(ioc), peer(ioc);
+            BOOST_TEST(!client.open(family::v4));
+
+            std::error_code ec1, ec2, aec;
+            capy::run_async(ex)([&]() -> capy::task<> {
+                auto [e1] = co_await client.connect(
+                    endpoint(ipv4_address::loopback(), closed_port));
+                ec1 = e1;
+                auto [e2] = co_await client.connect(acc.local_endpoint());
+                ec2 = e2;
+                if (e2)
+                    acc.close();
+            }());
+            capy::run_async(ex)([&]() -> capy::task<> {
+                auto [e] = co_await acc.accept(peer);
+                aec      = e;
+            }());
+            ioc.run();
+            ioc.restart();
+
+            BOOST_TEST(!!ec1);
+            BOOST_TEST(ec1 != std::errc::invalid_argument);
+            BOOST_TEST(!ec2);
+            BOOST_TEST(!aec);
+        }
+
+        // Local stream retry
+        {
+            test::temp_socket_dir dead_tmp;
+            test::temp_socket_dir live_tmp;
+
+            local_stream_acceptor acc(ioc);
+            BOOST_TEST(!acc.open());
+            BOOST_TEST(
+                !acc.bind(test::must(make_local_endpoint(live_tmp.path()))));
+            BOOST_TEST(!acc.listen());
+
+            local_stream_socket client(ioc), peer(ioc);
+            BOOST_TEST(!client.open());
+
+            std::error_code ec1, ec2, aec;
+            capy::run_async(ex)([&]() -> capy::task<> {
+                auto [e1] = co_await client.connect(
+                    test::must(make_local_endpoint(dead_tmp.path())));
+                ec1 = e1;
+                auto [e2] = co_await client.connect(
+                    test::must(make_local_endpoint(live_tmp.path())));
+                ec2 = e2;
+                if (e2)
+                    acc.close();
+            }());
+            capy::run_async(ex)([&]() -> capy::task<> {
+                auto [e] = co_await acc.accept(peer);
+                aec      = e;
+            }());
+            ioc.run();
+
+            BOOST_TEST(!!ec1);
+            BOOST_TEST(ec1 != std::errc::invalid_argument);
+            BOOST_TEST(!ec2);
+            BOOST_TEST(!aec);
+        }
+    }
+
     void run()
     {
         testConcurrentWsaInit();
         testAcceptStopRaceAfterReopen();
         testSocketCloseStopConnectRace();
         testSignalCancelNotSticky();
+        testDualStackUdpConnect();
+        testConnectRetryAfterRefused();
         testStopCancelsLocalStreamOps();
         testStopCancelsAcceptorWaits();
         testAssignValidation();

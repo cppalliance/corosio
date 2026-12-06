@@ -581,7 +581,7 @@ win_udp_socket::connect(
     svc_.work_started();
 
     sockaddr_storage storage{};
-    socklen_t addrlen = detail::to_sockaddr(ep, storage);
+    socklen_t addrlen = detail::to_sockaddr(ep, family_, storage);
     int result        = ::WSAConnect(
         socket_, reinterpret_cast<sockaddr*>(&storage),
         static_cast<int>(addrlen), nullptr, nullptr, nullptr, nullptr);
