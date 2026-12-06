@@ -160,8 +160,9 @@ ipv6_address::print_impl(char* dest) const noexcept
     };
 
     auto const dest0 = dest;
-    // find longest run of zeroes
-    std::size_t best_len = 0;
+    // find longest run of zeroes (RFC 5952: require at least two 16-bit
+    // zero fields, i.e. > 2 bytes, before compressing to "::")
+    std::size_t best_len = 2;
     int best_pos         = -1;
     auto it              = addr_.data();
     auto const v4        = is_v4_mapped();
