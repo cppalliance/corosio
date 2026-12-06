@@ -24,10 +24,12 @@
 #include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 
 #include <coroutine>
+#include <mutex>
 
 #include <mswsock.h>
 
@@ -142,6 +144,7 @@ class win_tcp_socket final
     read_op rd_;
     write_op wr_;
     wait_op wt_;
+    mutable win_mutex socket_mutex_;
     SOCKET socket_ = INVALID_SOCKET;
     int family_    = AF_UNSPEC;
     endpoint local_endpoint_;
