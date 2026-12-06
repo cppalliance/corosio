@@ -20,6 +20,13 @@
 
 namespace boost::corosio {
 
+// IOCP handle buffer notes (for future maintainers):
+// - Win32 ReadFile and WriteFile accept a single contiguous (lpBuffer, nBytes)
+//   pair rather than a scatter/gather array. win_handle_base::start_io
+//   therefore unrolls at most 1 non-empty buffer from buffer_param on the
+//   stack and passes it directly to ReadFile/WriteFile without storing
+//   redundant buffer pointer/length fields inside handle_io_op.
+
 win_stream_handle::~win_stream_handle()
 {
     close();

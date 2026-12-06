@@ -26,6 +26,12 @@ namespace boost::corosio {
 
 namespace {
 
+// IOCP socket layout & buffer notes (for future maintainers):
+// - Winsock2 WSARecv and WSASend consume the LPWSABUF descriptor array and
+//   lpFlags synchronously during the system call (only the user data buffers
+//   themselves must remain valid until I/O completion). Keeping WSABUF[16] on
+//   the stack of read_some/write_some instead of embedding it inside read_op,
+//   write_op, and wait_op shrinks every win_tcp_socket by 552 bytes.
 #if BOOST_COROSIO_HAS_IOCP
 using tcp_service_key = detail::win_tcp_service;
 #else

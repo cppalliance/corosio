@@ -590,30 +590,32 @@ win_tcp_socket::read_some(
         return std::noop_coroutine();
     }
 
-    // Prepare buffers
+    // Prepare buffers on the stack: WSARecv consumes LPWSABUF and lpFlags
+    // synchronously during the call, not at I/O completion.
     capy::mutable_buffer bufs[read_op::max_buffers];
-    op.wsabuf_count =
+    DWORD const wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, read_op::max_buffers));
 
     // Handle empty buffer: complete with 0 bytes
-    if (op.wsabuf_count == 0)
+    if (wsabuf_count == 0)
     {
         op.empty_buffer = true;
         svc_.on_completion(&op, 0, 0);
         return std::noop_coroutine();
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[read_op::max_buffers];
+    for (DWORD i = 0; i < wsabuf_count; ++i)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(
+        wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+        wsabufs[i].len = static_cast<ULONG>(
             (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
     }
 
-    op.flags = 0;
+    DWORD flags = 0;
 
     int result = ::WSARecv(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, &op.flags, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, &flags, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -665,27 +667,29 @@ win_tcp_socket::write_some(
         return std::noop_coroutine();
     }
 
-    // Prepare buffers
+    // Prepare buffers on the stack: WSASend consumes LPWSABUF
+    // synchronously during the call, not at I/O completion.
     capy::mutable_buffer bufs[write_op::max_buffers];
-    op.wsabuf_count =
+    DWORD const wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, write_op::max_buffers));
 
     // Handle empty buffer: complete immediately with 0 bytes
-    if (op.wsabuf_count == 0)
+    if (wsabuf_count == 0)
     {
         svc_.on_completion(&op, 0, 0);
         return std::noop_coroutine();
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[write_op::max_buffers];
+    for (DWORD i = 0; i < wsabuf_count; ++i)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(
+        wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+        wsabufs[i].len = static_cast<ULONG>(
             (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
     }
 
     int result = ::WSASend(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, 0, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, 0, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -743,11 +747,11 @@ win_tcp_socket::wait(
         // available without consuming any bytes from the stream. This
         // is the documented Winsock pattern for "is the socket
         // readable" notifications.
-        op.wsabuf = WSABUF{0, nullptr};
-        op.flags  = 0;
+        WSABUF wsabuf{0, nullptr};
+        DWORD flags = 0;
 
         int result =
-            ::WSARecv(socket_, &op.wsabuf, 1, nullptr, &op.flags, &op, nullptr);
+            ::WSARecv(socket_, &wsabuf, 1, nullptr, &flags, &op, nullptr);
 
         if (result == SOCKET_ERROR)
         {

@@ -114,7 +114,8 @@ struct coro_op : scheduler_op
     void start(std::stop_token const& token)
     {
         cancelled.store(false, std::memory_order_relaxed);
-        stop_cb.reset();
+        if (stop_cb)
+            stop_cb.reset();
         if (token.stop_possible())
             stop_cb.emplace(token, canceller{this});
     }

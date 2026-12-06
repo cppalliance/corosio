@@ -82,8 +82,6 @@ class win_handle_base;
 /// An overlapped read or write on an adopted handle.
 struct handle_io_op : overlapped_op
 {
-    void* buf              = nullptr;
-    DWORD buf_len          = 0;
     win_handle_base* owner = nullptr;
 
     explicit handle_io_op(func_type f) noexcept;
@@ -195,8 +193,6 @@ protected:
     void start_io(
         handle_io_op& op, std::uint64_t offset, buffer_param param) noexcept
     {
-        static constexpr std::size_t max_buffers = 16;
-
         // Closed-object contract: bad_file_descriptor without the kernel.
         if (handle_ == INVALID_HANDLE_VALUE)
         {
@@ -204,8 +200,10 @@ protected:
             return;
         }
 
-        capy::mutable_buffer bufs[max_buffers];
-        auto const count = param.copy_to(bufs, max_buffers);
+        // ReadFile/WriteFile take a single contiguous buffer; unroll at
+        // most 1 non-empty buffer descriptor rather than a 16-element array.
+        capy::mutable_buffer buf;
+        auto const count = param.copy_to(&buf, 1);
         if (count == 0)
         {
             op.empty_buffer = true;
@@ -213,16 +211,15 @@ protected:
             return;
         }
 
-        // ReadFile/WriteFile take one contiguous buffer.
-        op.buf     = bufs[0].data();
-        op.buf_len = static_cast<DWORD>(
-            (std::min)(bufs[0].size(), std::size_t(0x7fffffff)));
+        void* const ptr = buf.data();
+        DWORD const len = static_cast<DWORD>(
+            (std::min)(buf.size(), std::size_t(0x7fffffff)));
         op.Offset     = static_cast<DWORD>(offset & 0xFFFFFFFF);
         op.OffsetHigh = static_cast<DWORD>(offset >> 32);
 
         BOOL const ok = op.is_read
-            ? ::ReadFile(handle_, op.buf, op.buf_len, nullptr, &op)
-            : ::WriteFile(handle_, op.buf, op.buf_len, nullptr, &op);
+            ? ::ReadFile(handle_, ptr, len, nullptr, &op)
+            : ::WriteFile(handle_, ptr, len, nullptr, &op);
         DWORD const err = ok ? 0 : ::GetLastError();
 
         // ERROR_MORE_DATA completed a partial message and still queues

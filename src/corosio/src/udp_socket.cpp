@@ -19,6 +19,13 @@
 
 namespace boost::corosio {
 
+// IOCP datagram buffer & address lifetime notes (for future maintainers):
+// - WSASendTo, WSARecvFrom, WSASend, and WSARecv consume the LPWSABUF array,
+//   lpFlags, and WSASendTo's destination sockaddr synchronously during the
+//   initiating call, so those structures live on the stack (saving 1,184 bytes
+//   per win_udp_socket). Only WSARecvFrom's lpFrom and lpFromlen are written
+//   asynchronously upon completion and must remain embedded in recv_from_op.
+
 udp_socket::~udp_socket()
 {
     close();

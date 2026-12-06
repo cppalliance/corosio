@@ -56,9 +56,6 @@ struct local_stream_connect_op : overlapped_op
 struct local_stream_read_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
-    DWORD flags        = 0;
     win_local_stream_socket& internal;
 
     static void do_complete(
@@ -75,8 +72,6 @@ struct local_stream_read_op : overlapped_op
 struct local_stream_write_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
     win_local_stream_socket& internal;
 
     static void do_complete(
@@ -92,8 +87,6 @@ struct local_stream_write_op : overlapped_op
 /** Readiness-wait operation state for local stream sockets. */
 struct local_stream_wait_op : overlapped_op
 {
-    WSABUF wsabuf{};
-    DWORD flags = 0;
     wait_type w = wait_type::read;
     win_local_stream_socket& internal;
 

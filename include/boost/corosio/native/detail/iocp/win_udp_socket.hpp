@@ -34,14 +34,10 @@ namespace boost::corosio::detail {
 class win_udp_service;
 class win_udp_socket;
 
-/** Send-to operation state with buffer and destination address. */
+/** Send-to operation state. */
 struct send_to_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
-    sockaddr_storage dest_storage{};
-    int dest_len = 0;
     win_udp_socket& internal;
 
     static void do_complete(
@@ -54,13 +50,10 @@ struct send_to_op : overlapped_op
     explicit send_to_op(win_udp_socket& internal_) noexcept;
 };
 
-/** Recv-from operation state with buffer and source address capture. */
+/** Recv-from operation state with source address capture. */
 struct recv_from_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
-    DWORD flags        = 0;
     sockaddr_storage source_storage{};
     INT source_len       = sizeof(sockaddr_storage);
     endpoint* source_out = nullptr;
@@ -96,8 +89,6 @@ struct udp_connect_op : overlapped_op
 struct udp_send_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
     win_udp_socket& internal;
 
     static void do_complete(
@@ -114,9 +105,6 @@ struct udp_send_op : overlapped_op
 struct udp_recv_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
-    DWORD flags        = 0;
     win_udp_socket& internal;
 
     static void do_complete(

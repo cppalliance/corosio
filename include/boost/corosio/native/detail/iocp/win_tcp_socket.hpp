@@ -54,13 +54,10 @@ struct connect_op : overlapped_op
     explicit connect_op(win_tcp_socket& internal_) noexcept;
 };
 
-/** Read operation state with buffer descriptors. */
+/** Read operation state. */
 struct read_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
-    DWORD flags        = 0;
     win_tcp_socket& internal;
 
     static void do_complete(
@@ -73,12 +70,10 @@ struct read_op : overlapped_op
     explicit read_op(win_tcp_socket& internal_) noexcept;
 };
 
-/** Write operation state with buffer descriptors. */
+/** Write operation state. */
 struct write_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
     win_tcp_socket& internal;
 
     static void do_complete(
@@ -102,8 +97,6 @@ struct write_op : overlapped_op
 */
 struct wait_op : overlapped_op
 {
-    WSABUF wsabuf{};
-    DWORD flags = 0;
     wait_type w = wait_type::read;
     win_tcp_socket& internal;
 

@@ -481,27 +481,28 @@ win_local_stream_socket::read_some(
     }
 
     capy::mutable_buffer bufs[local_stream_read_op::max_buffers];
-    op.wsabuf_count = static_cast<DWORD>(
+    DWORD const wsabuf_count = static_cast<DWORD>(
         param.copy_to(bufs, local_stream_read_op::max_buffers));
 
-    if (op.wsabuf_count == 0)
+    if (wsabuf_count == 0)
     {
         op.empty_buffer = true;
         svc_.on_completion(&op, 0, 0);
         return std::noop_coroutine();
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[local_stream_read_op::max_buffers];
+    for (DWORD i = 0; i < wsabuf_count; ++i)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(
+        wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+        wsabufs[i].len = static_cast<ULONG>(
             (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
     }
 
-    op.flags = 0;
+    DWORD flags = 0;
 
     int result = ::WSARecv(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, &op.flags, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, &flags, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -553,24 +554,25 @@ win_local_stream_socket::write_some(
     }
 
     capy::mutable_buffer bufs[local_stream_write_op::max_buffers];
-    op.wsabuf_count = static_cast<DWORD>(
+    DWORD const wsabuf_count = static_cast<DWORD>(
         param.copy_to(bufs, local_stream_write_op::max_buffers));
 
-    if (op.wsabuf_count == 0)
+    if (wsabuf_count == 0)
     {
         svc_.on_completion(&op, 0, 0);
         return std::noop_coroutine();
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[local_stream_write_op::max_buffers];
+    for (DWORD i = 0; i < wsabuf_count; ++i)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(
+        wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+        wsabufs[i].len = static_cast<ULONG>(
             (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
     }
 
     int result = ::WSASend(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, 0, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, 0, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -626,11 +628,11 @@ win_local_stream_socket::wait(
     {
         // Zero-byte WSARecv — completes when data is available
         // without consuming any bytes.
-        op.wsabuf = WSABUF{0, nullptr};
-        op.flags  = 0;
+        WSABUF wsabuf{0, nullptr};
+        DWORD flags = 0;
 
         int result =
-            ::WSARecv(socket_, &op.wsabuf, 1, nullptr, &op.flags, &op, nullptr);
+            ::WSARecv(socket_, &wsabuf, 1, nullptr, &flags, &op, nullptr);
 
         if (result == SOCKET_ERROR)
         {

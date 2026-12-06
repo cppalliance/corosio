@@ -441,34 +441,36 @@ win_udp_socket::send_to(
 
     svc_.work_started();
 
-    // Prepare buffers
+    // Prepare buffers and destination address on the stack
     capy::mutable_buffer bufs[send_to_op::max_buffers];
-    op.wsabuf_count =
+    DWORD wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, send_to_op::max_buffers));
 
-    if (op.wsabuf_count == 0)
+    WSABUF wsabufs[send_to_op::max_buffers];
+    if (wsabuf_count == 0)
     {
-        op.wsabufs[0].buf = nullptr;
-        op.wsabufs[0].len = 0;
-        op.wsabuf_count   = 1;
+        wsabufs[0].buf = nullptr;
+        wsabufs[0].len = 0;
+        wsabuf_count   = 1;
     }
     else
     {
-        for (DWORD i = 0; i < op.wsabuf_count; ++i)
+        for (DWORD i = 0; i < wsabuf_count; ++i)
         {
-            op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-            op.wsabufs[i].len = static_cast<ULONG>(
+            wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            wsabufs[i].len = static_cast<ULONG>(
                 (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
         }
     }
 
-    // Prepare destination address
-    op.dest_len = static_cast<int>(to_sockaddr(dest, family_, op.dest_storage));
+    sockaddr_storage dest_storage{};
+    int const dest_len =
+        static_cast<int>(to_sockaddr(dest, family_, dest_storage));
 
     int result = ::WSASendTo(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr,
+        socket_, wsabufs, wsabuf_count, nullptr,
         static_cast<DWORD>(to_native_msg_flags(flags)),
-        reinterpret_cast<sockaddr*>(&op.dest_storage), op.dest_len, &op,
+        reinterpret_cast<sockaddr*>(&dest_storage), dest_len, &op,
         nullptr);
 
     if (result == SOCKET_ERROR)
@@ -516,33 +518,35 @@ win_udp_socket::recv_from(
 
     svc_.work_started();
 
-    // Prepare buffers
+    // Prepare buffers on the stack; source_storage/source_len remain in op
+    // because WSARecvFrom writes them upon completion.
     capy::mutable_buffer bufs[recv_from_op::max_buffers];
-    op.wsabuf_count =
+    DWORD wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, recv_from_op::max_buffers));
 
-    if (op.wsabuf_count == 0)
+    WSABUF wsabufs[recv_from_op::max_buffers];
+    if (wsabuf_count == 0)
     {
-        op.wsabufs[0].buf = nullptr;
-        op.wsabufs[0].len = 0;
-        op.wsabuf_count   = 1;
+        wsabufs[0].buf = nullptr;
+        wsabufs[0].len = 0;
+        wsabuf_count   = 1;
     }
     else
     {
-        for (DWORD i = 0; i < op.wsabuf_count; ++i)
+        for (DWORD i = 0; i < wsabuf_count; ++i)
         {
-            op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-            op.wsabufs[i].len = static_cast<ULONG>(
+            wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            wsabufs[i].len = static_cast<ULONG>(
                 (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
         }
     }
 
-    op.flags = static_cast<DWORD>(to_native_msg_flags(flags));
+    DWORD recv_flags = static_cast<DWORD>(to_native_msg_flags(flags));
     std::memset(&op.source_storage, 0, sizeof(op.source_storage));
     op.source_len = sizeof(op.source_storage);
 
     int result = ::WSARecvFrom(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, &op.flags,
+        socket_, wsabufs, wsabuf_count, nullptr, &recv_flags,
         reinterpret_cast<sockaddr*>(&op.source_storage), &op.source_len, &op,
         nullptr);
 
@@ -624,27 +628,28 @@ win_udp_socket::send(
     svc_.work_started();
 
     capy::mutable_buffer bufs[udp_send_op::max_buffers];
-    op.wsabuf_count =
+    DWORD wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, udp_send_op::max_buffers));
 
-    if (op.wsabuf_count == 0)
+    WSABUF wsabufs[udp_send_op::max_buffers];
+    if (wsabuf_count == 0)
     {
-        op.wsabufs[0].buf = nullptr;
-        op.wsabufs[0].len = 0;
-        op.wsabuf_count   = 1;
+        wsabufs[0].buf = nullptr;
+        wsabufs[0].len = 0;
+        wsabuf_count   = 1;
     }
     else
     {
-        for (DWORD i = 0; i < op.wsabuf_count; ++i)
+        for (DWORD i = 0; i < wsabuf_count; ++i)
         {
-            op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-            op.wsabufs[i].len = static_cast<ULONG>(
+            wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            wsabufs[i].len = static_cast<ULONG>(
                 (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
         }
     }
 
     int result = ::WSASend(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr,
+        socket_, wsabufs, wsabuf_count, nullptr,
         static_cast<DWORD>(to_native_msg_flags(flags)), &op, nullptr);
 
     if (result == SOCKET_ERROR)
@@ -690,29 +695,30 @@ win_udp_socket::recv(
     svc_.work_started();
 
     capy::mutable_buffer bufs[udp_recv_op::max_buffers];
-    op.wsabuf_count =
+    DWORD wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, udp_recv_op::max_buffers));
 
-    if (op.wsabuf_count == 0)
+    WSABUF wsabufs[udp_recv_op::max_buffers];
+    if (wsabuf_count == 0)
     {
-        op.wsabufs[0].buf = nullptr;
-        op.wsabufs[0].len = 0;
-        op.wsabuf_count   = 1;
+        wsabufs[0].buf = nullptr;
+        wsabufs[0].len = 0;
+        wsabuf_count   = 1;
     }
     else
     {
-        for (DWORD i = 0; i < op.wsabuf_count; ++i)
+        for (DWORD i = 0; i < wsabuf_count; ++i)
         {
-            op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-            op.wsabufs[i].len = static_cast<ULONG>(
+            wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            wsabufs[i].len = static_cast<ULONG>(
                 (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
         }
     }
 
-    op.flags = static_cast<DWORD>(to_native_msg_flags(flags));
+    DWORD recv_flags = static_cast<DWORD>(to_native_msg_flags(flags));
 
     int result = ::WSARecv(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, &op.flags, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, &recv_flags, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
