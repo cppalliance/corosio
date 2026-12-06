@@ -52,6 +52,32 @@ struct openssl_stream_factory
     }
 };
 
+struct eof_with_data_stream
+{
+    corosio::test::mocket* m_;
+    bool inject_eof_ = false;
+
+    template<class MutableBufferSequence>
+    capy::task<capy::results<std::size_t>>
+    read_some(MutableBufferSequence buffers)
+    {
+        auto [ec, n] = co_await m_->read_some(buffers);
+        if (inject_eof_ && !ec && n > 0)
+        {
+            inject_eof_ = false;
+            co_return {capy::error::eof, n};
+        }
+        co_return {ec, n};
+    }
+
+    template<class ConstBufferSequence>
+    capy::task<capy::results<std::size_t>>
+    write_some(ConstBufferSequence buffers)
+    {
+        co_return co_await m_->write_some(buffers);
+    }
+};
+
 struct openssl_stream_test
 {
     static constexpr openssl_stream_factory make_stream{};
@@ -621,6 +647,104 @@ struct openssl_stream_test
             });
     }
 
+    void testEofWithDataDeliveredToReadAndShutdown()
+    {
+        using namespace test;
+
+        // 1. read_some: transport returns {eof, n} containing the final
+        //    TLS application-data record + close_notify.
+        {
+            eof_with_data_stream ewd{};
+            runWrappedSession(
+                ewd,
+                [&ewd](io_context& ioc, auto& client, auto& server, auto& m1,
+                       auto& m2) {
+                    std::string const msg = "final payload";
+                    std::string received;
+                    std::error_code read1_ec;
+                    std::error_code read2_ec;
+
+                    auto server_task = [&]() -> capy::task<> {
+                        // Drain post-handshake NewSessionTicket records first.
+                        auto [pec, pn] = co_await capy::write(
+                            server, capy::const_buffer("!", 1));
+                        BOOST_TEST(!pec);
+                        BOOST_TEST_EQ(pn, 1u);
+                        std::ignore = co_await delay(std::chrono::milliseconds(10));
+                        auto [wec, wn] = co_await capy::write(
+                            server,
+                            capy::const_buffer(msg.data(), msg.size()));
+                        BOOST_TEST(!wec);
+                        BOOST_TEST_EQ(wn, msg.size());
+                        std::ignore = co_await server.shutdown();
+                    };
+                    auto client_task = [&]() -> capy::task<> {
+                        char pre = 0;
+                        auto [pec, pn] = co_await client.read_some(
+                            capy::mutable_buffer(&pre, 1));
+                        BOOST_TEST(!pec);
+                        BOOST_TEST_EQ(pn, 1u);
+                        // Let server flush both the data record and close_notify.
+                        std::ignore =
+                            co_await delay(std::chrono::milliseconds(30));
+                        ewd.inject_eof_ = true;
+                        char buf[64]{};
+                        auto [ec1, n1] = co_await client.read_some(
+                            capy::mutable_buffer(buf, sizeof(buf)));
+                        read1_ec = ec1;
+                        received.assign(buf, n1);
+                        if (!ec1)
+                        {
+                            auto [ec2, n2] = co_await client.read_some(
+                                capy::mutable_buffer(buf, sizeof(buf)));
+                            std::ignore = n2;
+                            read2_ec    = ec2;
+                        }
+                        m1.close();
+                        m2.close();
+                    };
+                    capy::run_async(ioc.get_executor())(server_task());
+                    capy::run_async(ioc.get_executor())(client_task());
+                    ioc.run();
+
+                    BOOST_TEST(!read1_ec);
+                    BOOST_TEST_EQ(received, msg);
+                    BOOST_TEST(read2_ec == capy::error::eof);
+                });
+        }
+
+        // 2. shutdown: transport returns {eof, n} containing peer's
+        //    close_notify record.
+        {
+            eof_with_data_stream ewd{};
+            runWrappedSession(
+                ewd,
+                [&ewd](io_context& ioc, auto& client, auto& server, auto& m1,
+                       auto& m2) {
+                    std::error_code client_sec;
+                    std::error_code server_sec;
+                    ewd.inject_eof_ = true;
+
+                    auto server_task = [&]() -> capy::task<> {
+                        auto [ec]  = co_await server.shutdown();
+                        server_sec = ec;
+                    };
+                    auto client_task = [&]() -> capy::task<> {
+                        auto [ec]  = co_await client.shutdown();
+                        client_sec = ec;
+                    };
+                    capy::run_async(ioc.get_executor())(server_task());
+                    capy::run_async(ioc.get_executor())(client_task());
+                    ioc.run();
+
+                    BOOST_TEST(!client_sec);
+                    BOOST_TEST(!server_sec);
+                    m1.close();
+                    m2.close();
+                });
+        }
+    }
+
     void run()
     {
         test::testIoBeforeHandshake(make_stream);
@@ -703,6 +827,7 @@ struct openssl_stream_test
         testCorruptRecordFailsReadAndShutdown();
         testOversizedWriteRoundTrips();
         testShutdownOnDeadTransportReportsTruncation();
+        testEofWithDataDeliveredToReadAndShutdown();
 
         test::testReset(make_stream, cert_modes);
         test::testResetViaHandshake(make_stream, cert_modes);
