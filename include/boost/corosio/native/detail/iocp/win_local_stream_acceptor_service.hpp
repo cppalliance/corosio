@@ -352,12 +352,17 @@ win_local_stream_acceptor::wait(
 inline void
 win_local_stream_acceptor::close_socket() noexcept
 {
+    if (socket_ == INVALID_SOCKET &&
+        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+        return;
+
     // Flag the accept op cancelled before closing so a closesocket-delivered
     // ERROR_NETNAME_DELETED is short-circuited to canceled rather than mapped
     // to connection_aborted by iocp_make_err (see win_tcp_socket close_socket).
     acc_.request_cancel();
     wt_.request_cancel();
-    svc_.scheduler().cancel_wait(&wt_);
+    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
 
     if (socket_ != INVALID_SOCKET)
     {

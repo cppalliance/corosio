@@ -32,6 +32,15 @@ namespace {
 //   themselves must remain valid until I/O completion). Keeping WSABUF[16] on
 //   the stack of read_some/write_some instead of embedding it inside read_op,
 //   write_op, and wait_op shrinks every win_tcp_socket by 552 bytes.
+// - socket_ is std::atomic<SOCKET> so native_handle() and is_open() (called on
+//   every open, close, connect, and set_option) execute a lock-free relaxed
+//   load, while socket_mutex_ serializes closesocket() against CancelIoEx and
+//   SO_UPDATE_CONNECT_CONTEXT.
+// - close_socket() short-circuits when socket_ == INVALID_SOCKET and skips
+//   win_wait_reactor::cancel_wait() unless wt_.in_wait_reactor_ is set,
+//   avoiding redundant atomic stores and global wait-reactor mutex locks on
+//   already-closed or never-waited sockets. Explicit cancel() still routes
+//   through cancel_wait() so fault tests can poke the auxiliary reactor.
 #if BOOST_COROSIO_HAS_IOCP
 using tcp_service_key = detail::win_tcp_service;
 #else

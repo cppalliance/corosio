@@ -28,6 +28,7 @@
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 
+#include <atomic>
 #include <coroutine>
 #include <mutex>
 
@@ -138,7 +139,7 @@ class win_tcp_socket final
     write_op wr_;
     wait_op wt_;
     mutable win_mutex socket_mutex_;
-    SOCKET socket_ = INVALID_SOCKET;
+    std::atomic<SOCKET> socket_{INVALID_SOCKET};
     int family_    = AF_UNSPEC;
     bool bound_    = false;
     endpoint local_endpoint_;

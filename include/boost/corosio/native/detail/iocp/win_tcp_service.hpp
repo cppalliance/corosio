@@ -255,7 +255,7 @@ connect_op::do_cancel_impl(overlapped_op* base) noexcept
     std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -267,7 +267,7 @@ read_op::do_cancel_impl(overlapped_op* base) noexcept
     std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -279,7 +279,7 @@ write_op::do_cancel_impl(overlapped_op* base) noexcept
     std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -295,7 +295,7 @@ wait_op::do_cancel_impl(overlapped_op* base) noexcept
         std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
         if (op->internal.socket_ != INVALID_SOCKET)
         {
-            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
         }
     }
     // wait_type::error parks the op in the auxiliary select reactor;
@@ -429,6 +429,7 @@ inline win_tcp_socket::win_tcp_socket(win_tcp_service& svc) noexcept
     , wr_(*this)
     , wt_(*this)
 {
+    socket_mutex_.set_enabled(svc_.scheduler().io_locking_enabled());
 }
 
 inline void
@@ -553,7 +554,7 @@ win_tcp_socket::connect(
     // precede on_pending: once it runs another thread may complete the
     // op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
     return std::noop_coroutine();
@@ -630,7 +631,7 @@ win_tcp_socket::read_some(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -704,7 +705,7 @@ win_tcp_socket::write_some(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -766,7 +767,7 @@ win_tcp_socket::wait(
         // Must precede on_pending: once it runs another thread may
         // complete the op and recycle this impl.
         if (op.cancelled.load(std::memory_order_acquire))
-            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
         svc_.on_pending(&op);
 
@@ -788,7 +789,7 @@ win_tcp_socket::cancel() noexcept
         std::lock_guard<win_mutex> lock(socket_mutex_);
         if (socket_ != INVALID_SOCKET)
         {
-            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), nullptr);
         }
     }
 
@@ -805,6 +806,10 @@ win_tcp_socket::cancel() noexcept
 inline void
 win_tcp_socket::close_socket() noexcept
 {
+    if (socket_.load(std::memory_order_relaxed) == INVALID_SOCKET &&
+        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+        return;
+
     // Flag every op cancelled before tearing down the handle. closesocket()
     // can complete a pending overlapped op with ERROR_NETNAME_DELETED (not the
     // MSDN-documented ERROR_OPERATION_ABORTED), which iocp_make_err now maps to
@@ -819,14 +824,16 @@ win_tcp_socket::close_socket() noexcept
     // otherwise the reactor would keep polling a dangling fd (and on a Winsock
     // SOCKET-id reuse the wrong fd could be polled briefly).
     wt_.request_cancel();
-    svc_.scheduler().cancel_wait(&wt_);
+    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
 
     std::lock_guard<win_mutex> lock(socket_mutex_);
-    if (socket_ != INVALID_SOCKET)
+    SOCKET const s = socket_.load(std::memory_order_relaxed);
+    if (s != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
-        ::closesocket(socket_);
-        socket_ = INVALID_SOCKET;
+        ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+        ::closesocket(s);
+        socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
     }
 
     family_ = AF_UNSPEC;
@@ -863,8 +870,8 @@ win_tcp_socket::shutdown(tcp_socket::shutdown_type what) noexcept
 inline native_handle_type
 win_tcp_socket::native_handle() const noexcept
 {
-    std::lock_guard<win_mutex> lock(socket_mutex_);
-    return static_cast<native_handle_type>(socket_);
+    return static_cast<native_handle_type>(
+        socket_.load(std::memory_order_relaxed));
 }
 
 inline native_handle_type
@@ -873,7 +880,7 @@ win_tcp_socket::release_socket() noexcept
     SOCKET s = INVALID_SOCKET;
     {
         std::lock_guard<win_mutex> lock(socket_mutex_);
-        s = socket_;
+        s = socket_.load(std::memory_order_relaxed);
         if (s != INVALID_SOCKET)
         {
             conn_.request_cancel();
@@ -885,14 +892,15 @@ win_tcp_socket::release_socket() noexcept
             // adopted again; best-effort, the caller keeps a working
             // socket either way.
             dissociate_from_iocp(s);
-            socket_          = INVALID_SOCKET;
+            socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
             family_          = AF_UNSPEC;
             bound_           = false;
             local_endpoint_  = endpoint{};
             remote_endpoint_ = endpoint{};
         }
     }
-    if (s != INVALID_SOCKET)
+    if (s != INVALID_SOCKET &&
+        wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
         svc_.scheduler().cancel_wait(&wt_);
     return static_cast<native_handle_type>(s);
 }

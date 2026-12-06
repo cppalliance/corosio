@@ -170,6 +170,7 @@ struct overlapped_op
     DWORD dwError                 = 0;
     DWORD bytes_transferred       = 0;
     cancel_func_type cancel_func_ = nullptr;
+    std::atomic<bool> in_wait_reactor_{false};
 
     explicit overlapped_op(func_type func) noexcept : coro_op(func)
     {
@@ -189,6 +190,7 @@ struct overlapped_op
     {
         reset_overlapped();
         ready_.store(0, std::memory_order_relaxed);
+        in_wait_reactor_.store(false, std::memory_order_relaxed);
         dwError           = 0;
         bytes_transferred = 0;
         empty_buffer      = false;

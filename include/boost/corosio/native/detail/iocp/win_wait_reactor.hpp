@@ -345,8 +345,10 @@ win_wait_reactor::wake_self() noexcept
 inline void
 win_wait_reactor::register_wait(SOCKET fd, wait_type w, overlapped_op* op)
 {
+    op->in_wait_reactor_.store(true, std::memory_order_release);
     if (DWORD const err = queue_register(entry{fd, w, op}); err != 0)
     {
+        op->in_wait_reactor_.store(false, std::memory_order_release);
         // Nothing would ever drain a parked op, and the refusal knows
         // why: a cancel that came first, the abort a stop drains with,
         // the error the polling thread died of, or the system declining
@@ -466,6 +468,7 @@ win_wait_reactor::drop_refused_entries()
         if (::WSAPoll(&pfd, 1, 0) != SOCKET_ERROR)
             continue;
 
+        e.op->in_wait_reactor_.store(false, std::memory_order_release);
         sched_.on_completion(e.op, last_error(), 0);
         registered_.erase(registered_.begin() + (i - 1));
         dropped = true;
@@ -528,6 +531,7 @@ win_wait_reactor::run()
             {
                 // The op's cancelled flag has already been set by
                 // request_cancel; invoke_handler will translate it.
+                op->in_wait_reactor_.store(false, std::memory_order_release);
                 sched_.on_completion(op, 0, 0);
                 registered_.erase(it);
             }
@@ -617,6 +621,7 @@ win_wait_reactor::run()
                 }
             }
 
+            e.op->in_wait_reactor_.store(false, std::memory_order_release);
             sched_.on_completion(e.op, err, 0);
             registered_.erase(registered_.begin() + (i - 2));
         }
@@ -640,7 +645,10 @@ win_wait_reactor::run()
         pending_cancel_.clear();
     }
     for (auto& e : registered_)
+    {
+        e.op->in_wait_reactor_.store(false, std::memory_order_release);
         sched_.on_completion(e.op, drain_err, 0);
+    }
     registered_.clear();
 }
 

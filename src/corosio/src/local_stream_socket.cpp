@@ -30,6 +30,12 @@
 
 namespace boost::corosio {
 
+// IOCP local stream socket notes (for future maintainers):
+// - Mirrors win_tcp_socket: WSABUF arrays live on the stack of read_some and
+//   write_some, socket_ is std::atomic<SOCKET> for lock-free native_handle() /
+//   is_open(), and close_socket() short-circuits on INVALID_SOCKET and skips
+//   win_wait_reactor::cancel_wait() unless wt_.in_wait_reactor_ was armed.
+
 local_stream_socket::~local_stream_socket()
 {
     close();
