@@ -1308,6 +1308,101 @@ struct multishot_acceptor_test
         BOOST_TEST_EQ(ctx.inflight(), 0);
     }
 
+    // Two concurrent accept() waiters where the head waiter's
+    // stop_source races with an incoming connection must still deliver
+    // the connection to the second waiter instead of stalling it.
+    void testCancelledHeadWaiterDoesNotStallSecondWaiter()
+    {
+        native_io_context<uring> ioc;
+        auto ex = ioc.get_executor();
+        tcp_acceptor acc(ioc, endpoint(ipv4_address::loopback(), 0), 512);
+        auto const port = acc.local_endpoint().port();
+
+        std::stop_source keep;
+        capy::run_async(ex, keep.get_token())([]() -> capy::task<> {
+            std::ignore = co_await delay(std::chrono::seconds(60));
+        }());
+        std::thread runner([&] { ioc.run(); });
+
+        bool stalled = false;
+        for (int i = 0; i < 100 && !stalled; ++i)
+        {
+            std::stop_source ss1;
+            std::stop_source ss2;
+            auto d1       = std::make_shared<std::atomic<bool>>(false);
+            auto d2       = std::make_shared<std::atomic<bool>>(false);
+            auto accepted = std::make_shared<std::atomic<int>>(0);
+
+            capy::run_async(ex, ss1.get_token())(
+                [](tcp_acceptor& a, std::shared_ptr<std::atomic<bool>> done,
+                   std::shared_ptr<std::atomic<int>> ok) -> capy::task<> {
+                    auto [ec, peer] = co_await a.accept();
+                    if (!ec)
+                        ok->fetch_add(1, std::memory_order_relaxed);
+                    done->store(true, std::memory_order_release);
+                }(acc, d1, accepted));
+
+            capy::run_async(ex, ss2.get_token())(
+                [](tcp_acceptor& a, std::shared_ptr<std::atomic<bool>> done,
+                   std::shared_ptr<std::atomic<int>> ok) -> capy::task<> {
+                    auto [ec, peer] = co_await a.accept();
+                    if (!ec)
+                        ok->fetch_add(1, std::memory_order_relaxed);
+                    done->store(true, std::memory_order_release);
+                }(acc, d2, accepted));
+
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+
+            // Race cancelling the head waiter with an incoming connection.
+            std::thread canceller([&] { ss1.request_stop(); });
+            int c1 = raw_connect(port);
+            canceller.join();
+
+            // Wait briefly for the first connection to be delivered.
+            auto const deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (accepted->load(std::memory_order_relaxed) == 0 &&
+                   std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+
+            if (accepted->load(std::memory_order_relaxed) == 0)
+            {
+                stalled = true;
+                ss2.request_stop();
+            }
+            else
+            {
+                // If w1 won the connection before cancellation, connect a
+                // second client so w2 also completes cleanly.
+                int c2 = -1;
+                if (!d2->load(std::memory_order_acquire))
+                    c2 = raw_connect(port);
+                auto const d2_deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while ((!d1->load(std::memory_order_acquire) ||
+                        !d2->load(std::memory_order_acquire)) &&
+                       std::chrono::steady_clock::now() < d2_deadline)
+                    std::this_thread::yield();
+                if (!d1->load(std::memory_order_acquire) ||
+                    !d2->load(std::memory_order_acquire))
+                {
+                    stalled = true;
+                    ss2.request_stop();
+                }
+                if (c2 >= 0)
+                    ::close(c2);
+            }
+            if (c1 >= 0)
+                ::close(c1);
+        }
+
+        BOOST_TEST(!stalled);
+
+        acc.close();
+        keep.request_stop();
+        runner.join();
+    }
+
     void run()
     {
         testContextConstructs();
@@ -1329,6 +1424,7 @@ struct multishot_acceptor_test
         testMultishotBatchDistinctPeers();
         testLocalStreamUnnamedThenNamedPeer();
         testAcceptWhileClosingCompletesCanceled();
+        testCancelledHeadWaiterDoesNotStallSecondWaiter();
         testMultiThreadedAcceptStress();
     }
 };
