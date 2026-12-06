@@ -772,17 +772,10 @@ struct posix_stream_descriptor_test
         // reaches invoke_deferred_io rather than the speculative
         // fast-path probe in do_wait(), which never touches SO_ERROR.
         //
-        // Two backends never wake this wait, so on them the bound
-        // below is what ends it and the error assertions are skipped.
         // select's exceptional set does not cover a pipe whose peer
         // closed (verified: except_fds never comes back set for it,
-        // unlike a TCP reset). kqueue raises EV_EOF on both filters for
-        // the hangup, with fflags == 0 on each (measured on Darwin), and
-        // kqueue_scheduler raises reactor_event_error only when
-        // fflags != 0; a TCP reset does set fflags, which is why
-        // tcp_socket.cpp's
-        // testWaitForErrorThenWait -- the precedent this copies --
-        // needs no kqueue exemption.
+        // unlike a TCP reset), so on select the bound below is what
+        // ends the wait and the error assertions are skipped.
         io_context ioc(Backend);
         posix_stream_descriptor d(ioc);
         int fds[2];
@@ -821,13 +814,7 @@ struct posix_stream_descriptor_test
 #else
         constexpr bool is_select = false;
 #endif
-#if BOOST_COROSIO_HAS_KQUEUE
-        constexpr bool is_kqueue =
-            std::is_same_v<std::remove_const_t<decltype(Backend)>, kqueue_t>;
-#else
-        constexpr bool is_kqueue = false;
-#endif
-        if constexpr (!is_select && !is_kqueue)
+        if constexpr (!is_select)
         {
             // Never the cancel: that would say the close reached
             // nothing and the bound is what ended the wait.
@@ -1028,8 +1015,9 @@ struct posix_stream_descriptor_test
     {
         // The read-end twin of testWaitErrorParksThenNamesRealCode:
         // epoll reports a writer close on the read end as EPOLLHUP
-        // alone, which must still reach the parked error wait. select
-        // and kqueue raise no event for it, as described there.
+        // alone and kqueue reports EV_EOF with fflags == 0, both of
+        // which must still reach the parked error wait. select raises
+        // no event for it, as described there.
         io_context ioc(Backend);
         posix_stream_descriptor d(ioc);
         int fds[2];
@@ -1068,13 +1056,7 @@ struct posix_stream_descriptor_test
 #else
         constexpr bool is_select = false;
 #endif
-#if BOOST_COROSIO_HAS_KQUEUE
-        constexpr bool is_kqueue =
-            std::is_same_v<std::remove_const_t<decltype(Backend)>, kqueue_t>;
-#else
-        constexpr bool is_kqueue = false;
-#endif
-        if constexpr (!is_select && !is_kqueue)
+        if constexpr (!is_select)
         {
             BOOST_TEST(ec != capy::cond::canceled);
             BOOST_TEST(ec == std::errc::io_error);

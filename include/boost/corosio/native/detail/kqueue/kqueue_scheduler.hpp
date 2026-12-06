@@ -341,13 +341,32 @@ kqueue_scheduler::register_descriptor(
 
     if (int const err = kqueue_add_filter(kq_fd_, fd, EVFILT_READ, desc))
     {
-        conditionally_enabled_mutex::scoped_lock lock(desc->mutex);
-        desc->registered_events = 0;
-        // EINVAL/ENODEV: a device with no kqfilter. As on epoll's
-        // EPERM, adopt it unwatched.
         if (err != EINVAL && err != ENODEV)
+        {
+            conditionally_enabled_mutex::scoped_lock lock(desc->mutex);
+            desc->registered_events = 0;
             return make_err(err);
-        desc->unpollable = true;
+        }
+
+        // Write-only descriptors (e.g. an O_WRONLY pipe end on BSD)
+        // refuse EVFILT_READ with EINVAL/ENODEV even though
+        // EVFILT_WRITE works. Try the write filter before marking
+        // the descriptor unpollable.
+        {
+            conditionally_enabled_mutex::scoped_lock lock(desc->mutex);
+            desc->registered_events = reactor_event_write;
+            desc->ready_events_.store(0, std::memory_order_release);
+        }
+        if (int const werr = kqueue_add_filter(kq_fd_, fd, EVFILT_WRITE, desc))
+        {
+            conditionally_enabled_mutex::scoped_lock lock(desc->mutex);
+            desc->registered_events = 0;
+            // EINVAL/ENODEV on both filters: a device with no kqfilter.
+            // As on epoll's EPERM, adopt it unwatched.
+            if (werr != EINVAL && werr != ENODEV)
+                return make_err(werr);
+            desc->unpollable = true;
+        }
     }
     return {};
 }
@@ -489,16 +508,8 @@ kqueue_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         else if (event_buffer_[i].filter == EVFILT_WRITE)
             ready |= reactor_event_write;
 
-        if (event_buffer_[i].flags & EV_ERROR)
+        if (event_buffer_[i].flags & (EV_ERROR | EV_EOF))
             ready |= reactor_event_error;
-
-        if (event_buffer_[i].flags & EV_EOF)
-        {
-            if (event_buffer_[i].filter == EVFILT_READ)
-                ready |= reactor_event_read;
-            if (event_buffer_[i].fflags != 0)
-                ready |= reactor_event_error;
-        }
 
 #if BOOST_COROSIO_TSAN
         // kevent hands the descriptor over in the kernel, where the
@@ -518,12 +529,14 @@ kqueue_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         }
     }
 
+    // Each is already marked enqueued, so a throw below must still
+    // hand them over or they never queue again.
+    ctx.private_queue.splice(local_ops);
+
     if (auto* tsvc = timers())
         tsvc->process_expired();
 
     lock.lock();
-
-    completed_ops_.splice(local_ops);
 }
 
 } // namespace boost::corosio::detail
