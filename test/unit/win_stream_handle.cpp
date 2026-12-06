@@ -24,11 +24,15 @@
 #include <boost/capy/read.hpp>
 #include <boost/capy/task.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <stop_token>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <tuple>
+#include <vector>
 
 #include "context.hpp"
 #include "test_suite.hpp"
@@ -596,6 +600,49 @@ struct win_stream_handle_test
         BOOST_TEST(!h.is_open());
     }
 
+    void testStopRaceWithClose()
+    {
+        io_context ioc(Backend, 2);
+        auto ex = ioc.get_executor();
+
+        std::atomic<bool> quit{false};
+        std::vector<std::thread> runners;
+        for (int i = 0; i < 2; ++i)
+            runners.emplace_back([&] {
+                while (!quit.load(std::memory_order_acquire))
+                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
+            });
+
+        for (int i = 0; i < 100; ++i)
+        {
+            win_stream_handle h(ioc);
+            auto p = test::make_pipe_pair();
+            adopt(h, p);
+
+            std::stop_source ss;
+            std::atomic<bool> done{false};
+            char buf[8]{};
+            capy::run_async(ex, ss.get_token())(
+                [](win_stream_handle& sh, char* b,
+                   std::atomic<bool>& d) -> capy::task<> {
+                    std::ignore = co_await sh.read_some(capy::mutable_buffer(b, 8));
+                    d.store(true, std::memory_order_release);
+                }(h, buf, done));
+
+            std::thread stopper([&] { ss.request_stop(); });
+            h.close();
+            stopper.join();
+
+            for (int k = 0; k < 400 && !done.load(std::memory_order_acquire); ++k)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            BOOST_TEST(done.load(std::memory_order_acquire));
+        }
+
+        quit.store(true, std::memory_order_release);
+        for (auto& t : runners)
+            t.join();
+    }
+
     void run()
     {
         testConstruction();
@@ -621,6 +668,7 @@ struct win_stream_handle_test
         testReleaseWithPendingFailsAndKeeps();
         testServerDisconnectIsEof();
         testAssignRejectsSocket();
+        testStopRaceWithClose();
     }
 };
 
