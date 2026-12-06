@@ -281,6 +281,199 @@ struct wolfssl_engine_test
         BOOST_TEST(got == "after");
     }
 
+    // Regression test for issue #439: a TLS 1.3 KeyUpdate processed by a
+    // concurrent read while a large write is parked flushing its staging
+    // buffer must not cause the writer to re-send already-encrypted plaintext.
+    void testKeyUpdateDuringLargeWriteNoDuplication()
+    {
+        auto client_ctx = test::make_client_context();
+        auto server_ctx = test::make_server_context();
+        BOOST_TEST(!client_ctx.set_min_protocol_version(tls_version::tls_1_3));
+        BOOST_TEST(!server_ctx.set_min_protocol_version(tls_version::tls_1_3));
+        wssl_engine client;
+        wssl_engine server;
+        BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+        BOOST_TEST(test::run_engine_handshake(client, server));
+
+        std::size_t const total = std::size_t{64} * 1024;
+        std::string pattern(total, '\0');
+        for (std::size_t i = 0; i < total; ++i)
+            pattern[i] = static_cast<char>(i % 251);
+
+        std::vector<unsigned char> s2c_wire;
+        s2c_wire.reserve(total + 4096);
+        std::vector<unsigned char> chunk(8192);
+        auto drain_server = [&] {
+            for (std::size_t n;
+                 (n = server.get_output(chunk.data(), chunk.size())) > 0;)
+                s2c_wire.insert(s2c_wire.end(), chunk.data(), chunk.data() + n);
+        };
+
+        // First write step: drains staging to simulate flush_output()
+        // suspending on socket backpressure.
+        std::size_t reported = 0;
+        auto r               = server.perform(
+            engine_op::write, pattern.data(), pattern.size());
+        BOOST_TEST(!r.ec);
+        if (test::engine_step_done(r.want))
+            reported += r.bytes;
+        drain_server();
+
+        // While the writer is parked, the peer requests a TLS 1.3 KeyUpdate
+        // and sends a byte; the concurrent reader processes it on the server.
+        BOOST_TEST_EQ(wolfSSL_update_keys(client.native_handle()), 1);
+        char ping = 'k';
+        auto cr   = client.perform(engine_op::write, &ping, 1);
+        BOOST_TEST(!cr.ec);
+        BOOST_TEST(test::engine_step_done(cr.want));
+        BOOST_TEST(test::shuttle_bytes(client, server) > 0);
+
+        char got_ping = 0;
+        auto rr       = server.perform(engine_op::read, &got_ping, 1);
+        BOOST_TEST(!rr.ec);
+        BOOST_TEST(test::engine_step_done(rr.want));
+        BOOST_TEST_EQ(rr.bytes, 1u);
+        BOOST_TEST_EQ(got_ping, 'k');
+        drain_server();
+
+        // Writer resumes and finishes writing the remaining pattern.
+        for (int i = 0; i < 64 && reported < total; ++i)
+        {
+            r = server.perform(
+                engine_op::write, pattern.data() + reported, total - reported);
+            BOOST_TEST(!r.ec);
+            drain_server();
+            if (test::engine_step_done(r.want))
+                reported += r.bytes;
+        }
+        BOOST_TEST_EQ(reported, total);
+
+        // Deliver all server ciphertext to the client and verify the
+        // decrypted byte stream matches pattern with no duplicated bytes.
+        std::string received;
+        received.reserve(total + 4096);
+        std::size_t fed = 0;
+        char rbuf[8192];
+        for (int i = 0; i < 256; ++i)
+        {
+            if (fed < s2c_wire.size())
+                fed += client.put_input(
+                    s2c_wire.data() + fed, s2c_wire.size() - fed);
+            auto rd = client.perform(engine_op::read, rbuf, sizeof(rbuf));
+            BOOST_TEST(!rd.ec);
+            if (test::engine_step_done(rd.want))
+            {
+                received.append(rbuf, rd.bytes);
+            }
+            else if (rd.want == engine_want::input && fed == s2c_wire.size())
+            {
+                break;
+            }
+        }
+        BOOST_TEST_EQ(fed, s2c_wire.size());
+        BOOST_TEST_EQ(received.size(), pattern.size());
+        BOOST_TEST(received == pattern);
+    }
+
+    // Same KeyUpdate race when a single-record write starts with the output
+    // staging buffer already partially occupied.
+    void testKeyUpdateDuringPartiallyOccupiedStagingWriteNoDuplication()
+    {
+        auto client_ctx = test::make_client_context();
+        auto server_ctx = test::make_server_context();
+        BOOST_TEST(!client_ctx.set_min_protocol_version(tls_version::tls_1_3));
+        BOOST_TEST(!server_ctx.set_min_protocol_version(tls_version::tls_1_3));
+        wssl_engine client;
+        wssl_engine server;
+        BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+        BOOST_TEST(test::run_engine_handshake(client, server));
+
+        std::string prefix(5000, 'P');
+        std::string pattern(16384, '\0');
+        for (std::size_t i = 0; i < pattern.size(); ++i)
+            pattern[i] = static_cast<char>(i % 251);
+        std::string const expected = prefix + pattern;
+
+        std::vector<unsigned char> s2c_wire;
+        s2c_wire.reserve(expected.size() + 4096);
+        std::vector<unsigned char> chunk(8192);
+        auto drain_server = [&] {
+            for (std::size_t n;
+                 (n = server.get_output(chunk.data(), chunk.size())) > 0;)
+                s2c_wire.insert(s2c_wire.end(), chunk.data(), chunk.data() + n);
+        };
+
+        // Leave prefix staged in out_ without draining first.
+        auto r0 = server.perform(
+            engine_op::write, prefix.data(), prefix.size());
+        BOOST_TEST(!r0.ec);
+        BOOST_TEST(test::engine_step_done(r0.want));
+        BOOST_TEST_EQ(r0.bytes, prefix.size());
+        BOOST_TEST(server.pending_output() > 0);
+
+        // Now write a 16 KiB record that exceeds the remaining staging space.
+        std::size_t reported = 0;
+        auto r               = server.perform(
+            engine_op::write, pattern.data(), pattern.size());
+        BOOST_TEST(!r.ec);
+        if (test::engine_step_done(r.want))
+            reported += r.bytes;
+        drain_server();
+
+        // Peer sends a TLS 1.3 KeyUpdate while the writer is paused.
+        BOOST_TEST_EQ(wolfSSL_update_keys(client.native_handle()), 1);
+        char ping = 'k';
+        auto cr   = client.perform(engine_op::write, &ping, 1);
+        BOOST_TEST(!cr.ec);
+        BOOST_TEST(test::engine_step_done(cr.want));
+        BOOST_TEST(test::shuttle_bytes(client, server) > 0);
+
+        char got_ping = 0;
+        auto rr       = server.perform(engine_op::read, &got_ping, 1);
+        BOOST_TEST(!rr.ec);
+        BOOST_TEST(test::engine_step_done(rr.want));
+        BOOST_TEST_EQ(rr.bytes, 1u);
+        BOOST_TEST_EQ(got_ping, 'k');
+        drain_server();
+
+        // Finish writing pattern.
+        for (int i = 0; i < 64 && reported < pattern.size(); ++i)
+        {
+            r = server.perform(
+                engine_op::write, pattern.data() + reported,
+                pattern.size() - reported);
+            BOOST_TEST(!r.ec);
+            drain_server();
+            if (test::engine_step_done(r.want))
+                reported += r.bytes;
+        }
+        BOOST_TEST_EQ(reported, pattern.size());
+
+        std::string received;
+        received.reserve(expected.size() + 4096);
+        std::size_t fed = 0;
+        char rbuf[8192];
+        for (int i = 0; i < 256; ++i)
+        {
+            if (fed < s2c_wire.size())
+                fed += client.put_input(
+                    s2c_wire.data() + fed, s2c_wire.size() - fed);
+            auto rd = client.perform(engine_op::read, rbuf, sizeof(rbuf));
+            BOOST_TEST(!rd.ec);
+            if (test::engine_step_done(rd.want))
+            {
+                received.append(rbuf, rd.bytes);
+            }
+            else if (rd.want == engine_want::input && fed == s2c_wire.size())
+            {
+                break;
+            }
+        }
+        BOOST_TEST_EQ(fed, s2c_wire.size());
+        BOOST_TEST_EQ(received.size(), expected.size());
+        BOOST_TEST(received == expected);
+    }
+
     void testTruncatedRecordWaitsForInput()
     {
         auto client_ctx = test::make_client_context();
@@ -567,6 +760,8 @@ struct wolfssl_engine_test
         testShutdownZeroReturnWithPendingOutput();
         testShutdownBeforeInit();
         testRekeyUpdateKeys();
+        testKeyUpdateDuringLargeWriteNoDuplication();
+        testKeyUpdateDuringPartiallyOccupiedStagingWriteNoDuplication();
         testTruncatedRecordWaitsForInput();
         testCorruptRecordMapsError();
         testPartialPutInputNoLoss();

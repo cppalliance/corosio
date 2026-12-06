@@ -81,6 +81,12 @@ class BOOST_COROSIO_DECL engine
     // from the session on every access.
     bool received_close_notify_ = false;
 
+    // Set while wolfSSL_write is executing a single-record write so
+    // send_callback accepts the whole record into out_ instead of
+    // returning WANT_WRITE and leaving a partial record in wolfSSL's
+    // internal outputBuffer.
+    bool in_write_ = false;
+
     static int recv_callback(WOLFSSL*, char* buf, int sz, void* ctx);
     static int send_callback(WOLFSSL*, char* buf, int sz, void* ctx);
 

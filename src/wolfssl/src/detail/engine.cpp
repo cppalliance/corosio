@@ -37,6 +37,9 @@ namespace {
 // Large enough to hold the largest possible TLS record.
 constexpr std::size_t staging_size = std::size_t{17} * 1024;
 
+// Maximum plaintext bytes in a single TLS record (RFC 5246 / RFC 8446).
+constexpr std::size_t max_record_plaintext = std::size_t{16} * 1024;
+
 inline bool
 is_zero_return_error(int err) noexcept
 {
@@ -719,13 +722,37 @@ engine::recv_callback(WOLFSSL*, char* buf, int sz, void* ctx)
 int
 engine::send_callback(WOLFSSL*, char* buf, int sz, void* ctx)
 {
-    auto* self = static_cast<engine*>(ctx);
+    auto* self   = static_cast<engine*>(ctx);
+    auto const n = static_cast<std::size_t>(sz);
 
-    std::size_t available = self->out_.size() - self->out_len_;
-    if (available == 0)
+    if (self->in_write_)
+    {
+        // Never return WANT_WRITE during a single-record wolfSSL_write:
+        // wolfSSL relies on its internal outputBuffer staying non-empty
+        // to resume an interrupted SendData, and a concurrent
+        // wolfSSL_read (e.g. a TLS 1.3 KeyUpdate response) flushes that
+        // buffer, causing a retry to re-encrypt already-sent plaintext.
+        if (self->out_len_ + n > self->out_.size())
+        {
+            try
+            {
+                self->out_.resize(self->out_len_ + n);
+            }
+            catch (...)
+            {
+                return WOLFSSL_CBIO_ERR_GENERAL;
+            }
+        }
+        std::memcpy(self->out_.data() + self->out_len_, buf, n);
+        self->out_len_ += n;
+        return sz;
+    }
+
+    if (self->out_len_ >= staging_size)
         return WOLFSSL_CBIO_ERR_WANT_WRITE;
 
-    std::size_t to_copy = (std::min)(available, static_cast<std::size_t>(sz));
+    std::size_t available = staging_size - self->out_len_;
+    std::size_t to_copy   = (std::min)(available, n);
     std::memcpy(self->out_.data() + self->out_len_, buf, to_copy);
     self->out_len_ += to_copy;
 
@@ -966,8 +993,24 @@ engine::perform(engine_op op, void* data, std::size_t len)
         ret = wolfSSL_read(ssl_, data, static_cast<int>(len));
         break;
     case engine_op::write:
-        ret = wolfSSL_write(ssl_, data, static_cast<int>(len));
+    {
+        // Flush before starting a new record when staging is already
+        // at or above staging_size so out_ remains bounded.
+        if (out_len_ >= staging_size)
+            return {engine_want::output_then_retry, {}, 0};
+
+        // Clamp to one TLS record and ensure out_ can absorb the whole
+        // encrypted record before entering wolfSSL's C frame, so
+        // wolfSSL_write never parks mid-record on WANT_WRITE.
+        std::size_t const chunk = (std::min)(len, max_record_plaintext);
+        if (out_.size() < out_len_ + staging_size)
+            out_.resize(out_len_ + staging_size);
+
+        in_write_ = true;
+        ret       = wolfSSL_write(ssl_, data, static_cast<int>(chunk));
+        in_write_ = false;
         break;
+    }
     case engine_op::shutdown:
     {
         // Both close_notifies already exchanged: the bidirectional close
