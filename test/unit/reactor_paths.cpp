@@ -14,6 +14,7 @@
 // close-during-pending-op races.
 
 #include <boost/corosio/detail/platform.hpp>
+#include <boost/corosio/detail/scheduler.hpp>
 
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
@@ -1875,6 +1876,60 @@ struct reactor_paths_test
         BOOST_TEST(moved_rd_ec == std::errc::bad_file_descriptor);
         BOOST_TEST(moved_wr_ec == std::errc::bad_file_descriptor);
     }
+
+    void testLargeTimeoutClamping()
+    {
+        // A 64-bit timeout_us that wraps to 0 when truncated to int
+        // must clamp to INT_MAX rather than turning into a 0ms poll.
+        if constexpr (sizeof(long) >= 8)
+        {
+            io_context ioc(Backend);
+            auto ex     = ioc.get_executor();
+            auto& sched = detail::get_scheduler(ioc);
+
+            bool fired = false;
+            auto t     = [&]() -> capy::task<> {
+                std::ignore = co_await corosio::delay(
+                    std::chrono::milliseconds(20));
+                fired = true;
+            };
+            capy::run_async(ex)(t());
+            // Park the timer so wait_one() enters the reactor.
+            BOOST_TEST_EQ(ioc.poll(), 1u);
+
+            constexpr long wrap_zero_us =
+                static_cast<long>(4294967296LL * 1000LL);
+            BOOST_TEST_EQ(sched.wait_one(wrap_zero_us), 1u);
+            BOOST_TEST(fired);
+        }
+
+        // LONG_MAX wait_one and very long timer delay must not overflow
+        // or cause select() EINVAL.
+        {
+            io_context ioc(Backend);
+            auto ex     = ioc.get_executor();
+            auto& sched = detail::get_scheduler(ioc);
+
+            bool short_fired = false;
+            auto long_wait   = [&]() -> capy::task<> {
+                std::ignore =
+                    co_await corosio::delay(std::chrono::hours(100000));
+            };
+            auto short_wait = [&]() -> capy::task<> {
+                std::ignore = co_await corosio::delay(
+                    std::chrono::milliseconds(20));
+                short_fired = true;
+            };
+            capy::run_async(ex)(long_wait());
+            capy::run_async(ex)(short_wait());
+            BOOST_TEST_EQ(ioc.poll(), 2u);
+
+            BOOST_TEST_EQ(
+                sched.wait_one((std::numeric_limits<long>::max)()), 1u);
+            BOOST_TEST(short_fired);
+            ioc.stop();
+        }
+    }
 #endif
 
     void testUnopenedSocketOpsBeforeRun()
@@ -1971,6 +2026,7 @@ struct reactor_paths_test
         testLocalStreamWriteEAGAIN();
         testShutdownWithParkedOps();
         testNativeLocalAcceptorWaitClosedAndMovedFrom();
+        testLargeTimeoutClamping();
 #endif
     }
 };

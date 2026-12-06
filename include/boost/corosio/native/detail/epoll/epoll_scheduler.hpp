@@ -403,7 +403,11 @@ epoll_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     else if (timeout_us < 0)
         timeout_ms = -1;
     else
-        timeout_ms = static_cast<int>((timeout_us + 999) / 1000);
+    {
+        long ms = timeout_us / 1000 + (timeout_us % 1000 != 0 ? 1 : 0);
+        timeout_ms = static_cast<int>(
+            (std::min)(ms, static_cast<long>((std::numeric_limits<int>::max)())));
+    }
 
     if (lock.owns_lock())
         lock.unlock();
