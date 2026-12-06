@@ -750,9 +750,77 @@ struct iocp_paths_test
         BOOST_TEST_EQ(ok.load(), num_threads);
     }
 
+    // Reopening an acceptor and racing accept() with a cross-thread stop
+    // must not race on listen_socket or pass a stale handle to CancelIoEx.
+    void testAcceptStopRaceAfterReopen()
+    {
+        io_context ioc(iocp, 2);
+        auto ex = ioc.get_executor();
+
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(family::v4));
+        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+
+        // Complete one cancelled accept so acc_.listen_socket is populated,
+        // then close and reopen on a fresh socket handle.
+        {
+            std::stop_source ss;
+            tcp_socket peer(ioc);
+            std::error_code ec;
+            capy::run_async(ex, ss.get_token())([&]() -> capy::task<> {
+                auto [e] = co_await acc.accept(peer);
+                ec       = e;
+            }());
+            capy::run_async(ex)([&]() -> capy::task<> {
+                ss.request_stop();
+                co_return;
+            }());
+            ioc.run();
+            ioc.restart();
+            BOOST_TEST(ec == capy::cond::canceled);
+        }
+
+        acc.close();
+        BOOST_TEST(!acc.open(family::v4));
+        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+
+        std::atomic<bool> quit{false};
+        std::vector<std::thread> runners;
+        for (int i = 0; i < 2; ++i)
+            runners.emplace_back([&] {
+                while (!quit.load(std::memory_order_acquire))
+                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
+            });
+
+        for (int i = 0; i < 100; ++i)
+        {
+            std::stop_source ss;
+            tcp_socket peer(ioc);
+            std::atomic<bool> done{false};
+            capy::run_async(ex, ss.get_token())(
+                [](tcp_acceptor& a, tcp_socket& p,
+                   std::atomic<bool>& d) -> capy::task<> {
+                    std::ignore = co_await a.accept(p);
+                    d.store(true, std::memory_order_release);
+                }(acc, peer, done));
+            ss.request_stop();
+            for (int k = 0; k < 400 && !done.load(std::memory_order_acquire); ++k)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            BOOST_TEST(done.load(std::memory_order_acquire));
+        }
+
+        acc.close();
+        quit.store(true, std::memory_order_release);
+        for (auto& t : runners)
+            t.join();
+    }
+
     void run()
     {
         testConcurrentWsaInit();
+        testAcceptStopRaceAfterReopen();
         testStopCancelsLocalStreamOps();
         testStopCancelsAcceptorWaits();
         testAssignValidation();
