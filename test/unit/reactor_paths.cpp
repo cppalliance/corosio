@@ -2094,6 +2094,50 @@ struct reactor_paths_test
             BOOST_TEST(fired);
         }
     }
+
+    void testWaitReadClosedRawFdReturnsEbadf()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        int fds[2];
+        BOOST_TEST_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+        int fl = ::fcntl(fds[0], F_GETFL, 0);
+        BOOST_TEST(fl != -1);
+        BOOST_TEST_EQ(::fcntl(fds[0], F_SETFL, fl | O_NONBLOCK), 0);
+
+        local_stream_socket s(ioc);
+        BOOST_TEST(!s.assign(fds[0]));
+
+        // Close the raw fd behind the socket's back so poll() reports POLLNVAL.
+        BOOST_TEST_EQ(::close(fds[0]), 0);
+
+        std::error_code wait_ec;
+        bool done   = false;
+        auto waiter = [&]() -> capy::task<> {
+            auto [ec] = co_await s.wait(wait_type::read);
+            wait_ec   = ec;
+            done      = true;
+        };
+        capy::run_async(ex)(waiter());
+        ioc.run();
+
+        BOOST_TEST(done);
+        BOOST_TEST(wait_ec == std::errc::bad_file_descriptor);
+
+        ::close(fds[1]);
+    }
+
+    void testIpv6AcceptorBindsIpv4Loopback()
+    {
+        io_context ioc(Backend);
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(family::v6));
+        BOOST_TEST(!acc.set_option(socket_option::v6_only(false)));
+
+        auto ec = acc.bind(endpoint(ipv4_address::loopback(), 0));
+        BOOST_TEST(!ec);
+    }
 #endif
 
     void testUnopenedSocketOpsBeforeRun()
@@ -2194,6 +2238,8 @@ struct reactor_paths_test
         testRunOneIgnoresZeroHandlerWakeup();
         testWaitErrorPeerResetWakesPromptly();
         testSubMicrosecondTimerAndWaitOneBudget();
+        testWaitReadClosedRawFdReturnsEbadf();
+        testIpv6AcceptorBindsIpv4Loopback();
 #endif
     }
 };

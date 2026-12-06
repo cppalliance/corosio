@@ -255,6 +255,11 @@ struct reactor_wait_op : Base
             err = (errno == EAGAIN || errno == EWOULDBLOCK) ? ENOMEM : errno;
             return true;
         }
+        if (r > 0 && (pfd.revents & POLLNVAL))
+        {
+            err = EBADF;
+            return true;
+        }
         return r != 0;
     }
 
