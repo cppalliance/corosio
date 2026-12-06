@@ -149,12 +149,12 @@ local_stream_accept_op::do_complete(
 
     op->stop_cb.reset();
 
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
 
     if (op->ec_out)
     {
-        if (op->cancelled.load(std::memory_order_acquire))
+        if (is_cancelled)
             *op->ec_out = capy::error::canceled;
         else if (op->dwError != 0)
             *op->ec_out = iocp_make_err(op->dwError, /*accept_path=*/true);

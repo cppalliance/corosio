@@ -204,16 +204,18 @@ recv_from_op::do_complete(
         return;
     }
 
+    op->stop_cb.reset();
+
     // Extract source endpoint on success
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
     if (success && op->source_out)
     {
         *op->source_out = from_sockaddr(op->source_storage);
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->invoke_handler(is_cancelled);
 }
 
 // Connected-mode cancellation
@@ -281,9 +283,11 @@ udp_connect_op::do_complete(
         return;
     }
 
+    op->stop_cb.reset();
+
     // Cache endpoints on success
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
     if (success)
     {
         std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
@@ -301,7 +305,7 @@ udp_connect_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->invoke_handler(is_cancelled);
 }
 
 inline void

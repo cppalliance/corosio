@@ -227,8 +227,10 @@ local_stream_connect_op::do_complete(
         return;
     }
 
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
+    op->stop_cb.reset();
+
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
     if (success)
     {
         std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
@@ -254,7 +256,7 @@ local_stream_connect_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->invoke_handler(is_cancelled);
 }
 
 // ============================================================
