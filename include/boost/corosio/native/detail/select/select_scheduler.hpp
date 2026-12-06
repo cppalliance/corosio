@@ -329,12 +329,15 @@ select_scheduler::calculate_timeout(long requested_timeout_us) const
         std::chrono::duration_cast<std::chrono::microseconds>(nearest - now)
             .count();
 
-    constexpr auto long_max =
-        static_cast<long long>((std::numeric_limits<long>::max)());
+    // macOS/BSD select() rejects tv_sec >= 100'000'000 with EINVAL.
+    constexpr long long max_select_us = 3600LL * 24 * 1000000;
+    constexpr auto max_cap = (std::min)(
+        static_cast<long long>((std::numeric_limits<long>::max)()),
+        max_select_us);
     auto capped_timer_us =
         (std::min)((std::max)(static_cast<long long>(timer_timeout_us),
                               static_cast<long long>(0)),
-                   long_max);
+                   max_cap);
 
     if (requested_timeout_us < 0)
         return static_cast<long>(capped_timer_us);
@@ -422,8 +425,12 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     struct timeval* tv_ptr = nullptr;
     if (effective_timeout_us >= 0)
     {
-        tv.tv_sec  = effective_timeout_us / 1000000;
-        tv.tv_usec = effective_timeout_us % 1000000;
+        constexpr long long max_select_us = 3600LL * 24 * 1000000;
+        long long clamped_us =
+            (std::min)(static_cast<long long>(effective_timeout_us),
+                       max_select_us);
+        tv.tv_sec  = static_cast<decltype(tv.tv_sec)>(clamped_us / 1000000);
+        tv.tv_usec = static_cast<decltype(tv.tv_usec)>(clamped_us % 1000000);
         tv_ptr     = &tv;
     }
 
