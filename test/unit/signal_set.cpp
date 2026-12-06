@@ -33,6 +33,7 @@
 
 #include "context.hpp"
 #include "test_suite.hpp"
+#include "valgrind.hpp"
 
 #if BOOST_COROSIO_POSIX
 #include <boost/corosio/native/detail/posix/posix_signal_service.hpp>
@@ -1561,6 +1562,9 @@ struct signal_set_test
 #ifdef SIGRTMAX
     void testAddSigrtmax()
     {
+        // Valgrind reserves SIGRTMAX (SIGRT32) internally and ignores sigaction.
+        if (test::running_under_valgrind())
+            return;
         io_context ioc(Backend);
         signal_set s(ioc);
         BOOST_TEST(!s.add(SIGRTMAX));
