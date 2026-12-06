@@ -1050,17 +1050,20 @@ protected:
             }
             else if (event && !waiters_.empty())
             {
-                // Claim the head waiter atomically. If the canceller
-                // already won the race (cancelled was already true),
-                // leave the waiter in the list for cancel_waiter to
-                // remove and dispatch with operation_aborted; park the
-                // new_fd so the next waiter consumes it.
-                auto* head_w = waiters_.front();
-                if (!head_w->cancelled.exchange(
-                        true, std::memory_order_acq_rel))
+                // Walk waiters_ to claim the first unclaimed waiter.
+                // Cancelled waiters remain in waiters_ until
+                // cancel_waiter removes and dispatches them.
+                waiters_.for_each([&](accept_node* w) {
+                    if (!matched &&
+                        !w->cancelled.exchange(
+                            true, std::memory_order_acq_rel))
+                    {
+                        matched = w;
+                    }
+                });
+                if (matched)
                 {
-                    waiters_.pop_front();
-                    matched = head_w;
+                    waiters_.remove(matched);
                 }
                 else if (new_fd >= 0)
                 {
