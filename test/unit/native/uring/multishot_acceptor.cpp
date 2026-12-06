@@ -30,6 +30,7 @@
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/wait_type.hpp>
 
+#include <boost/capy/cond.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
@@ -171,6 +172,21 @@ struct family_probe_socket : tcp_socket
     corosio::family impl_family() const noexcept
     {
         return static_cast<tcp_socket::implementation*>(h_.get())->family();
+    }
+};
+
+// Exposes the underlying uring_tcp_acceptor so tests can latch
+// closing_ (via abort_all()) while the descriptor is still open.
+struct closing_probe_acceptor : tcp_acceptor
+{
+    explicit closing_probe_acceptor(capy::execution_context& ctx)
+        : tcp_acceptor(ctx)
+    {
+    }
+
+    detail::uring_tcp_acceptor* impl() noexcept
+    {
+        return static_cast<detail::uring_tcp_acceptor*>(h_.get());
     }
 };
 
@@ -1255,6 +1271,43 @@ struct multishot_acceptor_test
         reap(ioc);
     }
 
+    // Entering dispatch_or_queue's parking path after closing_ is
+    // latched (e.g. via abort_all() or a concurrent close/release)
+    // must complete the accept with canceled instead of parking a
+    // waiter that start_multishot() refuses to arm (GitHub #449).
+    void testAcceptWhileClosingCompletesCanceled()
+    {
+        uring_test_context ctx;
+        auto ex = ctx.get_executor();
+
+        closing_probe_acceptor acc(ctx);
+        BOOST_TEST(!acc.open());
+        test::must_ok(acc.set_option(socket_option::reuse_address(true)));
+        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+
+        acc.impl()->abort_all();
+
+        bool done = false;
+        std::error_code accept_ec;
+        capy::run_async(ex)(
+            [](tcp_acceptor& a, bool& finished,
+               std::error_code& out) -> capy::task<> {
+                auto [ec, peer] = co_await a.accept();
+                out             = ec;
+                finished        = true;
+            }(acc, done, accept_ec));
+
+        ctx.restart();
+        std::ignore = ctx.run_for(std::chrono::milliseconds(500));
+        BOOST_TEST(done);
+        BOOST_TEST(accept_ec == capy::cond::canceled);
+
+        acc.close();
+        reap(ctx);
+        BOOST_TEST_EQ(ctx.inflight(), 0);
+    }
+
     void run()
     {
         testContextConstructs();
@@ -1275,6 +1328,7 @@ struct multishot_acceptor_test
         testLocalStreamBounded();
         testMultishotBatchDistinctPeers();
         testLocalStreamUnnamedThenNamedPeer();
+        testAcceptWhileClosingCompletesCanceled();
         testMultiThreadedAcceptStress();
     }
 };

@@ -848,10 +848,11 @@ public:
         bool arm           = false;
         {
             std::lock_guard lk(mutex_);
-            if (w->cancelled.load(std::memory_order_acquire))
+            if (w->cancelled.load(std::memory_order_acquire) || closing_)
             {
-                // Canceller already fired (pre-stopped token); it saw
-                // queued == false and left completion to us.
+                // Canceller already fired (pre-stopped token), or the
+                // acceptor began closing before we parked; complete
+                // here rather than stranding the waiter.
                 was_cancelled = true;
             }
             else if (!take_ready_locked(w))
