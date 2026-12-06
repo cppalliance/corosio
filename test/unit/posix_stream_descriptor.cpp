@@ -271,7 +271,7 @@ struct posix_stream_descriptor_test
             ready      = true;
         };
         auto writer = [&]() -> capy::task<> {
-            co_await delay(std::chrono::milliseconds(10));
+            (void)co_await delay(std::chrono::milliseconds(10));
             char const msg[] = "z";
             BOOST_TEST_EQ(::write(fds[1], msg, 1), 1);
         };
@@ -325,7 +325,7 @@ struct posix_stream_descriptor_test
             ready = true;
         };
         auto drainer = [&]() -> capy::task<> {
-            co_await delay(std::chrono::milliseconds(10));
+            (void)co_await delay(std::chrono::milliseconds(10));
             BOOST_TEST_EQ(ready, false); // still parked on the full pipe
             char sink[8192];
             BOOST_TEST(::read(fds[0], sink, sizeof(sink)) > 0);
@@ -547,7 +547,7 @@ struct posix_stream_descriptor_test
             done = true;
         };
         auto closer = [&]() -> capy::task<> {
-            co_await delay(std::chrono::milliseconds(10));
+            (void)co_await delay(std::chrono::milliseconds(10));
             BOOST_TEST_EQ(done, false); // still parked on the empty pipe
             ::close(fds[1]);
 
@@ -555,7 +555,7 @@ struct posix_stream_descriptor_test
             // hangup fails the assertions below instead of wedging
             // ioc.run() for good.
             for (int i = 0; i < 50 && !done; ++i)
-                co_await delay(std::chrono::milliseconds(10));
+                (void)co_await delay(std::chrono::milliseconds(10));
             if (!done)
                 d.cancel();
         };
@@ -596,14 +596,14 @@ struct posix_stream_descriptor_test
                 done       = true;
             };
             auto closer = [&]() -> capy::task<> {
-                co_await delay(std::chrono::milliseconds(10));
+                (void)co_await delay(std::chrono::milliseconds(10));
                 if (!close_before_wait)
                 {
                     BOOST_TEST_EQ(done, false); // parked, pipe still open
                     ::close(fds[1]);
                 }
                 for (int i = 0; i < 50 && !done; ++i)
-                    co_await delay(std::chrono::milliseconds(10));
+                    (void)co_await delay(std::chrono::milliseconds(10));
                 if (!done)
                     d.cancel();
             };
@@ -749,7 +749,7 @@ struct posix_stream_descriptor_test
             done = true;
         };
         auto closer = [&]() -> capy::task<> {
-            co_await delay(std::chrono::milliseconds(10));
+            (void)co_await delay(std::chrono::milliseconds(10));
             BOOST_TEST_EQ(done, false); // still parked on the full pipe
             ::close(fds[0]);
         };
@@ -790,14 +790,14 @@ struct posix_stream_descriptor_test
             done       = true;
         };
         auto closer = [&]() -> capy::task<> {
-            co_await delay(std::chrono::milliseconds(10));
+            (void)co_await delay(std::chrono::milliseconds(10));
             BOOST_TEST_EQ(done, false); // still parked, no error yet
             ::close(fds[0]);
 
             // Bound the wait: a backend that never reports this as an
             // exceptional condition would otherwise park it for good.
             for (int i = 0; i < 20 && !done; ++i)
-                co_await delay(std::chrono::milliseconds(10));
+                (void)co_await delay(std::chrono::milliseconds(10));
             if (!done)
                 d.cancel();
         };
@@ -1032,14 +1032,14 @@ struct posix_stream_descriptor_test
             done       = true;
         };
         auto closer = [&]() -> capy::task<> {
-            co_await delay(std::chrono::milliseconds(10));
+            (void)co_await delay(std::chrono::milliseconds(10));
             BOOST_TEST_EQ(done, false); // still parked, no error yet
             if (leave_data)
                 BOOST_TEST_EQ(::write(fds[1], "x", 1), 1);
             ::close(fds[1]);
 
             for (int i = 0; i < 20 && !done; ++i)
-                co_await delay(std::chrono::milliseconds(10));
+                (void)co_await delay(std::chrono::milliseconds(10));
             if (!done)
                 d.cancel();
         };
