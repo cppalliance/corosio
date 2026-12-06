@@ -1980,6 +1980,51 @@ struct reactor_paths_test
 
         ::close(fds[1]);
     }
+
+    void testWaitErrorPeerResetWakesPromptly()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+        auto [client, server] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        std::error_code wait_ec;
+        bool wait_done = false;
+        auto waiter    = [&]() -> capy::task<> {
+            auto [ec] = co_await client.wait(wait_type::error);
+            wait_ec   = ec;
+            wait_done = true;
+        };
+        auto resetter = [&]() -> capy::task<> {
+            std::ignore =
+                co_await corosio::delay(std::chrono::milliseconds(20));
+            struct linger lg{1, 0};
+            BOOST_TEST_EQ(
+                ::setsockopt(
+                    static_cast<int>(server.native_handle()), SOL_SOCKET,
+                    SO_LINGER, &lg, sizeof(lg)),
+                0);
+            server.close();
+        };
+
+        capy::run_async(ex)(waiter());
+        capy::run_async(ex)(resetter());
+
+        // Bounded run: without the select fix, wait(error) never wakes
+        // on peer RST.
+        std::ignore = ioc.run_for(std::chrono::milliseconds(500));
+
+        if (!wait_done)
+        {
+            client.cancel();
+            ioc.restart();
+            ioc.run();
+        }
+
+        BOOST_TEST(wait_done);
+        BOOST_TEST(wait_ec);
+        BOOST_TEST(wait_ec != capy::cond::canceled);
+    }
 #endif
 
     void testUnopenedSocketOpsBeforeRun()
@@ -2078,6 +2123,7 @@ struct reactor_paths_test
         testNativeLocalAcceptorWaitClosedAndMovedFrom();
         testLargeTimeoutClamping();
         testRunOneIgnoresZeroHandlerWakeup();
+        testWaitErrorPeerResetWakesPromptly();
 #endif
     }
 };

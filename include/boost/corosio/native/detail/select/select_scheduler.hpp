@@ -28,6 +28,7 @@
 #include <boost/corosio/detail/except.hpp>
 
 #include <sys/select.h>
+#include <poll.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -412,7 +413,22 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     {
         int fd = snapshot[i].fd;
         if (snapshot[i].want & reactor_event_read)
+        {
             FD_SET(fd, &read_fds);
+        }
+        else if (snapshot[i].want & reactor_event_error)
+        {
+            // POSIX select() reports socket errors (e.g. peer RST) and
+            // pipe hangups via readability rather than except_fds.
+            // Watch read_fds unless unread normal data is already
+            // sitting in the buffer (which would cause a busy loop).
+            pollfd pfd{};
+            pfd.fd     = fd;
+            pfd.events = POLLIN | POLLPRI;
+            if (::poll(&pfd, 1, 0) <= 0 ||
+                (pfd.revents & (POLLERR | POLLHUP | POLLPRI | POLLNVAL)))
+                FD_SET(fd, &read_fds);
+        }
         if (snapshot[i].want & reactor_event_write)
             FD_SET(fd, &write_fds);
         if (snapshot[i].want != 0)
@@ -472,7 +488,19 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
 
             std::uint32_t flags = 0;
             if (FD_ISSET(fd, &read_fds))
-                flags |= reactor_event_read;
+            {
+                if (snapshot[i].want & reactor_event_read)
+                    flags |= reactor_event_read;
+                if (snapshot[i].want & reactor_event_error)
+                {
+                    pollfd pfd{};
+                    pfd.fd     = fd;
+                    pfd.events = POLLPRI;
+                    if (::poll(&pfd, 1, 0) > 0 &&
+                        (pfd.revents & (POLLERR | POLLHUP | POLLPRI | POLLNVAL)))
+                        flags |= reactor_event_error;
+                }
+            }
             if (FD_ISSET(fd, &write_fds))
                 flags |= reactor_event_write;
             if (FD_ISSET(fd, &except_fds))

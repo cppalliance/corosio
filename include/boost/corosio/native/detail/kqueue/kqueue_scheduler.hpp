@@ -37,6 +37,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/event.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -526,8 +527,30 @@ kqueue_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         else if (event_buffer_[i].filter == EVFILT_WRITE)
             ready |= reactor_event_write;
 
-        if (event_buffer_[i].flags & (EV_ERROR | EV_EOF))
+        if (event_buffer_[i].flags & EV_ERROR)
             ready |= reactor_event_error;
+
+        if (event_buffer_[i].flags & EV_EOF)
+        {
+            if (event_buffer_[i].fflags != 0 ||
+                event_buffer_[i].filter == EVFILT_WRITE)
+            {
+                ready |= reactor_event_error;
+            }
+            else
+            {
+                // Clean peer close sets EV_EOF with fflags == 0 on
+                // EVFILT_READ for both pipes (hangup) and TCP sockets
+                // (FIN). Probe poll() so pipe hangups still wake
+                // wait(wait_type::error) while clean TCP FIN does not
+                // spuriously fail it with EIO.
+                pollfd pfd{};
+                pfd.fd = desc->fd;
+                if (::poll(&pfd, 1, 0) > 0 &&
+                    (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                    ready |= reactor_event_error;
+            }
+        }
 
 #if BOOST_COROSIO_TSAN
         // kevent hands the descriptor over in the kernel, where the
