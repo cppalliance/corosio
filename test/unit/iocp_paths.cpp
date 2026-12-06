@@ -1161,6 +1161,42 @@ struct iocp_paths_test
             t.join();
     }
 
+    // Invalid signal numbers must return invalid_argument without triggering
+    // the Windows UCRT invalid-parameter abort in ::signal().
+    void testInvalidSignalNumberRejected()
+    {
+        io_context ioc(iocp);
+        signal_set signals(ioc);
+        BOOST_TEST(signals.add(0) == std::errc::invalid_argument);
+        BOOST_TEST(signals.add(1) == std::errc::invalid_argument);
+        BOOST_TEST(signals.add(-1) == std::errc::invalid_argument);
+        BOOST_TEST(signals.add(999) == std::errc::invalid_argument);
+    }
+
+    // Resolver synchronous/asynchronous error and loopback resolution paths.
+    void testResolverLoopbackAndInvalid()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+        resolver r(ioc);
+
+        std::error_code ec1, ec2;
+        bool has_results = false;
+        capy::run_async(ex)([&]() -> capy::task<> {
+            auto [e1, r1] = co_await r.resolve("127.0.0.1", "80");
+            ec1           = e1;
+            has_results   = !r1.empty();
+            auto [e2, r2] = co_await r.resolve("", "");
+            std::ignore   = r2;
+            ec2           = e2;
+        }());
+        ioc.run();
+
+        BOOST_TEST(!ec1);
+        BOOST_TEST(has_results);
+        BOOST_TEST(!!ec2);
+    }
+
     void run()
     {
         testConcurrentWsaInit();
@@ -1170,6 +1206,8 @@ struct iocp_paths_test
         testDualStackUdpConnect();
         testConnectRetryAfterRefused();
         testCancelledCompletionDoesNotMutateEndpoints();
+        testInvalidSignalNumberRejected();
+        testResolverLoopbackAndInvalid();
         testStopCancelsLocalStreamOps();
         testStopCancelsAcceptorWaits();
         testAssignValidation();
