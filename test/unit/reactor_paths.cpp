@@ -1843,8 +1843,52 @@ struct reactor_paths_test
     }
 #endif
 
+    void testUnopenedSocketOpsBeforeRun()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        tcp_socket ts(ioc);
+        udp_socket us(ioc);
+
+        std::error_code connect_ec;
+        std::error_code recv_from_ec;
+        std::error_code recv_ec;
+
+        char buf[16];
+        endpoint src;
+
+        auto t1 = [&]() -> capy::task<> {
+            auto [ec] =
+                co_await ts.connect(endpoint(ipv4_address::loopback(), 1));
+            connect_ec = ec;
+        };
+        auto t2 = [&]() -> capy::task<> {
+            auto [ec, n] = co_await us.recv_from(
+                capy::mutable_buffer(buf, sizeof(buf)), src);
+            std::ignore  = n;
+            recv_from_ec = ec;
+        };
+        auto t3 = [&]() -> capy::task<> {
+            auto [ec, n] =
+                co_await us.recv(capy::mutable_buffer(buf, sizeof(buf)));
+            std::ignore = n;
+            recv_ec     = ec;
+        };
+
+        capy::run_async(ex)(t1());
+        capy::run_async(ex)(t2());
+        capy::run_async(ex)(t3());
+        ioc.run();
+
+        BOOST_TEST(connect_ec);
+        BOOST_TEST(recv_from_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(recv_ec == std::errc::bad_file_descriptor);
+    }
+
     void run()
     {
+        testUnopenedSocketOpsBeforeRun();
         testConcurrentReadWrite();
         testConnectFailureReportsError();
         testConnectErrorFiresWaitError();
