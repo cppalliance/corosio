@@ -30,6 +30,7 @@
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory_resource>
 #include <ratio>
 #include <stdexcept>
@@ -895,6 +896,60 @@ struct timeout_test
 #endif
     }
 
+    void testNaNDuration()
+    {
+        io_context ioc(Backend);
+        std::error_code result;
+        bool done = false;
+
+        auto task = [&]() -> capy::task<> {
+            auto [ec] = co_await timeout(
+                delay(std::chrono::seconds(10)),
+                std::chrono::duration<double>(
+                    std::numeric_limits<double>::quiet_NaN()));
+            result = ec;
+            done   = true;
+        };
+
+        capy::run_async(ioc.get_executor())(task());
+        ioc.run();
+
+        BOOST_TEST(done);
+        BOOST_TEST(result == capy::cond::timeout);
+    }
+
+    void testConcurrentParentStopVsInnerCancel()
+    {
+        io_context ioc(Backend, 2);
+        auto ex = ioc.get_executor();
+
+        for (int i = 0; i < 100; ++i)
+        {
+            std::stop_source parent;
+            std::error_code result;
+            std::atomic<bool> done{false};
+
+            auto task = [](std::error_code& out,
+                           std::atomic<bool>& finished) -> capy::task<> {
+                auto [ec] = co_await timeout(
+                    delay(std::chrono::seconds(60)), std::chrono::seconds(60));
+                out = ec;
+                finished.store(true, std::memory_order_release);
+            };
+
+            capy::run_async(ex, parent.get_token())(task(result, done));
+
+            std::thread stopper([&] { parent.request_stop(); });
+            ioc.restart();
+            ioc.run();
+            stopper.join();
+
+            BOOST_TEST(done.load(std::memory_order_acquire));
+            BOOST_TEST(result == capy::cond::canceled);
+            BOOST_TEST(result != capy::cond::timeout);
+        }
+    }
+
     void run()
     {
         testAllocFailureRestoresFrameAllocator();
@@ -924,6 +979,8 @@ struct timeout_test
         testNegativeExtremeDeadline();
         testPositiveExtremeDeadlineInnerWins();
         testInitiationStopRace();
+        testNaNDuration();
+        testConcurrentParentStopVsInnerCancel();
     }
 };
 
