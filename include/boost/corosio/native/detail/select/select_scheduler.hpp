@@ -171,6 +171,13 @@ inline select_scheduler::select_scheduler(capy::execution_context&, int)
     if (::pipe(pipe_fds_) < 0)
         detail::throw_system_error(make_err(errno), "pipe");
 
+    if (pipe_fds_[0] >= FD_SETSIZE)
+    {
+        ::close(pipe_fds_[0]);
+        ::close(pipe_fds_[1]);
+        detail::throw_system_error(make_err(EMFILE), "pipe");
+    }
+
     for (int i = 0; i < 2; ++i)
     {
         int flags = ::fcntl(pipe_fds_[i], F_GETFL, 0);
