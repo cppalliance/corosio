@@ -109,7 +109,9 @@ void
 complete_connect_op(Op& op)
 {
     op.stop_cb.reset();
-    op.socket_impl_->desc_state_.scheduler_->reset_inline_budget();
+    if (op.socket_impl_)
+        if (auto* sched = op.socket_impl_->desc_state_.scheduler_)
+            sched->reset_inline_budget();
 
     bool success =
         (op.errn == 0 && !op.cancelled.load(std::memory_order_acquire));
@@ -287,7 +289,9 @@ void
 complete_datagram_op(Op& op)
 {
     op.stop_cb.reset();
-    op.socket_impl_->desc_state_.scheduler_->reset_inline_budget();
+    if (op.socket_impl_)
+        if (auto* sched = op.socket_impl_->desc_state_.scheduler_)
+            sched->reset_inline_budget();
 
     // No EOF: a zero-length datagram is valid (success with 0 bytes).
     decode_results(
@@ -314,7 +318,9 @@ void
 complete_datagram_op(Op& op, Endpoint* source_out)
 {
     op.stop_cb.reset();
-    op.socket_impl_->desc_state_.scheduler_->reset_inline_budget();
+    if (op.socket_impl_)
+        if (auto* sched = op.socket_impl_->desc_state_.scheduler_)
+            sched->reset_inline_budget();
 
     // No EOF: a zero-length datagram is valid (success with 0 bytes).
     decode_results(
