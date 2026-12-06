@@ -440,6 +440,7 @@ win_tcp_socket::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
     BOOST_COROSIO_ASSERT(family_ == AF_UNSPEC);
+    BOOST_COROSIO_ASSERT(!bound_);
     // A connect completing on another thread while the socket closed
     // can still have written these.
     local_endpoint_  = endpoint{};
@@ -455,6 +456,7 @@ win_tcp_socket::set_socket(SOCKET s, int family) noexcept
 {
     socket_ = s;
     family_ = family;
+    bound_  = (s != INVALID_SOCKET);
 }
 
 inline void
@@ -487,8 +489,8 @@ win_tcp_socket::connect(
     svc_.work_started();
 
     // ConnectEx requires the socket to be bound. Skip if already bound
-    // (e.g. the caller used tcp_socket::bind() before connect).
-    if (local_endpoint_ == endpoint{})
+    // (e.g. via bind() or an earlier ConnectEx attempt).
+    if (!bound_)
     {
         sockaddr_storage bind_storage{};
         socklen_t bind_len;
@@ -518,6 +520,7 @@ win_tcp_socket::connect(
             svc_.on_completion(&op, ::WSAGetLastError(), 0);
             return std::noop_coroutine();
         }
+        bound_ = true;
     }
 
     auto connect_ex = svc_.connect_ex();
@@ -821,6 +824,7 @@ win_tcp_socket::close_socket() noexcept
     }
 
     family_ = AF_UNSPEC;
+    bound_  = false;
 
     // Clear cached endpoints
     local_endpoint_  = endpoint{};
@@ -877,6 +881,7 @@ win_tcp_socket::release_socket() noexcept
             dissociate_from_iocp(s);
             socket_          = INVALID_SOCKET;
             family_          = AF_UNSPEC;
+            bound_           = false;
             local_endpoint_  = endpoint{};
             remote_endpoint_ = endpoint{};
         }
@@ -1042,7 +1047,10 @@ win_tcp_service::assign_socket(win_tcp_socket& impl, native_handle_type fd)
     int local_len = sizeof(local_storage);
     if (::getsockname(
             sock, reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-        local_ep = detail::from_sockaddr(local_storage);
+    {
+        local_ep    = detail::from_sockaddr(local_storage);
+        impl.bound_ = true;
+    }
     sockaddr_storage remote_storage{};
     int remote_len = sizeof(remote_storage);
     if (::getpeername(
@@ -1065,6 +1073,8 @@ win_tcp_service::bind_socket(win_tcp_socket& impl, endpoint ep)
             sock, reinterpret_cast<sockaddr*>(&storage),
             static_cast<int>(addrlen)) == SOCKET_ERROR)
         return make_err(::WSAGetLastError());
+
+    impl.bound_ = true;
 
     // Cache local endpoint (resolves ephemeral port)
     sockaddr_storage local_storage{};

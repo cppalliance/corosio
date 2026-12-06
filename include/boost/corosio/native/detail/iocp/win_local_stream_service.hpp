@@ -349,6 +349,7 @@ inline void
 win_local_stream_socket::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
+    BOOST_COROSIO_ASSERT(!bound_);
     // A connect completing on another thread while the socket closed
     // can still have written these.
     local_endpoint_  = corosio::local_endpoint{};
@@ -363,6 +364,7 @@ inline void
 win_local_stream_socket::set_socket(SOCKET s) noexcept
 {
     socket_ = s;
+    bound_  = (s != INVALID_SOCKET);
 }
 
 inline void
@@ -396,7 +398,7 @@ win_local_stream_socket::connect(
 
     // ConnectEx requires the socket to be bound. For AF_UNIX,
     // bind to a family-only sockaddr_un (empty path).
-    if (local_endpoint_.empty())
+    if (!bound_)
     {
         un_sa_t bind_sa{};
         bind_sa.sun_family = AF_UNIX;
@@ -409,6 +411,7 @@ win_local_stream_socket::connect(
             svc_.on_completion(&op, ::WSAGetLastError(), 0);
             return std::noop_coroutine();
         }
+        bound_ = true;
     }
 
     auto connect_ex = svc_.connect_ex();
@@ -693,6 +696,7 @@ win_local_stream_socket::close_socket() noexcept
         socket_ = INVALID_SOCKET;
     }
 
+    bound_           = false;
     local_endpoint_  = corosio::local_endpoint{};
     remote_endpoint_ = corosio::local_endpoint{};
 }
@@ -747,6 +751,7 @@ win_local_stream_socket::release_socket() noexcept
             // socket either way.
             dissociate_from_iocp(s);
             socket_          = INVALID_SOCKET;
+            bound_           = false;
             local_endpoint_  = corosio::local_endpoint{};
             remote_endpoint_ = corosio::local_endpoint{};
         }
@@ -892,7 +897,10 @@ win_local_stream_service::assign_socket(
     int local_len = sizeof(local);
     corosio::local_endpoint lep{}, rep{};
     if (::getsockname(s, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
-        lep = from_sockaddr_local(local, static_cast<socklen_t>(local_len));
+    {
+        lep         = from_sockaddr_local(local, static_cast<socklen_t>(local_len));
+        sock.bound_ = true;
+    }
     sockaddr_storage remote{};
     int remote_len = sizeof(remote);
     if (::getpeername(s, reinterpret_cast<sockaddr*>(&remote), &remote_len) ==
