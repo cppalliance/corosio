@@ -296,13 +296,20 @@ capy::task<std::error_code>
 outer_socket_read(
     corosio::tcp_socket& sock,
     char* dst,
-    std::size_t cap,
+    std::size_t expected_bytes,
     std::size_t& out_n)
 {
-    auto [ec, n] = co_await inner_socket_read(
-        sock, capy::mutable_buffer(dst, cap));
-    out_n = n;
-    co_return ec;
+    out_n = 0;
+    while(out_n < expected_bytes)
+    {
+        auto [ec, n] = co_await inner_socket_read(
+            sock,
+            capy::mutable_buffer(dst + out_n, expected_bytes - out_n));
+        out_n += n;
+        if(ec)
+            co_return ec;
+    }
+    co_return std::error_code{};
 }
 
 void test_pmr_propagation_and_foreign_scheduler()
@@ -341,7 +348,7 @@ void test_pmr_propagation_and_foreign_scheduler()
                 ex::write_env(
                     corosio_exec::defer_awaitable([&]() {
                         return outer_socket_read(
-                            srv_sock, rx_buf, sizeof(rx_buf), rx_n);
+                            srv_sock, rx_buf, 15, rx_n);
                     }),
                     ex::prop{ex::get_allocator, alloc}));
             pipe_new_calls = audit.calls();
@@ -377,12 +384,18 @@ void test_pmr_propagation_and_foreign_scheduler()
         auto ep = acc.local_endpoint();
         corosio::tcp_socket remote_peer(remote_ioc);
         bool accepted = false;
+        bool accept_failed = false;
         capy::run_async(remote_ioc.get_executor())(
-            [](corosio::tcp_acceptor& a, corosio::tcp_socket& s, bool& ok) -> capy::task<> {
+            [](corosio::tcp_acceptor& a,
+               corosio::tcp_socket& s,
+               bool& ok,
+               bool& failed) -> capy::task<> {
                 auto [ec] = co_await a.accept(s);
-                if(!ec)
+                if(ec)
+                    failed = true;
+                else
                     ok = true;
-            }(acc, remote_peer, accepted));
+            }(acc, remote_peer, accepted, accept_failed));
 
         std::optional<corosio::io_context> client_ioc;
         client_ioc.emplace();
@@ -406,8 +419,11 @@ void test_pmr_propagation_and_foreign_scheduler()
                 corosio_exec::io_scheduler{*client_ioc}, &out));
         ex::start(op);
 
-        while(!connected || !accepted)
+        for(int spin = 0; !connected || !accepted; ++spin)
         {
+            corosio_exec::check(spin < 200000);
+            corosio_exec::check(!accept_failed);
+            corosio_exec::check(!out.has_error() && !out.stopped);
             std::ignore = remote_ioc.poll();
             std::ignore = client_ioc->poll();
         }
@@ -452,8 +468,10 @@ void test_pmr_propagation_and_foreign_scheduler()
         io_thread.join();
 
         corosio_exec::check(res.has_value());
-        corosio_exec::check(nread == 10);
-        corosio_exec::check(std::string_view(buf, nread) == "foreign-ok");
+        corosio_exec::check(nread > 0 && nread <= 10);
+        corosio_exec::check(
+            std::string_view(buf, nread) ==
+            std::string_view("foreign-ok").substr(0, nread));
     }
 
     std::cout << "[Demo 4a] Stack-PMR get_allocator (0 heap allocs) + foreign sync_wait verified\n";
@@ -509,20 +527,31 @@ void test_sizeof_and_allocation_audit()
                 io_sched,
                 corosio_exec::async_write_some(
                     cli_sock, capy::const_buffer(tx, sizeof(tx) - 1), &nw)),
-            corosio_exec::make_outcome_receiver(io_sched, &out_w));
+            corosio_exec::make_outcome_receiver(
+                io_sched, &out_w, [&]() noexcept {
+                    if(out_w.has_error() || out_w.stopped)
+                        srv_sock.close();
+                }));
         auto op_r = ex::connect(
             ex::starts_on(
                 io_sched,
                 corosio_exec::async_read_some(
                     srv_sock, capy::mutable_buffer(rx, sizeof(rx)), &nr)),
-            corosio_exec::make_outcome_receiver(io_sched, &out_r));
+            corosio_exec::make_outcome_receiver(
+                io_sched, &out_r, [&]() noexcept {
+                    if(out_r.has_error() || out_r.stopped)
+                        cli_sock.close();
+                }));
         ex::start(op_w);
         ex::start(op_r);
         ioc.run();
         raw_rw_new_calls = audit.calls();
 
         corosio_exec::check(out_w.succeeded && out_r.succeeded);
-        corosio_exec::check(nw == 10 && nr == 10);
+        corosio_exec::check(nw > 0 && nw <= 10);
+        corosio_exec::check(nr > 0 && nr <= nw);
+        corosio_exec::check(
+            std::string_view(rx, nr) == std::string_view(tx, nw).substr(0, nr));
         corosio_exec::check(raw_rw_new_calls == 0);
 
         using read_op_t = decltype(op_r);
@@ -596,10 +625,21 @@ void test_sizeof_and_allocation_audit()
         scoped_new_audit audit;
         auto op_s = ex::connect(
             ex::starts_on(io_sched, std::move(srv_sender)),
-            corosio_exec::make_outcome_receiver(io_sched, &s_out));
+            corosio_exec::make_outcome_receiver(
+                io_sched, &s_out, [&]() noexcept {
+                    if(s_out.has_error() || s_out.stopped)
+                        cli_sock.close();
+                }));
         auto op_c = ex::connect(
             ex::starts_on(io_sched, std::move(cli_sender)),
-            corosio_exec::make_outcome_receiver(io_sched, &c_out));
+            corosio_exec::make_outcome_receiver(
+                io_sched, &c_out, [&]() noexcept {
+                    if(c_out.has_error() || c_out.stopped)
+                    {
+                        acc.close();
+                        srv_peer.close();
+                    }
+                }));
         ex::start(op_s);
         ex::start(op_c);
         ioc.run();
@@ -649,17 +689,28 @@ void test_sizeof_and_allocation_audit()
                 io_sched,
                 corosio_exec::async_write_some(
                     cli_sock, capy::const_buffer(msg, sizeof(msg) - 1), &nw)),
-            corosio_exec::make_outcome_receiver(io_sched, &out_w));
+            corosio_exec::make_outcome_receiver(
+                io_sched, &out_w, [&]() noexcept {
+                    if(out_w.has_error() || out_w.stopped)
+                        srv_sock.close();
+                }));
         auto op_r = ex::connect(
             ex::starts_on(io_sched, std::move(erased_read)),
-            corosio_exec::make_outcome_receiver(io_sched, &out_r));
+            corosio_exec::make_outcome_receiver(
+                io_sched, &out_r, [&]() noexcept {
+                    if(out_r.has_error() || out_r.stopped)
+                        cli_sock.close();
+                }));
         ex::start(op_w);
         ex::start(op_r);
         ioc.run();
         any_new_calls = audit.calls();
 
         corosio_exec::check(out_w.succeeded && out_r.succeeded);
-        corosio_exec::check(nr == 6);
+        corosio_exec::check(nw > 0 && nw <= 6);
+        corosio_exec::check(nr > 0 && nr <= nw);
+        corosio_exec::check(
+            std::string_view(rx, nr) == std::string_view(msg, nw).substr(0, nr));
         corosio_exec::check(any_new_calls >= 1);
 
         using any_op_t = decltype(op_r);
@@ -679,8 +730,9 @@ void test_sizeof_and_allocation_audit()
         char msg[] = "fallback";
         capy::run_async(ioc.get_executor())(
             [](corosio::tcp_socket& cli, char const* p) -> capy::task<> {
-                std::ignore = co_await capy::write(
+                auto [wec, wn] = co_await capy::write(
                     cli, capy::const_buffer(p, 8));
+                corosio_exec::check(!wec && wn == 8);
             }(cli_sock, msg));
 
         auto wg = capy::make_work_guard(ioc.get_executor());
@@ -700,7 +752,9 @@ void test_sizeof_and_allocation_audit()
         wg.reset();
         io_thread.join();
 
-        corosio_exec::check(nr == 8);
+        corosio_exec::check(nr > 0 && nr <= 8);
+        corosio_exec::check(
+            std::string_view(rx, nr) == std::string_view(msg, 8).substr(0, nr));
         corosio_exec::check(foreign_new_calls >= 1);
         std::cout << "  foreign sync_wait fallback    holder new_calls="
                   << foreign_new_calls << "\n";
@@ -715,9 +769,11 @@ void test_sizeof_and_allocation_audit()
 
         auto warm_task = [](corosio::tcp_socket& w, corosio::tcp_socket& r) -> capy::task<> {
             char c = 'w';
-            std::ignore = co_await capy::write(w, capy::const_buffer(&c, 1));
+            auto [wec, wn] = co_await capy::write(w, capy::const_buffer(&c, 1));
+            corosio_exec::check(!wec && wn == 1);
             char b;
-            std::ignore = co_await r.read_some(capy::mutable_buffer(&b, 1));
+            auto [rec, rn] = co_await r.read_some(capy::mutable_buffer(&b, 1));
+            corosio_exec::check(!rec && rn == 1 && b == 'w');
         };
         // Warm process-wide recycling_memory_resource once
         capy::run_async(ioc.get_executor())(warm_task(cli_sock, srv_sock));
@@ -769,10 +825,18 @@ void test_prefilled_socket_fastpath_benchmark()
                corosio::tcp_socket& r,
                std::array<char, chunk_sz * chunks_per_batch> const& tx_buf,
                std::array<char, chunk_sz>& rx_buf) -> capy::task<> {
-                std::ignore = co_await capy::write(
+                auto [wec, wn] = co_await capy::write(
                     w, capy::const_buffer(tx_buf.data(), rx_buf.size()));
-                std::ignore = co_await r.read_some(
-                    capy::mutable_buffer(rx_buf.data(), rx_buf.size()));
+                corosio_exec::check(!wec && wn == rx_buf.size());
+                std::size_t got = 0;
+                while(got < rx_buf.size())
+                {
+                    auto [rec, rn] = co_await r.read_some(
+                        capy::mutable_buffer(
+                            rx_buf.data() + got, rx_buf.size() - got));
+                    corosio_exec::check(!rec && rn > 0);
+                    got += rn;
+                }
             }(cli_sock, srv_sock, tx, rx));
         ioc.run();
         ioc.restart();

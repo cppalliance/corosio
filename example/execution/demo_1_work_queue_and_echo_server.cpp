@@ -838,7 +838,9 @@ inline auto make_accept_loop(echo_server_core* srv)
                         e == std::errc::connection_reset))
                         return false;
                 }
+                srv->acc_.close();
                 srv->request_stop();
+                corosio_exec::check(srv->stopping_);
                 return true;
             })));
 }

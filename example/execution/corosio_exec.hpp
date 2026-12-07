@@ -2042,11 +2042,17 @@ class counting_scope
             }
             catch(...)
             {
-                std::ignore = c.release();
-                task_.reset();
-                auto* s = scope_;
-                std::pmr::polymorphic_allocator<>(mr_).delete_object(this);
-                s->count_.fetch_sub(1, std::memory_order_relaxed);
+                // If post() took ownership before throwing, ~coro_chain already
+                // invoked branch::on_abandon() which destroyed *this and
+                // decremented scope_->count_.
+                if(c)
+                {
+                    std::ignore = c.release();
+                    task_.reset();
+                    auto* s = scope_;
+                    std::pmr::polymorphic_allocator<>(mr_).delete_object(this);
+                    s->count_.fetch_sub(1, std::memory_order_relaxed);
+                }
                 throw;
             }
         }
