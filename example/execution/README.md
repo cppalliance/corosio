@@ -25,10 +25,16 @@ This directory shows how `std::execution` (tested against `NVIDIA/stdexec`) and 
 
 ## Building and running
 
+Requirements for building the opt-in execution examples (default C++20 library builds do not require these):
+
+- CMake 3.25.0 or newer when fetching `stdexec` automatically (or an installed `stdexec` >= 0.11.0 providing `stdexec::spawn` and `stdexec::counting_scope`)
+- Boost.Capy available either as a sibling `../capy` checkout or through a parent Boost superproject supplying `Boost::capy`
+- A C++23 compiler (verified with MSVC 19.51, GCC 16.2, and Clang 22.1)
+
 Configure with C++23 enabled and `BOOST_COROSIO_BUILD_EXECUTION_EXAMPLES=ON` (default `OFF` so regular C++20 Corosio builds do not require `stdexec`):
 
 ```sh
-cmake -B build-exec -DCMAKE_BUILD_TYPE=Release -DBOOST_COROSIO_BUILD_EXECUTION_EXAMPLES=ON
+cmake -B build-exec -DCMAKE_BUILD_TYPE=Release -DBOOST_COROSIO_BUILD_EXAMPLES=ON -DBOOST_COROSIO_BUILD_EXECUTION_EXAMPLES=ON
 cmake --build build-exec --target corosio_example_exec_smoke corosio_example_exec_demo_1 corosio_example_exec_demo_2 corosio_example_exec_demo_3 corosio_example_exec_demo_4 corosio_example_exec_demo_5
 ctest --test-dir build-exec -R corosio_example_exec_ --output-on-failure
 ```

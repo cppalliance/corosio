@@ -485,23 +485,17 @@ void test_pure_sender_continues_on_and_bulk()
                     srv_st.sock,
                     capy::const_buffer(
                         srv_st.tx_buf.data(), srv_st.tx_buf.size()));
-            })
-            | ex::then([&srv_st]() noexcept {
-                srv_st.sock.close();
-                srv_st.wg.reset();
-            })
-            | ex::upon_error([&srv_st](auto&& e) noexcept {
-                srv_st.sock.close();
-                srv_st.wg.reset();
-                if constexpr (std::is_same_v<
-                                  std::decay_t<decltype(e)>,
-                                  std::error_code>)
-                    srv_st.read_ec = e;
             });
 
         auto srv_op = ex::connect(
             ex::starts_on(io_sched, std::move(srv_sender)),
-            corosio_exec::make_outcome_receiver(io_sched, &srv_out));
+            corosio_exec::make_outcome_receiver(
+                io_sched,
+                &srv_out,
+                [&srv_st]() noexcept {
+                    srv_st.sock.close();
+                    srv_st.wg.reset();
+                }));
 
         std::string payload = make_test_payload('A');
         std::string client_reply;
@@ -735,10 +729,17 @@ void test_tcp_server_await_sender_offload()
         corosio_exec::check(!wec && wn == hdr.size());
 
         char buf[64]{};
-        auto [rec, rn] = co_await sock.read_some(
-            capy::mutable_buffer(buf, sizeof(buf)));
-        corosio_exec::check(!rec || rec == capy::cond::eof);
-        r3.assign(buf, rn);
+        for(;;)
+        {
+            auto [rec, rn] = co_await sock.read_some(
+                capy::mutable_buffer(buf, sizeof(buf)));
+            r3.append(buf, rn);
+            if(r3.find('\n') != std::string::npos || rec)
+            {
+                corosio_exec::check(!rec || rec == capy::cond::eof);
+                break;
+            }
+        }
         sock.close();
         finish_client();
     };

@@ -11,11 +11,11 @@ This demo shows how `std::execution` senders, non-coroutine `capy::work_node` ca
 
 `std::execution` gives us four clean concepts (`scheduler`, `sender`, `receiver`, `operation_state`) and lazy pipe composition. Corosio gives us production IOCP, `epoll`, `kqueue`, and `io_uring` sockets driven by `capy::work_queue` and `capy::root_work_base`.
 
-Instead of building a second event loop inside `std::execution`, `io_scheduler` maps `schedule()` directly onto `capy::work_node` (24 bytes, zero heap allocation). When `io_context` runs, every model executes in order on one reactor loop. When `io_context` shuts down mid-flight, queued sender operation states receive `set_stopped()`, and parked socket coroutine chains unwind cleanly from root to leaf.
+Instead of building a second event loop inside `std::execution`, `io_scheduler` maps `schedule()` directly onto `capy::work_node` (24 bytes, zero heap allocation). When `io_context` runs, every model executes in order on one reactor loop. When `io_context` shuts down mid-flight, queued sender operation states receive `set_stopped()`, and parked socket coroutine chains unwind cleanly from leaf to root.
 
 ## Step-by-step walkthrough
 
-1. **Derive `io_scheduler` from `capy::work_node`.** `schedule_op` inherits `capy::work_node`. Calling `start()` posts `work_item{this}` directly into `io_context` with no heap allocation. `do_resume` delivers `set_value()`, and `do_destroy` delivers `set_stopped()`.
+1. **Derive `schedule_op` from `capy::work_node`.** `io_scheduler::schedule_op` inherits `capy::work_node`. Calling `start()` checks the receiver stop token first and otherwise posts `work_item{this}` directly into `io_context` with no heap allocation. `do_resume` checks the receiver stop token (delivering `set_stopped()` if stopped, or `set_value()` otherwise), and `do_destroy` delivers `set_stopped()`.
 2. **Mix all four models on live loopback sockets (Part 1a).** `schedule()`, `intrusive_work_item`, `capy::task` over `write()`, and pure-sender `async_read_some` share the same `io_context` and complete cleanly.
 3. **Verify abrupt `~io_context()` teardown.** `defer_awaitable` builds `deep_socket_a -> deep_socket_b -> deep_socket_c` inside `start()` after installing the receiver's `pmr` allocator, opens a `tcp_socket` inside the leaf frame, and parks in `read_some()`. While a `schedule()` sender and a `work_node` callback also sit in the queue, `client_ioc` resets. Every `tcp_socket` unwinds (`c local`, `b local`, `a local`) while `io_context` services are still valid, `set_stopped()` reaches both sender receivers, and `tracking_memory_resource` reports zero live blocks.
 4. **Build the single-session echo pipeline (Part 1b, step 1).** `make_echo_session_sender` loops with `exec::repeat_until`: `async_read_some` reads into a fixed 4 KB buffer, `async_write` writes the full reply, and `upon_error` turns `capy::cond::eof` into loop completion (`true`) without throwing exceptions.
@@ -23,7 +23,7 @@ Instead of building a second event loop inside `std::execution`, `io_scheduler` 
 
 ## Tradeoffs and simplifications
 
-- **Fixed worker slots vs dynamic allocation:** Pre-allocating 4 `echo_slot` objects caps concurrency at 4 active connections in exchange for zero steady-state allocations per session. Demo 5 removes that fixed cap with `counting_scope`.
+- **Fixed worker slots vs dynamic allocation:** Preallocating 4 reusable `slot_t` records and operation-state storage caps concurrency at 4 active connections without dynamic per-session slot growth (though bridging `ex::inplace_stop_token` into `std::stop_source` allocates stop state on libstdc++ per adapted I/O op). Demo 5 removes that fixed cap with `counting_scope`.
 - **Error recording in `upon_error`:** `make_echo_session_sender` stores any unexpected `std::error_code` on `echo_session_state::ec` and exits the `repeat_until` loop cleanly on `eof`. This avoids `variant_sender` boilerplate at the session boundary.
 - **Socket lifetime rule on teardown:** `tcp_socket` destructors must run before `io_context::destroy()` frees socket services. Owning the socket inside the unwound coroutine frame guarantees safe teardown order.
 

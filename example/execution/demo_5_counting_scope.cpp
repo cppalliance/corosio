@@ -45,6 +45,19 @@ namespace capy = boost::capy;
 namespace ex = stdexec;
 using namespace std::chrono_literals;
 
+/*
+    Demo 5 overview:
+    - Part 5a pairs stdexec::counting_scope and stdexec::spawn with
+      io_scheduler::schedule() and upon_error adapters so dynamic pure-sender
+      sessions meet spawn's no-error completion requirement.
+    - Part 5b exercises corosio_exec::counting_scope backed by
+      capy::root_work_base across normal scope.join(), sibling stop on
+      exception, and abrupt ~io_context() teardown: during abandonment,
+      child socket branches unwind c -> b -> a and the last completed branch
+      resets joiner_, destroying the parked orchestrator frame without
+      resuming join() and leaving ~counting_scope() with count == 0.
+*/
+
 namespace {
 
 // Loopback server answering "echo:<id>\n" -> "ack:<id>\n" and holding "hold\n".
@@ -409,12 +422,22 @@ void test_root_work_counting_scope()
                             auto [wec, wn] = co_await capy::write(
                                 sock, capy::const_buffer(msg.data(), msg.size()));
                             corosio_exec::check(!wec && wn == msg.size());
+                            std::string reply;
                             char buf[64]{};
-                            auto [rec, rn] = co_await sock.read_some(
-                                capy::mutable_buffer(buf, sizeof(buf)));
-                            corosio_exec::check(!rec || rec == capy::cond::eof);
+                            for(;;)
+                            {
+                                auto [rec, rn] = co_await sock.read_some(
+                                    capy::mutable_buffer(buf, sizeof(buf)));
+                                reply.append(buf, rn);
+                                if(reply.find('\n') != std::string::npos || rec)
+                                {
+                                    corosio_exec::check(
+                                        !rec || rec == capy::cond::eof);
+                                    break;
+                                }
+                            }
                             corosio_exec::check(
-                                std::string_view(buf, rn) ==
+                                reply ==
                                 "ack:root-" + std::to_string(id) + "\n");
                             sock.close();
                             done.fetch_add(1, std::memory_order_relaxed);
@@ -450,12 +473,22 @@ void test_root_work_counting_scope()
                             auto [wec, wn] = co_await capy::write(
                                 sock, capy::const_buffer(msg.data(), msg.size()));
                             corosio_exec::check(!wec && wn == msg.size());
+                            std::string reply;
                             char buf[64]{};
-                            auto [rec, rn] = co_await sock.read_some(
-                                capy::mutable_buffer(buf, sizeof(buf)));
-                            corosio_exec::check(!rec || rec == capy::cond::eof);
+                            for(;;)
+                            {
+                                auto [rec, rn] = co_await sock.read_some(
+                                    capy::mutable_buffer(buf, sizeof(buf)));
+                                reply.append(buf, rn);
+                                if(reply.find('\n') != std::string::npos || rec)
+                                {
+                                    corosio_exec::check(
+                                        !rec || rec == capy::cond::eof);
+                                    break;
+                                }
+                            }
                             corosio_exec::check(
-                                std::string_view(buf, rn) ==
+                                reply ==
                                 "ack:mix-" + std::to_string(id) + "\n");
                             sock.close();
                             done.fetch_add(1, std::memory_order_relaxed);
@@ -498,11 +531,13 @@ void test_root_work_counting_scope()
             bool& sib_canceled,
             bool& caught) -> capy::task<void> {
             corosio_exec::counting_scope scope;
+            bool sibling_reading = false;
 
             scope.spawn(
                 ctx.get_executor(),
                 [](corosio::io_context& c,
                    corosio::endpoint ep_dest,
+                   bool& out_reading,
                    bool& out_canceled) -> capy::task<void> {
                     corosio::tcp_socket sock(c);
                     auto [cec] = co_await sock.connect(ep_dest);
@@ -511,19 +546,22 @@ void test_root_work_counting_scope()
                     auto [wec, wn] = co_await capy::write(
                         sock, capy::const_buffer(hold.data(), hold.size()));
                     corosio_exec::check(!wec && wn == hold.size());
+                    out_reading = true;
                     char buf;
                     auto [rec, rn] = co_await sock.read_some(
                         capy::mutable_buffer(&buf, 1));
                     out_canceled = (rec == capy::cond::canceled);
                     sock.close();
-                }(ctx, dest, sib_canceled));
+                }(ctx, dest, sibling_reading, sib_canceled));
 
             scope.spawn(
                 ctx.get_executor(),
-                []() -> capy::task<void> {
-                    std::ignore = co_await corosio::delay(25ms);
+                [](bool const& ready_flag) -> capy::task<void> {
+                    while(!ready_flag)
+                        std::ignore = co_await corosio::delay(2ms);
+                    std::ignore = co_await corosio::delay(10ms);
                     throw std::runtime_error("scope_branch_boom");
-                }());
+                }(sibling_reading));
 
             try
             {
@@ -588,13 +626,25 @@ void test_root_work_counting_scope()
                 std::vector<std::string>& log_out,
                 std::atomic<int>& conn_out) -> capy::task<void> {
                 corosio_exec::counting_scope scope;
-                scope.spawn(
-                    ctx.get_executor(),
-                    scope_deep_a(ctx, ep_dest, log_out, conn_out));
-                scope.spawn(
-                    ctx.get_executor(),
-                    scope_deep_a(ctx, ep_dest, log_out, conn_out));
+                std::exception_ptr spawn_err;
+                try
+                {
+                    scope.spawn(
+                        ctx.get_executor(),
+                        scope_deep_a(ctx, ep_dest, log_out, conn_out));
+                    scope.spawn(
+                        ctx.get_executor(),
+                        scope_deep_a(ctx, ep_dest, log_out, conn_out));
+                }
+                catch(...)
+                {
+                    spawn_err = std::current_exception();
+                }
+                if(spawn_err)
+                    scope.request_stop();
                 co_await scope.join();
+                if(spawn_err)
+                    std::rethrow_exception(spawn_err);
             }(*client_ioc, remote_ep, unwind_log, connected_count);
         };
 

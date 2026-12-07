@@ -2,9 +2,9 @@
 
 ## What this demo runs
 
-This demo implements an asynchronous HTTP/1.1 client with zero coroutine frames inside the client pipeline, paired with offline negative tests and a four-way comparison of partial-success read adapters.
+This demo implements a sender-composed asynchronous HTTP/1.1 client with zero user-authored coroutine frames inside the client pipeline, paired with offline negative tests and a four-way comparison of partial-success read adapters.
 
-- **Part 2a:** Runs a pure `stdexec` HTTP/1.1 `GET` pipeline against `http://boost.org/` by default (or any `http://host[:port][/path]` argument on the command line), printing the reply. Passing `--self-test` skips the external network call for offline CTest runs.
+- **Part 2a:** Runs a sender-composed `stdexec` HTTP/1.1 `GET` pipeline against `http://boost.org/` by default (or any `http://host[:port][/path]` argument on the command line), printing the reply. Passing `--self-test` skips the external network call for offline CTest runs. (Timed operations through `async_connect_for` and `async_read_some_for` delegate to `corosio::timeout`, which starts an internal `make_timeout` timer coroutine.)
 - **Part 2b:** Launches an in-process `corosio::tcp_server` over loopback and tests `GET /hello`, `connection_refused` on an unbound port, `corosio::timeout` expiry, and `corosio::delay` driving `inplace_stop_source::request_stop()`.
 - **Part 2c:** Compares four lossless ways to handle `(error_code, byte_count)` when a server sends partial chunks before TCP `FIN` without `Content-Length`.
 

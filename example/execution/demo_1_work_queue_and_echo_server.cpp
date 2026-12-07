@@ -217,12 +217,23 @@ void test_unified_queue_and_teardown()
                 l.emplace_back("coro:socket_write");
             }(cli_sock, log));
 
-        // 4. Pure stdexec pipeline reading from srv_sock via root_work_base
+        // 4. Pure stdexec pipeline reading full 4-byte payload from srv_sock
         char rbuf[8]{};
         std::size_t nread = 0;
+        std::size_t total_read = 0;
         auto op_read = ex::connect(
-            corosio_exec::async_read_some(
-                srv_sock, capy::mutable_buffer(rbuf, 4), &nread)
+            exec::repeat_until(
+                ex::let_value(ex::just(), [&]() {
+                    return corosio_exec::async_read_some(
+                        srv_sock,
+                        capy::mutable_buffer(rbuf + total_read, 4 - total_read),
+                        &nread);
+                })
+                | ex::then([&]() noexcept {
+                    total_read += nread;
+                    nread = 0;
+                    return total_read >= 4;
+                }))
             | ex::then([&]() noexcept {
                 log.emplace_back("sender:socket_read");
             }),
@@ -233,7 +244,7 @@ void test_unified_queue_and_teardown()
 
         corosio_exec::check(stopped == 0);
         corosio_exec::check(cb_node.ran);
-        corosio_exec::check(nread == 4);
+        corosio_exec::check(total_read == 4);
         corosio_exec::check(std::string_view(rbuf, 4) == "ping");
         corosio_exec::check(log.size() == 6);
         corosio_exec::check(log[0] == "sender:schedule");
@@ -284,8 +295,8 @@ void test_unified_queue_and_teardown()
     capy::run_async(remote_ioc.get_executor())(
         [](corosio::tcp_acceptor& a, corosio::tcp_socket& s, bool& ok) -> capy::task<> {
             auto [ec] = co_await a.accept(s);
-            if(!ec)
-                ok = true;
+            corosio_exec::check(!ec);
+            ok = true;
         }(remote_acc, remote_peer, remote_accepted));
 
     {
@@ -310,9 +321,10 @@ void test_unified_queue_and_teardown()
         ex::start(op_coro);
 
         // Drive both contexts until the TCP connection completes and deep_socket_c
-        // parks in read_some().
-        while(!connected || !remote_accepted)
+        // parks in read_some() (bounded to fail promptly if setup stalls).
+        for(int spin = 0; !connected || !remote_accepted; ++spin)
         {
+            corosio_exec::check(spin < 200000);
             std::ignore = remote_ioc.poll();
             std::ignore = client_ioc->poll();
         }
@@ -609,6 +621,8 @@ struct echo_server_core
                     }
                     else
                     {
+                        srv->saw_parked_waiter.store(
+                            true, std::memory_order_release);
                         srv->waiting_ = this;
                         srv->resume_waiting_ = [](void* p, slot_t* ready) noexcept {
                             auto* self = static_cast<op_state*>(p);
@@ -691,6 +705,7 @@ struct echo_server_core
     slot_t* current_slot_ = nullptr;
     bool accept_done_ = false;
     std::atomic<std::size_t> sessions_served_{0};
+    std::atomic<bool> saw_parked_waiter{false};
     std::size_t stop_after_sessions_ = 0;
 
     echo_server_core(
@@ -810,9 +825,20 @@ inline auto make_accept_loop(echo_server_core* srv)
                 srv->launch_current_slot();
                 return false;
             })
-            | ex::upon_error([srv](auto&&) noexcept {
+            | ex::upon_error([srv](auto&& e) noexcept {
                 if(auto* s = std::exchange(srv->current_slot_, nullptr))
                     srv->release_slot(s);
+                if constexpr (std::is_same_v<
+                                  std::decay_t<decltype(e)>,
+                                  std::error_code>)
+                {
+                    // Retry transient connection resets during accept unless stopping.
+                    if(!srv->stopping_ &&
+                       (e == std::errc::connection_aborted ||
+                        e == std::errc::connection_reset))
+                        return false;
+                }
+                srv->request_stop();
                 return true;
             })));
 }
@@ -859,6 +885,7 @@ capy::task<void> echo_client_task(
     corosio::io_context& ioc,
     corosio::endpoint ep,
     int client_id,
+    sender_echo_server& srv,
     int& ok_count)
 {
     corosio::tcp_socket sock(ioc);
@@ -875,6 +902,18 @@ capy::task<void> echo_client_task(
         sock, capy::mutable_buffer(reply.data(), reply.size()));
     corosio_exec::check(!rec && rn == msg.size());
     corosio_exec::check(reply == msg);
+
+    // Hold the first 4 slots open until the accept loop parks a waiter
+    // in pop_slot_sender, then release so queued clients 4..5 resume it.
+    if(client_id < 4)
+    {
+        for(int k = 0;
+            k < 500 && !srv.saw_parked_waiter.load(std::memory_order_acquire);
+            ++k)
+        {
+            std::ignore = co_await corosio::delay(std::chrono::milliseconds(1));
+        }
+    }
 
     sock.close();
     ++ok_count;
@@ -900,11 +939,12 @@ void test_concurrent_echo_server()
     for(int i = 0; i < num_clients; ++i)
     {
         capy::run_async(ioc.get_executor())(
-            echo_client_task(ioc, ep, i, ok_count));
+            echo_client_task(ioc, ep, i, srv, ok_count));
     }
 
     ioc.run();
 
+    corosio_exec::check(srv.saw_parked_waiter.load(std::memory_order_acquire));
     corosio_exec::check(ok_count == num_clients);
     corosio_exec::check(srv.sessions_served() == num_clients);
 

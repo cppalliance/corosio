@@ -49,6 +49,19 @@
 #include <malloc.h>
 #endif
 
+/*
+    Demo 4 overview:
+    - Global operator new / operator delete hooks count allocations only when
+      g_track_depth > 0 inside a scoped_new_audit window, separating one-time
+      socket and context setup from steady-state operation costs.
+    - Stack-backed PMR memory_resource instances and tracking_memory_resource
+      must outlive every coroutine frame allocated from them; defer_awaitable
+      destroys aw_ (unwinding any coroutine frames) before destroying the
+      deferred factory or returning control to the caller.
+    - Pre-filled loopback socket benchmarks use captureless parameter-passing
+      coroutines and count actual read_some completions in both loops.
+*/
+
 namespace {
 
 std::atomic<int> g_track_depth{0};
@@ -740,7 +753,7 @@ void test_prefilled_socket_fastpath_benchmark()
     // Helper: pre-fill chunks_per_batch * chunk_sz bytes into writer, then drain
     // with reader inside one ioc.run() tick per batch so data is already in the
     // kernel socket buffer when each read_some starts.
-    auto bench_capy_task = [&]() -> std::pair<double, std::size_t> {
+    auto bench_capy_task = [&]() -> std::tuple<double, std::size_t, std::size_t> {
         corosio::io_context ioc;
         auto [ec, srv_sock, cli_sock] = corosio::test::make_socket_pair(ioc);
         corosio_exec::check(!ec);
@@ -752,56 +765,68 @@ void test_prefilled_socket_fastpath_benchmark()
 
         // Warm recycling allocator
         capy::run_async(ioc.get_executor())(
-            [&]() -> capy::task<> {
+            [](corosio::tcp_socket& w,
+               corosio::tcp_socket& r,
+               std::array<char, chunk_sz * chunks_per_batch> const& tx_buf,
+               std::array<char, chunk_sz>& rx_buf) -> capy::task<> {
                 std::ignore = co_await capy::write(
-                    cli_sock, capy::const_buffer(tx.data(), chunk_sz));
-                std::ignore = co_await srv_sock.read_some(
-                    capy::mutable_buffer(rx.data(), chunk_sz));
-            }());
+                    w, capy::const_buffer(tx_buf.data(), rx_buf.size()));
+                std::ignore = co_await r.read_some(
+                    capy::mutable_buffer(rx_buf.data(), rx_buf.size()));
+            }(cli_sock, srv_sock, tx, rx));
         ioc.run();
         ioc.restart();
 
         std::size_t total_read = 0;
+        std::size_t capy_read_ops = 0;
         scoped_new_audit audit;
         auto t0 = std::chrono::steady_clock::now();
 
         for(int b = 0; b < num_batches; ++b)
         {
             capy::run_async(ioc.get_executor())(
-                [&]() -> capy::task<> {
+                [](corosio::tcp_socket& w,
+                   std::array<char, chunk_sz * chunks_per_batch> const& data)
+                    -> capy::task<> {
                     auto [wec, wn] = co_await capy::write(
-                        cli_sock, capy::const_buffer(tx.data(), tx.size()));
-                    corosio_exec::check(!wec && wn == tx.size());
-                }());
+                        w, capy::const_buffer(data.data(), data.size()));
+                    corosio_exec::check(!wec && wn == data.size());
+                }(cli_sock, tx));
             ioc.run();
             ioc.restart();
 
             capy::run_async(ioc.get_executor())(
-                [&]() -> capy::task<> {
+                [](corosio::tcp_socket& r,
+                   std::array<char, chunk_sz>& buf,
+                   std::size_t target_bytes,
+                   std::size_t& out_read,
+                   std::size_t& out_ops) -> capy::task<> {
                     std::size_t batch_read = 0;
-                    while(batch_read < tx.size())
+                    while(batch_read < target_bytes)
                     {
-                        auto rem = std::min(chunk_sz, tx.size() - batch_read);
-                        auto [rec, rn] = co_await srv_sock.read_some(
-                            capy::mutable_buffer(rx.data(), rem));
+                        auto rem = std::min(buf.size(), target_bytes - batch_read);
+                        auto [rec, rn] = co_await r.read_some(
+                            capy::mutable_buffer(buf.data(), rem));
                         corosio_exec::check(!rec && rn > 0);
+                        ++out_ops;
                         batch_read += rn;
                     }
-                    total_read += batch_read;
-                }());
+                    out_read += batch_read;
+                }(srv_sock, rx, tx.size(), total_read, capy_read_ops));
             ioc.run();
             ioc.restart();
         }
 
         auto t1 = std::chrono::steady_clock::now();
         corosio_exec::check(total_read == total_ops * chunk_sz);
+        corosio_exec::check(capy_read_ops >= total_ops);
         double ns_per_op =
             std::chrono::duration<double, std::nano>(t1 - t0).count() /
-            static_cast<double>(total_ops);
-        return {ns_per_op, audit.calls()};
+            static_cast<double>(capy_read_ops);
+        return std::tuple{ns_per_op, audit.calls(), capy_read_ops};
     };
 
-    auto bench_pure_stdexec = [&]() -> std::pair<double, std::size_t> {
+    auto bench_pure_stdexec = [&]() -> std::tuple<double, std::size_t, std::size_t> {
         corosio::io_context ioc;
         corosio_exec::io_scheduler sched(ioc);
         auto [ec, srv_sock, cli_sock] = corosio::test::make_socket_pair(ioc);
@@ -813,6 +838,7 @@ void test_prefilled_socket_fastpath_benchmark()
         std::array<char, chunk_sz> rx{};
 
         std::size_t total_read = 0;
+        std::size_t stdexec_read_ops = 0;
         scoped_new_audit audit;
         auto t0 = std::chrono::steady_clock::now();
 
@@ -835,6 +861,7 @@ void test_prefilled_socket_fastpath_benchmark()
                 })
                 | ex::then([&]() noexcept {
                     corosio_exec::check(nread > 0);
+                    ++stdexec_read_ops;
                     batch_read += nread;
                     nread = 0;
                     return batch_read >= tx.size();
@@ -848,21 +875,23 @@ void test_prefilled_socket_fastpath_benchmark()
 
         auto t1 = std::chrono::steady_clock::now();
         corosio_exec::check(total_read == total_ops * chunk_sz);
+        corosio_exec::check(stdexec_read_ops >= total_ops);
         double ns_per_op =
             std::chrono::duration<double, std::nano>(t1 - t0).count() /
-            static_cast<double>(total_ops);
-        return {ns_per_op, audit.calls()};
+            static_cast<double>(stdexec_read_ops);
+        return std::tuple{ns_per_op, audit.calls(), stdexec_read_ops};
     };
 
-    auto [capy_ns, capy_allocs] = bench_capy_task();
-    auto [stdexec_ns, stdexec_allocs] = bench_pure_stdexec();
+    auto [capy_ns, capy_allocs, capy_ops] = bench_capy_task();
+    auto [stdexec_ns, stdexec_allocs, stdexec_ops] = bench_pure_stdexec();
 
     corosio_exec::check(capy_allocs == 0);
     corosio_exec::check(stdexec_allocs == 0);
 
     std::cout << std::fixed << std::setprecision(1)
-              << "[Demo 4c] Pre-filled socket fast-path (" << total_ops
-              << " x " << chunk_sz << "B ops): "
+              << "[Demo 4c] Pre-filled socket fast-path (" << capy_ops
+              << " capy reads, " << stdexec_ops << " stdexec reads; max "
+              << chunk_sz << "B/read): "
               << "capy::task=" << capy_ns << " ns/op (allocs=" << capy_allocs
               << "), pure stdexec=" << stdexec_ns
               << " ns/op (allocs=" << stdexec_allocs << ")\n";

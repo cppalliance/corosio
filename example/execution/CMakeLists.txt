@@ -7,7 +7,7 @@
 # Official repository: https://github.com/cppalliance/corosio
 #
 
-find_package(stdexec CONFIG QUIET)
+find_package(stdexec 0.11.0 CONFIG QUIET)
 if(NOT stdexec_FOUND)
     include(FetchContent)
     set(_corosio_saved_build_testing "${BUILD_TESTING}")

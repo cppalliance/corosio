@@ -30,8 +30,10 @@
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/ex/root_promise_base.hpp>
 #include <boost/capy/ex/work.hpp>
+#include <boost/capy/ex/work_guard.hpp>
 #include <boost/capy/results.hpp>
 
+#include <exec/completion_signatures.hpp>
 #include <exec/repeat_until.hpp>
 #include <stdexec/execution.hpp>
 
@@ -298,8 +300,14 @@ class io_scheduler
             }
             catch(...)
             {
-                std::ignore = w.release();
-                ex::set_error(std::move(rcvr_), std::current_exception());
+                // If post() took ownership before throwing (such as IOCP
+                // post_deferred allocating fallback), ~work_item already
+                // delivered set_stopped() and may have destroyed *this.
+                if(w)
+                {
+                    std::ignore = w.release();
+                    ex::set_error(std::move(rcvr_), std::current_exception());
+                }
             }
         }
     };
@@ -441,7 +449,13 @@ auto make_sigs()
         "as_results_sender, or wrap in capy::task<std::error_code>.");
 
     constexpr bool nothrow_resume =
-        noexcept(std::declval<A&>().await_resume()) && !ExtraCanThrow;
+        noexcept(std::declval<A&>().await_ready()) &&
+        noexcept(capy::detail::call_await_suspend(
+            std::declval<A*>(),
+            std::coroutine_handle<>{},
+            static_cast<capy::await_context const*>(nullptr))) &&
+        noexcept(std::declval<A&>().await_resume()) &&
+        !ExtraCanThrow;
 
     auto base = [] {
         if constexpr (std::is_void_v<R>)
@@ -742,6 +756,13 @@ struct awaitable_op_state
     awaitable_op_state& operator=(awaitable_op_state const&) = delete;
     awaitable_op_state& operator=(awaitable_op_state&&) = delete;
 
+    void reset_awaitable() noexcept
+    {
+        aw_.reset();
+        if constexpr (Deferred)
+            fn_.reset();
+    }
+
     void on_resume() noexcept
     {
         complete();
@@ -750,7 +771,7 @@ struct awaitable_op_state
     void on_abandon() noexcept
     {
         stop_cb_.reset();
-        aw_.reset();
+        reset_awaitable();
         ex::set_stopped(std::move(rcvr_));
     }
 
@@ -772,7 +793,7 @@ struct awaitable_op_state
             }
             catch(...)
             {
-                aw_.reset();
+                reset_awaitable();
                 ex::set_error(std::move(rcvr_), std::current_exception());
             }
         }
@@ -783,16 +804,14 @@ struct awaitable_op_state
         if constexpr (RawResult)
         {
             auto result = aw_->await_resume();
-            aw_.reset();
-            if(this->env_.stop_token.stop_requested())
-                ex::set_stopped(std::move(rcvr_));
-            else
-                ex::set_value(std::move(rcvr_), std::move(result));
+            reset_awaitable();
+            // Raw results must preserve both ec and payload even if stop raced.
+            ex::set_value(std::move(rcvr_), std::move(result));
         }
         else if constexpr (std::is_void_v<result_type>)
         {
             aw_->await_resume();
-            aw_.reset();
+            reset_awaitable();
             if(this->env_.stop_token.stop_requested())
                 ex::set_stopped(std::move(rcvr_));
             else
@@ -801,7 +820,7 @@ struct awaitable_op_state
         else if constexpr (is_ec_outcome_v<result_type>)
         {
             auto result = aw_->await_resume();
-            aw_.reset();
+            reset_awaitable();
             std::error_code ec;
             if constexpr (std::is_same_v<result_type, std::error_code>)
                 ec = result;
@@ -820,7 +839,7 @@ struct awaitable_op_state
         else
         {
             auto result = aw_->await_resume();
-            aw_.reset();
+            reset_awaitable();
             if(this->env_.stop_token.stop_requested())
                 ex::set_stopped(std::move(rcvr_));
             else
@@ -896,12 +915,6 @@ struct awaitable_op_state
 
             auto h = this->bind_chain(io_ex, st, fa);
 
-            if(aw_->await_ready())
-            {
-                complete();
-                return;
-            }
-
             struct tls_guard
             {
                 std::pmr::memory_resource* saved =
@@ -913,31 +926,32 @@ struct awaitable_op_state
             } guard;
             capy::set_current_frame_allocator(fa);
 
-            if constexpr (Deferred)
+            bool ready = false;
+            std::coroutine_handle<> resumed = std::noop_coroutine();
+            try
             {
-                if constexpr (noexcept((*fn_)()))
-                {
+                if constexpr (Deferred)
                     aw_.emplace((*fn_)());
-                    fn_.reset();
-                }
-                else
+                ready = aw_->await_ready();
+                if(!ready)
                 {
-                    try
-                    {
-                        aw_.emplace((*fn_)());
-                        fn_.reset();
-                    }
-                    catch(...)
-                    {
-                        fn_.reset();
-                        ex::set_error(std::move(rcvr_), std::current_exception());
-                        return;
-                    }
+                    resumed =
+                        capy::detail::call_await_suspend(&*aw_, h, &this->env_);
                 }
             }
+            catch(...)
+            {
+                stop_cb_.reset();
+                reset_awaitable();
+                ex::set_error(std::move(rcvr_), std::current_exception());
+                return;
+            }
 
-            auto resumed =
-                capy::detail::call_await_suspend(&*aw_, h, &this->env_);
+            if(ready)
+            {
+                complete();
+                return;
+            }
             if(resumed != std::noop_coroutine())
                 resumed.resume();
         }
@@ -1096,9 +1110,15 @@ struct results_awaitable_sender
     template<class Sndr, class Env>
     static consteval auto get_completion_signatures() noexcept
     {
-        constexpr bool nothrow_resume =
-            noexcept(std::declval<std::decay_t<CtxAw>&>().await_resume());
-        if constexpr (nothrow_resume)
+        using A = std::decay_t<CtxAw>;
+        constexpr bool nothrow_all =
+            noexcept(std::declval<A&>().await_ready()) &&
+            noexcept(capy::detail::call_await_suspend(
+                std::declval<A*>(),
+                std::coroutine_handle<>{},
+                static_cast<capy::await_context const*>(nullptr))) &&
+            noexcept(std::declval<A&>().await_resume());
+        if constexpr (nothrow_all)
             return ex::completion_signatures<
                 ex::set_value_t(result_type),
                 ex::set_stopped_t()>{};
@@ -1305,14 +1325,26 @@ struct split_ec_sender
 
     Sender sndr_;
 
-    template<class Sndr, class... Env>
-    static consteval auto get_completion_signatures() noexcept
+    template<class Self, class... Env>
+    static consteval auto get_completion_signatures()
     {
-        return ex::completion_signatures<
-            ex::set_value_t(),
-            ex::set_error_t(std::error_code),
-            ex::set_error_t(std::exception_ptr),
-            ex::set_stopped_t()>{};
+        auto child = exec::get_child_completion_signatures<Self, Sender, Env...>();
+        auto value_fn = []<class... Args>() {
+            if constexpr (
+                sizeof...(Args) == 1 &&
+                (std::is_same_v<std::decay_t<Args>, std::error_code> && ...))
+            {
+                return ex::completion_signatures<
+                    ex::set_value_t(),
+                    ex::set_error_t(std::error_code),
+                    ex::set_stopped_t()>{};
+            }
+            else
+            {
+                return ex::completion_signatures<ex::set_value_t(Args...)>{};
+            }
+        };
+        return exec::transform_completion_signatures(child, value_fn);
     }
 
     template<class Receiver>
@@ -1416,19 +1448,153 @@ namespace detail {
 struct stopped_t {};
 struct operation_cancelled {};
 
+class executor_scheduler
+{
+    capy::executor_ref ex_{};
+
+    template<class Receiver>
+    struct schedule_op final : capy::work_node
+    {
+        using operation_state_concept = ex::operation_state_t;
+
+        capy::executor_ref ex_;
+        Receiver rcvr_;
+
+        schedule_op(capy::executor_ref ex, Receiver rcvr) noexcept
+            : capy::work_node{{&do_resume, &do_destroy}, nullptr}
+            , ex_(ex)
+            , rcvr_(std::move(rcvr))
+        {
+        }
+
+        schedule_op(schedule_op const&) = delete;
+        schedule_op& operator=(schedule_op const&) = delete;
+        schedule_op(schedule_op&&) = delete;
+        schedule_op& operator=(schedule_op&&) = delete;
+
+        static void BOOST_CAPY_CORO_ABI do_resume(capy::frame_cb* p) noexcept
+        {
+            auto* self = static_cast<schedule_op*>(p);
+            auto st = ex::get_stop_token(ex::get_env(self->rcvr_));
+            if constexpr (!ex::unstoppable_token<decltype(st)>)
+            {
+                if(st.stop_requested())
+                {
+                    ex::set_stopped(std::move(self->rcvr_));
+                    return;
+                }
+            }
+            ex::set_value(std::move(self->rcvr_));
+        }
+
+        static void BOOST_CAPY_CORO_ABI do_destroy(capy::frame_cb* p) noexcept
+        {
+            auto* self = static_cast<schedule_op*>(p);
+            ex::set_stopped(std::move(self->rcvr_));
+        }
+
+        void start() noexcept
+        {
+            auto st = ex::get_stop_token(ex::get_env(rcvr_));
+            if constexpr (!ex::unstoppable_token<decltype(st)>)
+            {
+                if(st.stop_requested())
+                {
+                    ex::set_stopped(std::move(rcvr_));
+                    return;
+                }
+            }
+
+            capy::work_item w{this};
+            try
+            {
+                ex_.post(std::move(w));
+            }
+            catch(...)
+            {
+                if(w)
+                {
+                    std::ignore = w.release();
+                    ex::set_error(std::move(rcvr_), std::current_exception());
+                }
+            }
+        }
+    };
+
+    struct schedule_sender
+    {
+        using sender_concept = ex::sender_t;
+
+        capy::executor_ref ex_;
+
+        struct env_t
+        {
+            capy::executor_ref ex_;
+
+            auto query(
+                ex::get_completion_scheduler_t<ex::set_value_t> const&)
+                const noexcept -> executor_scheduler
+            {
+                return executor_scheduler{ex_};
+            }
+        };
+
+        env_t get_env() const noexcept { return {ex_}; }
+
+        template<class Sndr, class... Env>
+        static consteval auto get_completion_signatures() noexcept
+        {
+            return ex::completion_signatures<
+                ex::set_value_t(),
+                ex::set_error_t(std::exception_ptr),
+                ex::set_stopped_t()>{};
+        }
+
+        template<class Receiver>
+        auto connect(Receiver rcvr) const noexcept
+            -> schedule_op<Receiver>
+        {
+            return schedule_op<Receiver>{ex_, std::move(rcvr)};
+        }
+    };
+
+public:
+    using scheduler_concept = ex::scheduler_t;
+
+    executor_scheduler() = default;
+
+    explicit executor_scheduler(capy::executor_ref ex) noexcept
+        : ex_(ex)
+    {
+    }
+
+    schedule_sender schedule() const noexcept
+    {
+        return schedule_sender{ex_};
+    }
+
+    auto query(get_context_executor_t const&) const noexcept
+        -> capy::executor_ref
+    {
+        return ex_;
+    }
+
+    bool operator==(executor_scheduler const&) const noexcept = default;
+};
+
 struct bridge_env
 {
-    io_scheduler sched_{};
+    executor_scheduler sched_{};
     std::stop_token st_{};
 
     auto query(ex::get_start_scheduler_t const&) const noexcept
-        -> io_scheduler
+        -> executor_scheduler
     {
         return sched_;
     }
 
     auto query(ex::get_scheduler_t const&) const noexcept
-        -> io_scheduler
+        -> executor_scheduler
     {
         return sched_;
     }
@@ -1493,7 +1659,7 @@ struct bridge_receiver
 
     auto get_env() const noexcept -> bridge_env
     {
-        return {io_scheduler{io_ctx_}, env_->stop_token};
+        return {executor_scheduler{env_->executor}, env_->stop_token};
     }
 
     void finish() noexcept
@@ -1511,7 +1677,15 @@ struct bridge_receiver
     template<class... Args>
     void set_value(Args&&... args) && noexcept
     {
-        result_->template emplace<1>(std::forward<Args>(args)...);
+        try
+        {
+            result_->template emplace<1>(std::forward<Args>(args)...);
+        }
+        catch(...)
+        {
+            constexpr auto idx = HasEc ? 3 : 2;
+            result_->template emplace<idx>(std::current_exception());
+        }
         finish();
     }
 
@@ -1600,9 +1774,18 @@ struct [[nodiscard]] sender_awaitable
         auto* ioc = env->executor.context().target<corosio::io_context>();
         if(ioc)
             ioc->get_executor().on_work_started();
-        ::new (op_buf_) op_state_type(ex::connect(
-            std::move(sndr_),
-            receiver_type{&result_, &chain_, env, &done_, ioc}));
+        try
+        {
+            ::new (op_buf_) op_state_type(ex::connect(
+                std::move(sndr_),
+                receiver_type{&result_, &chain_, env, &done_, ioc}));
+        }
+        catch(...)
+        {
+            if(ioc)
+                ioc->get_executor().on_work_finished();
+            throw;
+        }
         op_constructed_ = true;
         ex::start(*std::launder(reinterpret_cast<op_state_type*>(op_buf_)));
 
@@ -1796,10 +1979,15 @@ sender_outcome run_sender(
     StopToken st = {})
 {
     sender_outcome out;
+    std::optional<capy::work_guard<corosio::io_context::executor_type>> wg(
+        std::in_place, ioc.get_executor());
     auto op = ex::connect(
         ex::starts_on(io_scheduler{ioc}, std::forward<Sender>(sndr)),
-        outcome_receiver<noop_done, StopToken>{
-            io_scheduler{ioc}, std::move(st), &out, {}});
+        make_outcome_receiver(
+            io_scheduler{ioc},
+            std::move(st),
+            &out,
+            [&wg]() noexcept { wg.reset(); }));
     ex::start(op);
     ioc.run();
     return out;
@@ -1856,8 +2044,9 @@ class counting_scope
             {
                 std::ignore = c.release();
                 task_.reset();
+                auto* s = scope_;
                 std::pmr::polymorphic_allocator<>(mr_).delete_object(this);
-                scope_->count_.fetch_sub(1, std::memory_order_relaxed);
+                s->count_.fetch_sub(1, std::memory_order_relaxed);
                 throw;
             }
         }

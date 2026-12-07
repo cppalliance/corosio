@@ -28,12 +28,28 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
+
+/*
+    Demo 2 overview:
+    - http_client_state holds all socket, resolver, buffer, and outcome fields
+      by value outside the sender expressions so async_read_some / async_write
+      side-channel pointers (&st.chunk_read, &st.total_written) stay valid
+      across completions, error recovery, and cancellation.
+    - Side-channel byte counts (*out_) are always written in
+      out_awaitable::await_resume() before the bridge evaluates ec, so
+      upon_error/let_error handlers always inspect st.chunk_read first before
+      handling eof or any transfer error.
+    - Loopback server tests tie srv.stop() to atomic completion counters inside
+      outcome_receiver callbacks before srv.join().
+*/
 
 namespace corosio = boost::corosio;
 namespace capy = boost::capy;
@@ -66,6 +82,10 @@ parse_http_url(std::string_view url)
             return std::nullopt;
         url.remove_prefix(scheme_pos + 3);
     }
+
+    // Strip any #fragment before separating authority and path (keeping ?query).
+    if(auto hash_pos = url.find('#'); hash_pos != std::string_view::npos)
+        url = url.substr(0, hash_pos);
 
     auto slash_pos = url.find('/');
     std::string_view authority =
@@ -122,7 +142,7 @@ parse_http_url(std::string_view url)
 }
 
 // ---------------------------------------------------------------------------
-// Pure-sender HTTP/1.1 client state and pipeline (zero coroutine frames)
+// Sender-composed HTTP/1.1 client state and pipeline (zero user coroutines)
 // ---------------------------------------------------------------------------
 
 struct http_client_state
@@ -140,6 +160,7 @@ struct http_client_state
     std::size_t chunk_read = 0;
     std::string response;
     std::error_code read_ec{};
+    std::exception_ptr eptr{};
     std::chrono::milliseconds connect_timeout{5000};
     std::chrono::milliseconds read_timeout{5000};
 
@@ -192,15 +213,30 @@ auto make_http_get_sender(http_client_state& st)
                     if constexpr (std::is_same_v<
                                       std::decay_t<decltype(e)>,
                                       std::error_code>)
+                    {
                         st.connect_ec = e;
-                    ++st.ep_idx;
-                    return st.ep_idx >= st.endpoints.size();
+                        ++st.ep_idx;
+                        return st.ep_idx >= st.endpoints.size();
+                    }
+                    else if constexpr (std::is_same_v<
+                                           std::decay_t<decltype(e)>,
+                                           std::exception_ptr>)
+                    {
+                        st.eptr = std::move(e);
+                    }
+                    else
+                    {
+                        st.eptr = std::make_exception_ptr(e);
+                    }
+                    return true;
                 }));
         })
         | ex::let_value([&st]() {
             return corosio_exec::split_ec(
                 ex::just()
-                | ex::then([&st]() noexcept -> std::error_code {
+                | ex::then([&st]() -> std::error_code {
+                    if(st.eptr)
+                        std::rethrow_exception(st.eptr);
                     if(st.connected)
                         return {};
                     if(st.connect_ec)
@@ -223,12 +259,12 @@ auto make_http_get_sender(http_client_state& st)
                         &st.chunk_read,
                         st.read_timeout);
                 })
-                | ex::then([&st]() noexcept {
+                | ex::then([&st]() {
                     st.response.append(st.buf.data(), st.chunk_read);
                     st.chunk_read = 0;
                     return false;
                 })
-                | ex::upon_error([&st](auto&& e) noexcept {
+                | ex::upon_error([&st](auto&& e) {
                     // Always preserve partial bytes received alongside eof/reset.
                     if(st.chunk_read > 0)
                     {
@@ -243,13 +279,25 @@ auto make_http_get_sender(http_client_state& st)
                             return true;
                         st.read_ec = e;
                     }
+                    else if constexpr (std::is_same_v<
+                                           std::decay_t<decltype(e)>,
+                                           std::exception_ptr>)
+                    {
+                        st.eptr = std::move(e);
+                    }
+                    else
+                    {
+                        st.eptr = std::make_exception_ptr(e);
+                    }
                     return true;
                 }));
         })
         | ex::let_value([&st]() {
             return corosio_exec::split_ec(
                 ex::just()
-                | ex::then([&st]() noexcept -> std::error_code {
+                | ex::then([&st]() -> std::error_code {
+                    if(st.eptr)
+                        std::rethrow_exception(st.eptr);
                     return st.read_ec;
                 }));
         });
@@ -620,12 +668,12 @@ void test_lossless_ec_n_patterns()
                             capy::mutable_buffer(buf_1.data(), buf_1.size()),
                             &n_1);
                     })
-                    | ex::then([&]() noexcept {
+                    | ex::then([&]() {
                         out_1.append(buf_1.data(), n_1);
                         n_1 = 0;
                         return false;
                     })
-                    | ex::upon_error([&](auto&& e) noexcept {
+                    | ex::upon_error([&](auto&& e) {
                         if(n_1 > 0)
                         {
                             out_1.append(buf_1.data(), n_1);
@@ -637,6 +685,12 @@ void test_lossless_ec_n_patterns()
                         {
                             if(e != capy::cond::eof)
                                 ec_1 = e;
+                        }
+                        else if constexpr (std::is_same_v<
+                                               std::decay_t<decltype(e)>,
+                                               std::exception_ptr>)
+                        {
+                            std::rethrow_exception(e);
                         }
                         return true;
                     }));
@@ -667,7 +721,7 @@ void test_lossless_ec_n_patterns()
                             sock_2.read_some(
                                 capy::mutable_buffer(buf_2.data(), buf_2.size())));
                     })
-                    | ex::then([&](capy::results<std::size_t> r) noexcept {
+                    | ex::then([&](capy::results<std::size_t> r) {
                         auto [ec, n] = r;
                         out_2.append(buf_2.data(), n);
                         if(ec)
@@ -775,6 +829,79 @@ void test_lossless_ec_n_patterns()
     corosio_exec::check(http_body(out_2) == expected_body);
     corosio_exec::check(http_body(out_3) == expected_body);
     corosio_exec::check(http_body(out_4) == expected_body);
+
+    // Deterministic partial-bytes-with-error verification: simulate a read
+    // completing with both 5 payload bytes and connection_reset so all
+    // adapters are proven to preserve partial data alongside an error.
+    {
+        struct partial_error_awaitable
+        {
+            char* dst;
+            std::string_view chunk;
+            std::error_code err;
+
+            bool await_ready() noexcept
+            {
+                std::memcpy(dst, chunk.data(), chunk.size());
+                return true;
+            }
+            bool await_suspend(
+                std::coroutine_handle<>, capy::await_context const*) noexcept
+            {
+                return false;
+            }
+            capy::results<std::size_t> await_resume() noexcept
+            {
+                return {err, chunk.size()};
+            }
+        };
+
+        auto const reset_ec = std::make_error_code(std::errc::connection_reset);
+
+        ioc.restart();
+
+        // Pattern A: out_awaitable preserves 5 bytes and forwards connection_reset
+        std::array<char, 8> buf_a{};
+        std::size_t n_a = 0;
+        auto aw_a = partial_error_awaitable{buf_a.data(), "hello", reset_ec};
+        auto out_a = corosio_exec::run_sender(
+            ioc,
+            corosio_exec::out_awaitable<partial_error_awaitable, std::size_t*>(
+                aw_a, &n_a));
+        ioc.restart();
+        corosio_exec::check(!out_a.succeeded && out_a.ec == reset_ec);
+        corosio_exec::check(n_a == 5 && std::string_view(buf_a.data(), n_a) == "hello");
+
+        // Pattern B: as_results_sender delivers {connection_reset, 5} intact
+        std::array<char, 8> buf_b{};
+        std::string got_b;
+        std::error_code got_ec_b{};
+        auto out_b = corosio_exec::run_sender(
+            ioc,
+            corosio_exec::as_results_sender(
+                partial_error_awaitable{buf_b.data(), "hello", reset_ec})
+            | ex::then([&](capy::results<std::size_t> r) {
+                auto [ec, n] = r;
+                got_b.assign(buf_b.data(), n);
+                got_ec_b = ec;
+            }));
+        ioc.restart();
+        corosio_exec::check(out_b.succeeded && got_ec_b == reset_ec && got_b == "hello");
+
+        // Pattern C: capy::task<std::error_code> via defer_awaitable preserves 5 bytes
+        std::array<char, 8> buf_c{};
+        std::string got_c;
+        auto out_c = corosio_exec::run_sender(
+            ioc,
+            corosio_exec::defer_awaitable([&]() -> capy::task<std::error_code> {
+                auto [ec, n] = co_await partial_error_awaitable{
+                    buf_c.data(), "hello", reset_ec};
+                got_c.assign(buf_c.data(), n);
+                co_return ec;
+            }));
+        ioc.restart();
+        corosio_exec::check(!out_c.succeeded && out_c.ec == reset_ec && got_c == "hello");
+    }
 
     using read_aw_t = decltype(sock_1.read_some(
         capy::mutable_buffer(buf_1.data(), buf_1.size())));
