@@ -48,3 +48,4 @@ function(corosio_add_exec_demo target source)
 endfunction()
 
 corosio_add_exec_demo(corosio_example_exec_smoke demo_0_smoke.cpp)
+corosio_add_exec_demo(corosio_example_exec_demo_1 demo_1_work_queue_and_echo_server.cpp)
