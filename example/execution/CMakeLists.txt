@@ -56,3 +56,6 @@ corosio_add_exec_demo(
 corosio_add_exec_demo(
     corosio_example_exec_demo_3
     demo_3_when_all_and_compute_offload.cpp)
+corosio_add_exec_demo(
+    corosio_example_exec_demo_4
+    demo_4_allocators_and_telemetry.cpp)

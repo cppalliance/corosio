@@ -838,7 +838,7 @@ struct awaitable_op_state
         }
         else
         {
-            auto renv = ex::get_env(rcvr_);
+            decltype(auto) renv = ex::get_env(rcvr_);
 
             capy::executor_ref io_ex = [&]() -> capy::executor_ref {
                 if constexpr (has_direct_context_executor_v<env_type>)
@@ -1321,7 +1321,7 @@ struct split_ec_sender
 
         Receiver rcvr_;
 
-        auto get_env() const noexcept
+        decltype(auto) get_env() const noexcept
         {
             return ex::get_env(rcvr_);
         }
