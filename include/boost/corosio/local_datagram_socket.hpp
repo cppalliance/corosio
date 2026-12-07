@@ -337,12 +337,13 @@ public:
         corosio::local_endpoint dest_;
         int flags_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return s_.get().send_to(
-                std::move(cont), ex, buf_, dest_, flags_, token_, &ec_,
-                &bytes_);
+                std::move(cont), ex, buf_, dest_, flags_, token, &ec_, &bytes_);
         }
     };
 
@@ -375,11 +376,13 @@ public:
         corosio::local_endpoint& source_;
         int flags_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return s_.get().recv_from(
-                std::move(cont), ex, buf_, &source_, flags_, token_, &ec_,
+                std::move(cont), ex, buf_, &source_, flags_, token, &ec_,
                 &bytes_);
         }
     };
@@ -406,11 +409,13 @@ public:
         local_datagram_socket& s_;
         corosio::local_endpoint endpoint_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return s_.get().connect(
-                std::move(cont), ex, endpoint_, token_, &ec_);
+                std::move(cont), ex, endpoint_, token, &ec_);
         }
     };
 
@@ -431,10 +436,12 @@ public:
         local_datagram_socket& s_;
         wait_type w_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
-            return s_.get().wait(std::move(cont), ex, w_, token_, &ec_);
+            return s_.get().wait(std::move(cont), ex, w_, token, &ec_);
         }
     };
 
@@ -464,11 +471,13 @@ public:
         detail::buffer_param buf_;
         int flags_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return s_.get().send(
-                std::move(cont), ex, buf_, flags_, token_, &ec_, &bytes_);
+                std::move(cont), ex, buf_, flags_, token, &ec_, &bytes_);
         }
     };
 
@@ -498,11 +507,13 @@ public:
         detail::buffer_param buf_;
         int flags_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return s_.get().recv(
-                std::move(cont), ex, buf_, flags_, token_, &ec_, &bytes_);
+                std::move(cont), ex, buf_, flags_, token, &ec_, &bytes_);
         }
     };
 

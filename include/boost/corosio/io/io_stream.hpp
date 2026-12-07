@@ -134,12 +134,11 @@ protected:
         capy::coro_chain&& cont,
         capy::executor_ref ex,
         detail::buffer_param buffers,
-        std::stop_token token,
+        std::stop_token const& token,
         std::error_code* ec,
         std::size_t* bytes) override
     {
-        return get().read_some(
-            std::move(cont), ex, buffers, std::move(token), ec, bytes);
+        return get().read_some(std::move(cont), ex, buffers, token, ec, bytes);
     }
 
     /** Dispatch write through implementation vtable.
@@ -157,12 +156,11 @@ protected:
         capy::coro_chain&& cont,
         capy::executor_ref ex,
         detail::buffer_param buffers,
-        std::stop_token token,
+        std::stop_token const& token,
         std::error_code* ec,
         std::size_t* bytes) override
     {
-        return get().write_some(
-            std::move(cont), ex, buffers, std::move(token), ec, bytes);
+        return get().write_some(std::move(cont), ex, buffers, token, ec, bytes);
     }
 
 private:

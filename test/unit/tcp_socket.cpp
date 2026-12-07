@@ -2899,4 +2899,27 @@ struct tcp_socket_test
 
 COROSIO_BACKEND_TESTS(tcp_socket_test, "boost.corosio.tcp_socket")
 
+struct op_base_layout_test
+{
+    struct void_probe : detail::void_op_base<void_probe>
+    {
+        friend detail::void_op_base<void_probe>;
+    };
+
+    struct bytes_probe : detail::bytes_op_base<bytes_probe>
+    {
+        friend detail::bytes_op_base<bytes_probe>;
+    };
+
+    void run()
+    {
+        static_assert(sizeof(void_probe) == sizeof(std::error_code));
+        static_assert(
+            sizeof(bytes_probe) ==
+            sizeof(std::error_code) + sizeof(std::size_t));
+    }
+};
+
+TEST_SUITE(op_base_layout_test, "boost.corosio.op_base_layout");
+
 } // namespace boost::corosio

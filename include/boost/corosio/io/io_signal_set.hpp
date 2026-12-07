@@ -51,10 +51,12 @@ class BOOST_COROSIO_DECL io_signal_set : public io_object
 
         explicit wait_awaitable(io_signal_set& s) noexcept : s_(s) {}
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
-            return s_.get().wait(std::move(cont), ex, token_, &ec_, &value_);
+            return s_.get().wait(std::move(cont), ex, token, &ec_, &value_);
         }
     };
 

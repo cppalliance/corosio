@@ -95,12 +95,14 @@ class native_random_access_file : public random_access_file
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().read_some_at(
-                offset_, std::move(cont), ex, buffers_, this->token_,
-                &this->ec_, &this->bytes_);
+                offset_, std::move(cont), ex, buffers_, token, &this->ec_,
+                &this->bytes_);
         }
     };
 
@@ -122,12 +124,14 @@ class native_random_access_file : public random_access_file
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().write_some_at(
-                offset_, std::move(cont), ex, buffers_, this->token_,
-                &this->ec_, &this->bytes_);
+                offset_, std::move(cont), ex, buffers_, token, &this->ec_,
+                &this->bytes_);
         }
     };
 

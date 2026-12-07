@@ -211,11 +211,13 @@ public:
         tcp_socket& s_;
         endpoint endpoint_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return s_.get().connect(
-                std::move(cont), ex, endpoint_, token_, &ec_);
+                std::move(cont), ex, endpoint_, token, &ec_);
         }
     };
 
@@ -232,10 +234,12 @@ public:
         tcp_socket& s_;
         wait_type w_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
-            return s_.get().wait(std::move(cont), ex, w_, token_, &ec_);
+            return s_.get().wait(std::move(cont), ex, w_, token, &ec_);
         }
     };
 

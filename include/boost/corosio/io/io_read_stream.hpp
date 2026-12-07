@@ -67,11 +67,13 @@ protected:
         io_read_stream& ios_;
         MutableBufferSequence buffers_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return ios_.do_read_some(
-                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                std::move(cont), ex, buffers_, token, &this->ec_,
                 &this->bytes_);
         }
     };
@@ -91,7 +93,7 @@ protected:
         capy::coro_chain&& cont,
         capy::executor_ref ex,
         detail::buffer_param buffers,
-        std::stop_token token,
+        std::stop_token const& token,
         std::error_code* ec,
         std::size_t* bytes) = 0;
 

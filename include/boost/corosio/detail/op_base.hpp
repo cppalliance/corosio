@@ -29,10 +29,11 @@ namespace boost::corosio::detail {
 
      std::coroutine_handle<> dispatch(
          capy::coro_chain&& cont,
-         capy::executor_ref ex) const;
+         capy::executor_ref ex,
+         std::stop_token const& token) const;
 
    which forwards to the backend implementation method, passing
-   token_, &ec_, and &bytes_ as the cancellation/output parameters.
+   token, &ec_, and &bytes_ as the cancellation/output parameters.
 */
 template<class Derived>
 class bytes_op_base
@@ -41,7 +42,6 @@ class bytes_op_base
     bytes_op_base() = default;
 
 public:
-    std::stop_token token_;
     mutable std::error_code ec_;
     mutable std::size_t bytes_ = 0;
 
@@ -60,18 +60,17 @@ public:
     auto await_suspend(std::coroutine_handle<> h, capy::await_context const* env)
         -> std::coroutine_handle<>
     {
-        token_ = env->stop_token;
         // A pre-stopped token short-circuits before dispatch so no I/O
         // is performed. A stop landing after dispatch is decoded by the
         // backend, and a completed transfer is reported verbatim: the
         // stream contracts forbid discarding the byte count.
-        if (token_.stop_requested())
+        if (env->stop_token.stop_requested())
         {
             ec_ = capy::error::canceled;
             return h;
         }
         return static_cast<Derived const*>(this)->dispatch(
-            env->park(h), env->executor);
+            env->park(h), env->executor, env->stop_token);
     }
 };
 
@@ -82,10 +81,11 @@ public:
 
      std::coroutine_handle<> dispatch(
          capy::coro_chain&& cont,
-         capy::executor_ref ex) const;
+         capy::executor_ref ex,
+         std::stop_token const& token) const;
 
    which forwards to the backend implementation method, passing
-   token_, &ec_, and &value_ as the cancellation/output parameters.
+   token, &ec_, and &value_ as the cancellation/output parameters.
 */
 template<class Derived, class Value>
 class value_op_base
@@ -94,7 +94,6 @@ class value_op_base
     value_op_base() = default;
 
 public:
-    std::stop_token token_;
     mutable std::error_code ec_;
     mutable Value value_{};
 
@@ -113,16 +112,15 @@ public:
     auto await_suspend(std::coroutine_handle<> h, capy::await_context const* env)
         -> std::coroutine_handle<>
     {
-        token_ = env->stop_token;
         // A pre-stopped token short-circuits before dispatch; a stop
         // landing after dispatch leaves the completed result intact.
-        if (token_.stop_requested())
+        if (env->stop_token.stop_requested())
         {
             ec_ = capy::error::canceled;
             return h;
         }
         return static_cast<Derived const*>(this)->dispatch(
-            env->park(h), env->executor);
+            env->park(h), env->executor, env->stop_token);
     }
 };
 
@@ -132,10 +130,11 @@ public:
 
      std::coroutine_handle<> dispatch(
          capy::coro_chain&& cont,
-         capy::executor_ref ex) const;
+         capy::executor_ref ex,
+         std::stop_token const& token) const;
 
    which forwards to the backend implementation method, passing
-   token_ and &ec_ as the cancellation/output parameters.
+   token and &ec_ as the cancellation/output parameters.
 */
 template<class Derived>
 class void_op_base
@@ -144,7 +143,6 @@ class void_op_base
     void_op_base() = default;
 
 public:
-    std::stop_token token_;
     mutable std::error_code ec_;
 
     bool await_ready() const noexcept
@@ -162,16 +160,15 @@ public:
     auto await_suspend(std::coroutine_handle<> h, capy::await_context const* env)
         -> std::coroutine_handle<>
     {
-        token_ = env->stop_token;
         // A pre-stopped token short-circuits before dispatch; a stop
         // landing after dispatch leaves the completed result intact.
-        if (token_.stop_requested())
+        if (env->stop_token.stop_requested())
         {
             ec_ = capy::error::canceled;
             return h;
         }
         return static_cast<Derived const*>(this)->dispatch(
-            env->park(h), env->executor);
+            env->park(h), env->executor, env->stop_token);
     }
 };
 

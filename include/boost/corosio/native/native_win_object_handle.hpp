@@ -65,11 +65,13 @@ class native_win_object_handle : public win_object_handle
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().wait(
-                std::move(cont), ex, this->token_, &this->ec_);
+                std::move(cont), ex, token, &this->ec_);
         }
     };
 

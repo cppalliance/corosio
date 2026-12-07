@@ -128,10 +128,12 @@ public:
 
         win_object_handle& o_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
-            return o_.get().wait(std::move(cont), ex, token_, &ec_);
+            return o_.get().wait(std::move(cont), ex, token, &ec_);
         }
     };
 
