@@ -16,6 +16,11 @@ add_subdirectory(reconnect)
 if(WolfSSL_FOUND)
     add_subdirectory(https-client)
 endif()
+
+if(BOOST_COROSIO_BUILD_EXECUTION_EXAMPLES)
+    add_subdirectory(execution)
+endif()
+
 # Doc-canonical TLS context examples; compiled so the excerpts in
 # 3d.tls-context.adoc cannot rot. Exits nonzero without credential
 # files, so it is built but not run.
