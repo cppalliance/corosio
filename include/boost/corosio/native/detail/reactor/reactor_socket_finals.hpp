@@ -109,6 +109,8 @@ public:
     // every fd close path.
     void close_socket() noexcept
     {
+        if (this->fd_ < 0)
+            return;
         hook_.pre_shutdown(this->fd_);
         this->do_close_socket();
     }
