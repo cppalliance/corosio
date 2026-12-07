@@ -12,20 +12,24 @@ if(NOT stdexec_FOUND)
     include(FetchContent)
     set(_corosio_saved_build_testing "${BUILD_TESTING}")
     set(BUILD_TESTING OFF)
-    set(STDEXEC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(STDEXEC_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    set(STDEXEC_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-    set(STDEXEC_ENABLE_CUDA OFF CACHE BOOL "" FORCE)
+    set(STDEXEC_BUILD_TESTS OFF)
+    set(STDEXEC_BUILD_EXAMPLES OFF)
+    set(STDEXEC_BUILD_DOCS OFF)
+    set(STDEXEC_ENABLE_CUDA OFF)
     FetchContent_Declare(
         stdexec
         GIT_REPOSITORY https://github.com/NVIDIA/stdexec
         GIT_TAG 307b83c5689ea7c2e5b31561cdc428697705333e
         SYSTEM
-        FIND_PACKAGE_ARGS NAMES stdexec
+        FIND_PACKAGE_ARGS 0.11.0 CONFIG NAMES stdexec
     )
     FetchContent_MakeAvailable(stdexec)
     set(BUILD_TESTING "${_corosio_saved_build_testing}")
 endif()
+
+add_custom_target(corosio_execution_examples)
+set_target_properties(corosio_execution_examples PROPERTIES
+    FOLDER "examples/execution")
 
 function(corosio_add_exec_demo target source)
     cmake_parse_arguments(_ARGS "" "" "TEST_ARGS" ${ARGN})
@@ -44,6 +48,7 @@ function(corosio_add_exec_demo target source)
             AND NOT CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
         target_compile_options(${target} PRIVATE -Wno-unknown-argument)
     endif()
+    add_dependencies(corosio_execution_examples ${target})
     add_test(NAME ${target} COMMAND ${target} ${_ARGS_TEST_ARGS})
 endfunction()
 

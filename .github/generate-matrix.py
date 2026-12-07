@@ -146,6 +146,9 @@ def generate_name(compiler_family, entry):
     if entry.get("wolfssl-minimal"):
         modifiers.append("wolfssl-minimal")
 
+    if entry.get("execution"):
+        modifiers.append("execution")
+
     if entry.get("standalone-cmake"):
         modifiers.append("CMake")
 
@@ -273,6 +276,20 @@ def generate_time_trace_variant(compiler_family, spec):
     })
 
 
+def generate_execution_variant(compiler_family, spec):
+    """Generate a standalone C++23 CMake job for the opt-in std::execution examples."""
+    entry = make_entry(compiler_family, spec, **{
+        "execution": True,
+        "standalone-cmake": True,
+        "build-cmake": True,
+        "cxxstd": "23",
+        "latest-cxxstd": "23",
+    })
+    entry.pop("is-latest", None)
+    entry.pop("is-earliest", None)
+    return entry
+
+
 def generate_superproject_cmake_variant(compiler_family, spec):
     """Generate a single superproject CMake build to verify integration."""
     entry = make_entry(compiler_family, spec, **{
@@ -382,6 +399,9 @@ def main():
                     x86_entry["build-cmake"] = False
                     matrix.append(x86_entry)
                     matrix.append(generate_time_trace_variant(family, spec))
+
+                if family in ("gcc", "clang", "mingw"):
+                    matrix.append(generate_execution_variant(family, spec))
 
     json.dump(matrix, sys.stdout)
 

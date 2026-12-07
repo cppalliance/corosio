@@ -322,8 +322,10 @@ void test_unified_queue_and_teardown()
 
         // Drive both contexts until the TCP connection completes and deep_socket_c
         // parks in read_some() (bounded to fail promptly if setup stalls).
-        for(int spin = 0; !connected || !remote_accepted; ++spin)
+        for(int spin = 0;; ++spin)
         {
+            if(connected && remote_accepted)
+                break;
             corosio_exec::check(spin < 200000);
             std::ignore = remote_ioc.poll();
             std::ignore = client_ioc->poll();

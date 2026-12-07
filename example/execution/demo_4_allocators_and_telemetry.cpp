@@ -419,8 +419,10 @@ void test_pmr_propagation_and_foreign_scheduler()
                 corosio_exec::io_scheduler{*client_ioc}, &out));
         ex::start(op);
 
-        for(int spin = 0; !connected || !accepted; ++spin)
+        for(int spin = 0;; ++spin)
         {
+            if(connected && accepted)
+                break;
             corosio_exec::check(spin < 200000);
             corosio_exec::check(!accept_failed);
             corosio_exec::check(!out.has_error() && !out.stopped);

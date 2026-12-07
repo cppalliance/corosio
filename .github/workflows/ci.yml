@@ -235,7 +235,7 @@ jobs:
       #   - Linux: system libssl-dev
       # ARM builds skip vcpkg/WolfSSL (no container support, system libssl-dev still available)
       - name: Create vcpkg.json
-        if: ${{ !contains(matrix.runs-on, 'arm') }}
+        if: ${{ !contains(matrix.runs-on, 'arm') && !matrix.execution }}
         shell: bash
         run: |
           cat > corosio-root/vcpkg.json << 'EOF'
@@ -250,7 +250,7 @@ jobs:
 
       # macOS: OpenSSL from Homebrew (pre-installed), WolfSSL from vcpkg
       - name: Create vcpkg.json (macOS)
-        if: ${{ matrix.macos }}
+        if: ${{ matrix.macos && !matrix.execution }}
         shell: bash
         run: |
           cat > corosio-root/vcpkg.json << 'EOF'
@@ -282,7 +282,7 @@ jobs:
       # Install OpenSSL for MinGW via MSYS2 (pre-built, fast)
       # MSVC uses the pre-installed OpenSSL at C:\Program Files\OpenSSL
       - name: Install OpenSSL (MinGW)
-        if: matrix.compiler == 'mingw'
+        if: ${{ matrix.compiler == 'mingw' && !matrix.execution }}
         shell: bash
         run: |
           C:/msys64/usr/bin/pacman.exe -S --noconfirm mingw-w64-x86_64-openssl
@@ -290,7 +290,7 @@ jobs:
           echo "C:/msys64/mingw64/bin" >> $GITHUB_PATH
 
       - name: Setup vcpkg
-        if: ${{ !contains(matrix.runs-on, 'arm') }}
+        if: ${{ !contains(matrix.runs-on, 'arm') && !matrix.execution }}
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: ${{ github.workspace }}/vcpkg
@@ -303,7 +303,7 @@ jobs:
       # the boost_corosio_openssl/wolfssl targets become <build>no and the TLS
       # tests are skipped.
       - name: Set vcpkg paths (Windows)
-        if: ${{ matrix.windows && !contains(matrix.runs-on, 'arm') }}
+        if: ${{ matrix.windows && !contains(matrix.runs-on, 'arm') && !matrix.execution }}
         id: vcpkg-paths-windows
         shell: bash
         run: |
@@ -382,7 +382,7 @@ jobs:
           echo "CMAKE_OPENSSL_ROOT=${openssl_root}" >> $GITHUB_ENV
 
       - name: Set vcpkg paths (Linux)
-        if: ${{ matrix.linux && !contains(matrix.runs-on, 'arm') }}
+        if: ${{ matrix.linux && !contains(matrix.runs-on, 'arm') && !matrix.execution }}
         id: vcpkg-paths-linux
         shell: bash
         run: |
@@ -411,7 +411,7 @@ jobs:
           echo "CMAKE_OPENSSL_ROOT=" >> $GITHUB_ENV
 
       - name: Set vcpkg paths (macOS)
-        if: ${{ matrix.macos }}
+        if: ${{ matrix.macos && !matrix.execution }}
         id: vcpkg-paths-macos
         shell: bash
         run: |
@@ -689,6 +689,8 @@ jobs:
           generator: ${{ matrix.generator }}
           generator-toolset: ${{ matrix.generator-toolset }}
           build-type: ${{ matrix.build-type }}
+          build-target: ${{ matrix.execution && 'corosio_execution_examples' || '' }}
+          jobs: ${{ matrix.execution && 1 || 0 }}
           run-tests: true
           install: false
           cxxstd: ${{ matrix.latest-cxxstd }}
@@ -697,11 +699,14 @@ jobs:
           cxx: ${{ steps.setup-cpp.outputs.cxx || matrix.cxx }}
           cxxflags: ${{ matrix.cxxflags }}
           shared: ${{ matrix.shared }}
-          cmake-version: '>=3.20'
+          cmake-version: ${{ matrix.execution && '>=3.25' || '>=3.20' }}
           extra-args: |
             -D Boost_VERBOSE=ON
             -D CMAKE_PROJECT_boost_corosio_INCLUDE=${{ env.COROSIO_CI_PROVIDE_CAPY }}
             -D COROSIO_CI_CAPY_SOURCE_DIR=${{ env.COROSIO_CI_CAPY_DIR }}
+            ${{ matrix.execution && '-D BOOST_COROSIO_BUILD_TESTS=OFF' || '' }}
+            ${{ matrix.execution && '-D BOOST_COROSIO_BUILD_BENCH=OFF' || '' }}
+            ${{ matrix.execution && '-D BOOST_COROSIO_BUILD_EXECUTION_EXAMPLES=ON' || '' }}
             ${{ matrix.compiler == 'mingw' && '-D CMAKE_VERBOSE_MAKEFILE=ON' || '' }}
             ${{ contains(matrix.generator || '', 'Visual Studio') && format('-D CMAKE_CONFIGURATION_TYPES={0}', matrix.build-type) || '' }}
             ${{ env.CMAKE_WOLFSSL_INCLUDE && format('-D WolfSSL_INCLUDE_DIR={0}', env.CMAKE_WOLFSSL_INCLUDE) || '' }}
