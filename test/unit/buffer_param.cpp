@@ -265,6 +265,65 @@ struct buffer_param_test
         BOOST_TEST_EQ(n, 2);
     }
 
+    void testTrySingle()
+    {
+        static_assert(sizeof(detail::buffer_param) == 2 * sizeof(void*));
+
+        char mdata[]       = "Hello";
+        char const cdata[] = "World";
+
+        {
+            capy::mutable_buffer mb(mdata, 5);
+            detail::buffer_param p(mb);
+            capy::mutable_buffer out;
+            BOOST_TEST(p.try_single(out));
+            BOOST_TEST_EQ(out.data(), mdata);
+            BOOST_TEST_EQ(out.size(), 5u);
+            BOOST_TEST_EQ(p.copy_to(&out, 0), 0u);
+        }
+
+        {
+            capy::const_buffer cb(cdata, 5);
+            detail::buffer_param p(cb);
+            capy::mutable_buffer out;
+            BOOST_TEST(p.try_single(out));
+            BOOST_TEST_EQ(out.data(), cdata);
+            BOOST_TEST_EQ(out.size(), 5u);
+            BOOST_TEST_EQ(p.copy_to(&out, 0), 0u);
+        }
+
+        {
+            capy::mutable_buffer empty_mb(mdata, 0);
+            detail::buffer_param pm(empty_mb);
+            capy::mutable_buffer out(mdata, 5);
+            BOOST_TEST(pm.try_single(out));
+            BOOST_TEST_EQ(out.data(), mdata);
+            BOOST_TEST_EQ(out.size(), 0u);
+            check_empty(pm);
+
+            capy::const_buffer empty_cb(cdata, 0);
+            detail::buffer_param pc(empty_cb);
+            out = capy::mutable_buffer(mdata, 5);
+            BOOST_TEST(pc.try_single(out));
+            BOOST_TEST_EQ(out.data(), cdata);
+            BOOST_TEST_EQ(out.size(), 0u);
+            check_empty(pc);
+        }
+
+        {
+            std::array<capy::const_buffer, 2> pair{
+                {capy::const_buffer(cdata, 2),
+                 capy::const_buffer(cdata + 2, 3)}};
+            detail::buffer_param p(pair);
+            capy::mutable_buffer out;
+            BOOST_TEST(!p.try_single(out));
+
+            std::array<capy::const_buffer, 0> empty_arr{};
+            detail::buffer_param pe(empty_arr);
+            BOOST_TEST(!pe.try_single(out));
+        }
+    }
+
     void run()
     {
         testConstBuffer();
@@ -286,6 +345,7 @@ struct buffer_param_test
         testEmptyArray();
         testPassByValue();
         testPassByConstRef();
+        testTrySingle();
     }
 };
 
