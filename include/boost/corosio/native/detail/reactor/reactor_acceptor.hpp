@@ -14,6 +14,7 @@
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/wait_type.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_io_core.hpp>
@@ -22,8 +23,6 @@
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
 
 #include <cstring>
-#include <memory>
-#include <mutex>
 #include <utility>
 
 #include <errno.h>
@@ -162,7 +161,7 @@ public:
         fd_            = fd;
         desc_state_.fd = fd;
         {
-            std::lock_guard lock(desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
             desc_state_.read_op       = nullptr;
             desc_state_.wait_read_op  = nullptr;
             desc_state_.wait_write_op = nullptr;
@@ -546,7 +545,7 @@ reactor_acceptor<
     // takes its own lock before descriptor locks.
     bool post_now = false;
     {
-        std::lock_guard lock(desc_state_.mutex);
+        conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
         if (op.cancelled.load(std::memory_order_acquire))
         {
             post_now = true;

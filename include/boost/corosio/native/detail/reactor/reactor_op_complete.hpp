@@ -10,6 +10,7 @@
 #ifndef BOOST_COROSIO_NATIVE_DETAIL_REACTOR_REACTOR_OP_COMPLETE_HPP
 #define BOOST_COROSIO_NATIVE_DETAIL_REACTOR_REACTOR_OP_COMPLETE_HPP
 
+#include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
 #include <boost/corosio/native/detail/coro_op_complete.hpp>
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
@@ -17,7 +18,6 @@
 #include <boost/corosio/io/io_object.hpp>
 
 #include <coroutine>
-#include <mutex>
 #include <utility>
 
 #include <netinet/in.h>
@@ -201,7 +201,7 @@ setup_accepted_socket(
 
     impl.desc_state_.fd = accepted_fd;
     {
-        std::lock_guard lock(impl.desc_state_.mutex);
+        conditionally_enabled_mutex::scoped_lock lock(impl.desc_state_.mutex);
         impl.desc_state_.read_op    = nullptr;
         impl.desc_state_.write_op   = nullptr;
         impl.desc_state_.connect_op = nullptr;

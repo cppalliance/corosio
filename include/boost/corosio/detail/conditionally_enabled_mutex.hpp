@@ -20,12 +20,15 @@ namespace boost::corosio::detail {
    underlying std::mutex. When disabled, all operations are
    no-ops. The enabled flag is fixed after construction.
 
-   scoped_lock wraps std::unique_lock<std::mutex> internally
-   so that condvar wait paths (which require the real lock
-   type) compile and work in multi-threaded mode.
+   scoped_lock tracks ownership with a single bool instead of
+   wrapping std::unique_lock<std::mutex>, avoiding unique_lock's
+   exception paths and extra state on every lock/unlock; the
+   condvar wait path adopts the underlying mutex temporarily.
 */
 class conditionally_enabled_mutex
 {
+    friend class conditionally_enabled_event;
+
     std::mutex mutex_;
     bool enabled_;
 
@@ -55,28 +58,37 @@ public:
         if (enabled_)
             mutex_.lock();
     }
-    void unlock()
+    void unlock() noexcept
     {
         if (enabled_)
             mutex_.unlock();
     }
-    bool try_lock()
+    bool try_lock() noexcept
     {
         return !enabled_ || mutex_.try_lock();
     }
 
     class scoped_lock
     {
-        std::unique_lock<std::mutex> lock_;
-        bool enabled_;
+        friend class conditionally_enabled_event;
+
+        conditionally_enabled_mutex& mutex_;
+        bool locked_ = false;
 
     public:
-        explicit scoped_lock(conditionally_enabled_mutex& m)
-            : lock_(m.mutex_, std::defer_lock)
-            , enabled_(m.enabled_)
+        ~scoped_lock()
         {
-            if (enabled_)
-                lock_.lock();
+            if (locked_)
+                mutex_.mutex_.unlock();
+        }
+
+        explicit scoped_lock(conditionally_enabled_mutex& m) : mutex_(m)
+        {
+            if (mutex_.enabled_)
+            {
+                mutex_.mutex_.lock();
+                locked_ = true;
+            }
         }
 
         scoped_lock(scoped_lock const&)            = delete;
@@ -84,26 +96,25 @@ public:
 
         void lock()
         {
-            if (enabled_)
-                lock_.lock();
+            if (mutex_.enabled_ && !locked_)
+            {
+                mutex_.mutex_.lock();
+                locked_ = true;
+            }
         }
 
-        void unlock()
+        void unlock() noexcept
         {
-            if (enabled_)
-                lock_.unlock();
+            if (locked_)
+            {
+                mutex_.mutex_.unlock();
+                locked_ = false;
+            }
         }
 
         bool owns_lock() const noexcept
         {
-            return enabled_ && lock_.owns_lock();
-        }
-
-        // Access the underlying unique_lock for condvar wait().
-        // Only called when locking is enabled.
-        std::unique_lock<std::mutex>& underlying() noexcept
-        {
-            return lock_;
+            return locked_;
         }
     };
 };

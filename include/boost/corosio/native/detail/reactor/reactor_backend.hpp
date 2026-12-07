@@ -21,9 +21,8 @@
 #include <boost/corosio/native/detail/reactor/reactor_service_finals.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_op_complete.hpp>
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
+#include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
-
-#include <mutex>
 
 namespace boost::corosio::detail {
 
@@ -71,7 +70,8 @@ reactor_acceptor_impl<
     if (accepted >= 0)
     {
         {
-            std::lock_guard lock(this->desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(
+                this->desc_state_.mutex);
             this->desc_state_.read_ready = false;
         }
 
@@ -88,7 +88,8 @@ reactor_acceptor_impl<
 
                 impl.desc_state_.fd = accepted;
                 {
-                    std::lock_guard lock(impl.desc_state_.mutex);
+                    conditionally_enabled_mutex::scoped_lock lock(
+                        impl.desc_state_.mutex);
                     impl.desc_state_.read_op    = nullptr;
                     impl.desc_state_.write_op   = nullptr;
                     impl.desc_state_.connect_op = nullptr;
@@ -146,7 +147,8 @@ reactor_acceptor_impl<
         // takes its own lock before descriptor locks.
         bool post_now = false;
         {
-            std::lock_guard lock(this->desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(
+                this->desc_state_.mutex);
             bool io_done = false;
             if (this->desc_state_.read_ready)
             {

@@ -9,6 +9,8 @@
 
 // Test that header file is self-contained.
 #include <boost/corosio/io_context.hpp>
+#include <boost/corosio/detail/conditionally_enabled_event.hpp>
+#include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
@@ -1888,5 +1890,62 @@ struct io_context_shutdown_test
 
 COROSIO_BACKEND_TESTS(
     io_context_shutdown_test, "boost.corosio.io_context_shutdown")
+
+struct conditionally_enabled_mutex_test
+{
+    void run()
+    {
+        using mutex_t = detail::conditionally_enabled_mutex;
+        using lock_t  = mutex_t::scoped_lock;
+        using event_t = detail::conditionally_enabled_event;
+
+        static_assert(sizeof(lock_t) <= 2 * sizeof(void*));
+        static_assert(noexcept(std::declval<lock_t&>().unlock()));
+
+        {
+            mutex_t m(false);
+            lock_t lk(m);
+            BOOST_TEST(!lk.owns_lock());
+            lk.lock();
+            BOOST_TEST(!lk.owns_lock());
+            lk.unlock();
+            BOOST_TEST(!lk.owns_lock());
+        }
+
+        {
+            mutex_t m(true);
+            event_t ev(true);
+            bool ready = false;
+            bool woke  = false;
+
+            std::thread waiter([&]() {
+                lock_t lk(m);
+                BOOST_TEST(lk.owns_lock());
+                while (!ready)
+                    ev.wait(lk);
+                BOOST_TEST(lk.owns_lock());
+                woke = true;
+            });
+
+            {
+                lock_t lk(m);
+                BOOST_TEST(lk.owns_lock());
+                ready = true;
+                ev.notify_one();
+                lk.unlock();
+                BOOST_TEST(!lk.owns_lock());
+                lk.lock();
+                BOOST_TEST(lk.owns_lock());
+            }
+
+            waiter.join();
+            BOOST_TEST(woke);
+        }
+    }
+};
+
+TEST_SUITE(
+    conditionally_enabled_mutex_test,
+    "boost.corosio.conditionally_enabled_mutex");
 
 } // namespace boost::corosio
