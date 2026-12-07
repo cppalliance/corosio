@@ -19,6 +19,7 @@
 
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/concept/context_awaitable.hpp>
+#include <boost/capy/concept/context_runnable.hpp>
 #include <boost/capy/concept/executor.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/detail/await_suspend_helper.hpp>
@@ -1803,6 +1804,181 @@ sender_outcome run_sender(
     ioc.run();
     return out;
 }
+
+// ---------------------------------------------------------------------------
+// Dynamic structured scope backed by capy::root_work_base (zero trampoline frames)
+// ---------------------------------------------------------------------------
+
+class counting_scope
+{
+    std::atomic<std::size_t> count_{1}; // 1 token held for join()
+    std::atomic<bool> spawned_{false};
+    std::atomic<bool> has_ep_{false};
+    std::atomic<bool> lost_{false};
+    std::exception_ptr ep_;
+    std::stop_source stop_;
+    capy::coro_chain joiner_;
+
+    template<capy::Executor Ex, capy::ContextRunnable Task>
+    struct branch final : capy::root_work_base<branch<Ex, Task>>
+    {
+        counting_scope* scope_;
+        std::pmr::memory_resource* mr_;
+        Ex ex_;
+        std::optional<Task> task_;
+
+        branch(
+            counting_scope* s,
+            std::pmr::memory_resource* mr,
+            Ex ex,
+            Task t)
+            : scope_(s)
+            , mr_(mr)
+            , ex_(std::move(ex))
+            , task_(std::move(t))
+        {
+        }
+
+        void start()
+        {
+            capy::executor_ref ex_ref(ex_);
+            auto root_h = this->bind_chain(
+                ex_ref, scope_->stop_.get_token(), mr_);
+            auto task_h = task_->handle();
+            task_h.promise().set_continuation(root_h);
+            task_h.promise().set_environment(&this->env_);
+            capy::coro_chain c = this->env_.park(task_h);
+            try
+            {
+                ex_ref.post(std::move(c));
+            }
+            catch(...)
+            {
+                std::ignore = c.release();
+                task_.reset();
+                std::pmr::polymorphic_allocator<>(mr_).delete_object(this);
+                scope_->count_.fetch_sub(1, std::memory_order_relaxed);
+                throw;
+            }
+        }
+
+        void on_resume() noexcept
+        {
+            if(auto e = task_->handle().promise().exception())
+                scope_->on_exception(std::move(e));
+            finish(false);
+        }
+
+        void on_abandon() noexcept
+        {
+            task_.reset();
+            finish(true);
+        }
+
+        void finish(bool abandoned) noexcept
+        {
+            auto* s = scope_;
+            auto* mr = mr_;
+            std::pmr::polymorphic_allocator<>(mr).delete_object(this);
+            s->on_branch_done(abandoned);
+        }
+    };
+
+    void on_exception(std::exception_ptr e) noexcept
+    {
+        if(!has_ep_.exchange(true, std::memory_order_acq_rel))
+            ep_ = std::move(e);
+        stop_.request_stop();
+    }
+
+    void on_branch_done(bool abandoned) noexcept
+    {
+        if(abandoned)
+            lost_.store(true, std::memory_order_relaxed);
+        if(count_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        {
+            auto j = std::move(joiner_);
+            if(lost_.load(std::memory_order_relaxed))
+                j.reset();
+            else
+                j.post();
+        }
+    }
+
+public:
+    counting_scope() = default;
+    counting_scope(counting_scope const&) = delete;
+    counting_scope& operator=(counting_scope const&) = delete;
+
+    ~counting_scope()
+    {
+        if((spawned_.load(std::memory_order_acquire) &&
+            count_.load(std::memory_order_acquire) != 0) || joiner_)
+            std::terminate();
+    }
+
+    void request_stop() noexcept
+    {
+        stop_.request_stop();
+    }
+
+    std::stop_token get_stop_token() const noexcept
+    {
+        return stop_.get_token();
+    }
+
+    template<capy::Executor Ex, capy::ContextRunnable Task>
+    void spawn(Ex ex, Task t)
+    {
+        auto* mr = capy::get_current_frame_allocator();
+        if(!mr)
+            mr = std::pmr::new_delete_resource();
+        auto* b = std::pmr::polymorphic_allocator<>(mr)
+            .template new_object<branch<Ex, Task>>(
+                this, mr, std::move(ex), std::move(t));
+        count_.fetch_add(1, std::memory_order_relaxed);
+        b->start();
+        spawned_.store(true, std::memory_order_release);
+    }
+
+    auto join() noexcept
+    {
+        struct awaiter
+        {
+            counting_scope* s_;
+
+            bool await_ready() const noexcept
+            {
+                return false;
+            }
+
+            std::coroutine_handle<> await_suspend(
+                std::coroutine_handle<> h,
+                capy::await_context const* env) noexcept
+            {
+                s_->joiner_ = env->park(h);
+                if(s_->count_.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                {
+                    auto j = std::move(s_->joiner_);
+                    if(s_->lost_.load(std::memory_order_relaxed))
+                    {
+                        j.reset();
+                        return std::noop_coroutine();
+                    }
+                    return j.release_handle();
+                }
+                return std::noop_coroutine();
+            }
+
+            void await_resume()
+            {
+                if(s_->ep_)
+                    std::rethrow_exception(s_->ep_);
+            }
+        };
+        return awaiter{this};
+    }
+};
 
 } // namespace corosio_exec
 

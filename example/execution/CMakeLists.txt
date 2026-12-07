@@ -59,3 +59,6 @@ corosio_add_exec_demo(
 corosio_add_exec_demo(
     corosio_example_exec_demo_4
     demo_4_allocators_and_telemetry.cpp)
+corosio_add_exec_demo(
+    corosio_example_exec_demo_5
+    demo_5_counting_scope.cpp)
