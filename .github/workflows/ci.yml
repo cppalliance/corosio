@@ -682,15 +682,13 @@ jobs:
 
       - name: Root Project CMake Workflow
         uses: alandefreitas/cpp-actions/cmake-workflow@v1.9.0
-        if: ${{ matrix.standalone-cmake || matrix.build-cmake || matrix.coverage }}
+        if: ${{ !matrix.execution && (matrix.standalone-cmake || matrix.build-cmake || matrix.coverage) }}
         with:
           source-dir: corosio-root
           build-dir: __build__
           generator: ${{ matrix.generator }}
           generator-toolset: ${{ matrix.generator-toolset }}
           build-type: ${{ matrix.build-type }}
-          build-target: ${{ matrix.execution && 'corosio_execution_examples' || '' }}
-          jobs: ${{ matrix.execution && 1 || 0 }}
           run-tests: true
           install: false
           cxxstd: ${{ matrix.latest-cxxstd }}
@@ -699,14 +697,11 @@ jobs:
           cxx: ${{ steps.setup-cpp.outputs.cxx || matrix.cxx }}
           cxxflags: ${{ matrix.cxxflags }}
           shared: ${{ matrix.shared }}
-          cmake-version: ${{ matrix.execution && '>=3.25' || '>=3.20' }}
+          cmake-version: '>=3.20'
           extra-args: |
             -D Boost_VERBOSE=ON
             -D CMAKE_PROJECT_boost_corosio_INCLUDE=${{ env.COROSIO_CI_PROVIDE_CAPY }}
             -D COROSIO_CI_CAPY_SOURCE_DIR=${{ env.COROSIO_CI_CAPY_DIR }}
-            ${{ matrix.execution && '-D BOOST_COROSIO_BUILD_TESTS=OFF' || '' }}
-            ${{ matrix.execution && '-D BOOST_COROSIO_BUILD_BENCH=OFF' || '' }}
-            ${{ matrix.execution && '-D BOOST_COROSIO_BUILD_EXECUTION_EXAMPLES=ON' || '' }}
             ${{ matrix.compiler == 'mingw' && '-D CMAKE_VERBOSE_MAKEFILE=ON' || '' }}
             ${{ contains(matrix.generator || '', 'Visual Studio') && format('-D CMAKE_CONFIGURATION_TYPES={0}', matrix.build-type) || '' }}
             ${{ env.CMAKE_WOLFSSL_INCLUDE && format('-D WolfSSL_INCLUDE_DIR={0}', env.CMAKE_WOLFSSL_INCLUDE) || '' }}
@@ -714,6 +709,38 @@ jobs:
             ${{ env.CMAKE_OPENSSL_ROOT && format('-D OPENSSL_ROOT_DIR="{0}"', env.CMAKE_OPENSSL_ROOT) || '' }}
             ${{ matrix.vcpkg-triplet && format('-D VCPKG_TARGET_TRIPLET={0}', matrix.vcpkg-triplet) || '' }}
           toolchain: ${{ env.CMAKE_TOOLCHAIN_FILE }}
+          package: false
+          package-artifact: false
+          ref-source-dir: corosio-root
+
+      - name: Root Project CMake Workflow (Execution)
+        uses: alandefreitas/cpp-actions/cmake-workflow@v1.9.0
+        if: ${{ matrix.execution }}
+        with:
+          source-dir: corosio-root
+          build-dir: __build__
+          generator: ${{ matrix.generator }}
+          generator-toolset: ${{ matrix.generator-toolset }}
+          build-type: ${{ matrix.build-type }}
+          build-target: corosio_execution_examples
+          jobs: 1
+          run-tests: true
+          install: false
+          cxxstd: ${{ matrix.latest-cxxstd }}
+          cc: ${{ steps.setup-cpp.outputs.cc || matrix.cc }}
+          ccflags: ${{ matrix.ccflags }}
+          cxx: ${{ steps.setup-cpp.outputs.cxx || matrix.cxx }}
+          cxxflags: ${{ matrix.cxxflags }}
+          shared: ${{ matrix.shared }}
+          cmake-version: '>=3.30'
+          extra-args: |
+            -D Boost_VERBOSE=ON
+            -D CMAKE_PROJECT_boost_corosio_INCLUDE=${{ env.COROSIO_CI_PROVIDE_CAPY }}
+            -D COROSIO_CI_CAPY_SOURCE_DIR=${{ env.COROSIO_CI_CAPY_DIR }}
+            -D BOOST_COROSIO_BUILD_TESTS=OFF
+            -D BOOST_COROSIO_BUILD_BENCH=OFF
+            -D BOOST_COROSIO_BUILD_EXECUTION_EXAMPLES=ON
+            ${{ matrix.compiler == 'mingw' && '-D CMAKE_VERBOSE_MAKEFILE=ON' || '' }}
           package: false
           package-artifact: false
           ref-source-dir: corosio-root

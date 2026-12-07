@@ -18,8 +18,8 @@ if(NOT stdexec_FOUND)
     set(STDEXEC_ENABLE_CUDA OFF)
     FetchContent_Declare(
         stdexec
-        GIT_REPOSITORY https://github.com/NVIDIA/stdexec
-        GIT_TAG 307b83c5689ea7c2e5b31561cdc428697705333e
+        URL https://github.com/NVIDIA/stdexec/archive/307b83c5689ea7c2e5b31561cdc428697705333e.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
         SYSTEM
         FIND_PACKAGE_ARGS 0.11.0 CONFIG NAMES stdexec
     )
