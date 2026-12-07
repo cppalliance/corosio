@@ -53,3 +53,6 @@ corosio_add_exec_demo(
     corosio_example_exec_demo_2
     demo_2_http_client.cpp
     TEST_ARGS --self-test)
+corosio_add_exec_demo(
+    corosio_example_exec_demo_3
+    demo_3_when_all_and_compute_offload.cpp)

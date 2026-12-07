@@ -1417,7 +1417,20 @@ struct operation_cancelled {};
 
 struct bridge_env
 {
-    std::stop_token st_;
+    io_scheduler sched_{};
+    std::stop_token st_{};
+
+    auto query(ex::get_start_scheduler_t const&) const noexcept
+        -> io_scheduler
+    {
+        return sched_;
+    }
+
+    auto query(ex::get_scheduler_t const&) const noexcept
+        -> io_scheduler
+    {
+        return sched_;
+    }
 
     auto query(ex::get_stop_token_t const&) const noexcept
         -> std::stop_token
@@ -1479,7 +1492,7 @@ struct bridge_receiver
 
     auto get_env() const noexcept -> bridge_env
     {
-        return {env_->stop_token};
+        return {io_scheduler{io_ctx_}, env_->stop_token};
     }
 
     void finish() noexcept
