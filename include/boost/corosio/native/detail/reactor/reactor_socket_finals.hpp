@@ -93,7 +93,7 @@ public:
 #if !defined(NDEBUG)
         this->poison();
 #endif
-        this->svc_.state_->pool_.recycle(static_cast<Derived*>(this));
+        this->svc_.state_.pool_.recycle(static_cast<Derived*>(this));
     }
 
     std::error_code set_option(
@@ -167,7 +167,7 @@ public:
 #if !defined(NDEBUG)
         this->poison();
 #endif
-        this->svc_.state_->pool_.recycle(static_cast<Derived*>(this));
+        this->svc_.state_.pool_.recycle(static_cast<Derived*>(this));
     }
 };
 
@@ -221,7 +221,7 @@ public:
 #if !defined(NDEBUG)
         this->poison();
 #endif
-        this->svc_.state_->pool_.recycle(static_cast<Derived*>(this));
+        this->svc_.state_.pool_.recycle(static_cast<Derived*>(this));
     }
 
     std::coroutine_handle<> accept(

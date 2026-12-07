@@ -16,8 +16,6 @@
 #include <boost/corosio/native/detail/reactor/reactor_service_state.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
-#include <memory>
-
 namespace boost::corosio::detail {
 
 /* CRTP base for reactor-backed acceptor service implementations.
@@ -58,9 +56,7 @@ protected:
     // NOLINTNEXTLINE(bugprone-crtp-constructor-accessibility)
     explicit reactor_acceptor_service(capy::execution_context& ctx)
         : ctx_(ctx)
-        , state_(
-              std::make_unique<state_type>(
-                  ctx.template use_service<Scheduler>()))
+        , state_(ctx.template use_service<Scheduler>())
     {
     }
 
@@ -69,7 +65,7 @@ public:
 
     void shutdown() override
     {
-        state_->pool_.shutdown([](Impl* impl) { impl->close_socket(); });
+        state_.pool_.shutdown([](Impl* impl) { impl->close_socket(); });
 
         // See reactor_socket_service::shutdown(): queued ops hold their
         // own reference; the scheduler's drain releases them after us,
@@ -78,7 +74,7 @@ public:
 
     io_object::implementation* construct() override
     {
-        return state_->pool_.acquire(static_cast<Derived&>(*this));
+        return state_.pool_.acquire(static_cast<Derived&>(*this));
     }
 
     void destroy(io_object::implementation* impl) override
@@ -95,17 +91,17 @@ public:
 
     Scheduler& scheduler() const noexcept
     {
-        return state_->sched_;
+        return state_.sched_;
     }
 
     void post(scheduler_op* op)
     {
-        state_->sched_.post(op);
+        state_.sched_.post(op);
     }
 
     void work_started() noexcept
     {
-        state_->sched_.work_started();
+        state_.sched_.work_started();
     }
 
     StreamService* stream_service() const noexcept
@@ -115,7 +111,7 @@ public:
 
 protected:
     capy::execution_context& ctx_;
-    std::unique_ptr<state_type> state_;
+    state_type state_;
     StreamService* stream_svc_ = nullptr;
 
 private:
