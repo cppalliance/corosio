@@ -52,15 +52,6 @@ reactor_acceptor_impl<
         std::error_code* ec,
         io_object::implementation** impl_out)
 {
-    auto& op = this->acc_;
-    op.reset();
-    op.cont     = std::move(cont);
-    op.ex       = ex;
-    op.ec_out   = ec;
-    op.impl_out = impl_out;
-    op.fd       = this->fd_;
-    op.start(token, static_cast<Derived*>(this));
-
     sockaddr_storage peer_storage{};
     socklen_t peer_addrlen = 0;
 
@@ -77,58 +68,30 @@ reactor_acceptor_impl<
 
         if (this->svc_.scheduler().try_consume_inline_budget())
         {
-            auto* socket_svc = this->svc_.stream_service();
-            if (socket_svc)
+            if (setup_accepted_socket<SocketFinal>(
+                    static_cast<Derived*>(this), accepted, peer_storage,
+                    peer_addrlen, impl_out, ec))
             {
-                auto& impl =
-                    static_cast<SocketFinal&>(*socket_svc->construct());
-                impl.set_socket(
-                    accepted,
-                    peer_addrlen > 0 ? peer_storage.ss_family : AF_UNSPEC);
-
-                impl.desc_state_.fd = accepted;
-                {
-                    conditionally_enabled_mutex::scoped_lock lock(
-                        impl.desc_state_.mutex);
-                    impl.desc_state_.read_op    = nullptr;
-                    impl.desc_state_.write_op   = nullptr;
-                    impl.desc_state_.connect_op = nullptr;
-                }
-                auto reg_ec = socket_svc->scheduler().register_descriptor(
-                    accepted, &impl.desc_state_);
-                if (reg_ec)
-                {
-                    // destroy() closes the fd the impl already owns.
-                    socket_svc->destroy(&impl);
-                    *ec = reg_ec;
-                    if (impl_out)
-                        *impl_out = nullptr;
-                }
-                else
-                {
-                    impl.set_endpoints(
-                        accepted_local_endpoint(
-                            accepted, this->local_endpoint_),
-                        from_sockaddr_as(
-                            peer_storage, peer_addrlen, Endpoint{}));
-
-                    *ec = {};
-                    if (impl_out)
-                        *impl_out = &impl;
-                }
+                *ec = {};
             }
             else
             {
-                ::close(accepted);
-                *ec = make_err(ENOENT);
+                if (accepted >= 0)
+                    ::close(accepted);
                 if (impl_out)
                     *impl_out = nullptr;
             }
-            // Completed without parking: nothing left for a stop to cancel.
-            op.stop_cb.reset();
-            return dispatch_coro(ex, std::move(op.cont));
+            return dispatch_coro(ex, std::move(cont));
         }
 
+        auto& op = this->acc_;
+        op.reset();
+        op.cont     = std::move(cont);
+        op.ex       = ex;
+        op.ec_out   = ec;
+        op.impl_out = impl_out;
+        op.fd       = this->fd_;
+        op.start(token, static_cast<Derived*>(this));
         op.accepted_fd  = accepted;
         op.peer_storage = peer_storage;
         op.peer_addrlen = peer_addrlen;
@@ -138,10 +101,20 @@ reactor_acceptor_impl<
         return std::noop_coroutine();
     }
 
-    if (errno == EAGAIN || errno == EWOULDBLOCK)
+    int const accept_err = errno;
+    auto& op             = this->acc_;
+    op.reset();
+    op.cont     = std::move(cont);
+    op.ex       = ex;
+    op.ec_out   = ec;
+    op.impl_out = impl_out;
+    op.fd       = this->fd_;
+    op.start(token, static_cast<Derived*>(this));
+
+    if (accept_err == EAGAIN || accept_err == EWOULDBLOCK)
     {
         op.object_ref_ = detail::object_ref(this);
-        this->svc_.work_started();
+        this->svc_.scheduler().work_started_for_io();
 
         // Posted after the descriptor lock is released: the scheduler
         // takes its own lock before descriptor locks.
@@ -177,7 +150,7 @@ reactor_acceptor_impl<
         return std::noop_coroutine();
     }
 
-    op.complete(errno, 0);
+    op.complete(accept_err, 0);
     op.object_ref_ = detail::object_ref(this);
     this->svc_.post(&op);
     return std::noop_coroutine();

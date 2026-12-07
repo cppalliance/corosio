@@ -90,14 +90,10 @@ class BOOST_COROSIO_DECL uring_tcp_socket final
     uring_scheduler* sched_ = nullptr;
     uring_tcp_service* svc_ = nullptr;
 
-    // fd_ and local_endpoint_ are provided by native_socket_base (the
-    // readiness/completion-agnostic socket base shared with the reactor
-    // sockets). native_handle()/is_open()/set_option()/get_option() come
-    // from there too; local_endpoint() is overridden below for lazy
-    // getsockname resolution.
-    using endpoint_state = uring_endpoint_state;
-    mutable std::atomic<endpoint_state> local_endpoint_state_{
-        endpoint_state::unresolved};
+    // fd_, family_, and local_endpoint_ are provided by native_socket_base
+    // (shared with the reactor sockets), along with native_handle(),
+    // is_open(), set_option(), get_option(), and lazy local_endpoint().
+    using endpoint_state = socket_endpoint_state;
     mutable std::atomic<endpoint_state> remote_endpoint_state_{
         endpoint_state::unresolved};
     mutable endpoint remote_endpoint_;
@@ -512,45 +508,13 @@ public:
         spec_.reset();
     }
 
-    endpoint local_endpoint() const noexcept override
-    {
-        // Lazy resolution: only fire the getsockname syscall when
-        // an accept or connect marked the endpoint "lazy_pending". For
-        // unbound/disconnected sockets the state remains unresolved
-        // and the accessor returns the default endpoint without a
-        // syscall. The mutable update races benignly with concurrent
-        // readers — both threads would compute the same value from
-        // the same fd.
-        if (local_endpoint_state_.load(std::memory_order_acquire) ==
-                endpoint_state::lazy_pending &&
-            fd_ >= 0)
-        {
-            sockaddr_storage local{};
-            socklen_t len = sizeof(local);
-            if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&local), &len) ==
-                0)
-                local_endpoint_ = sockaddr_to_endpoint(local);
-            local_endpoint_state_.store(
-                endpoint_state::resolved, std::memory_order_release);
-        }
-        return local_endpoint_;
-    }
-
     endpoint remote_endpoint() const noexcept override
     {
-        if (remote_endpoint_state_.load(std::memory_order_acquire) ==
-                endpoint_state::lazy_pending &&
-            fd_ >= 0)
-        {
-            sockaddr_storage remote{};
-            socklen_t len = sizeof(remote);
-            if (::getpeername(
-                    fd_, reinterpret_cast<sockaddr*>(&remote), &len) == 0)
-                remote_endpoint_ = sockaddr_to_endpoint(remote);
-            remote_endpoint_state_.store(
-                endpoint_state::resolved, std::memory_order_release);
-        }
-        return remote_endpoint_;
+        auto const st = remote_endpoint_state_.load(std::memory_order_acquire);
+        if (st == endpoint_state::resolved || st == endpoint_state::unresolved)
+            return remote_endpoint_;
+        return resolve_lazy_endpoint(
+            remote_endpoint_state_, remote_endpoint_, fd_, &::getpeername);
     }
 };
 
@@ -662,12 +626,13 @@ public:
         if (::getsockname(
                 sock.fd_, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
         {
-            sock.local_endpoint_ = sockaddr_to_endpoint(local);
-            sock.family_         = local.ss_family;
+            sock.set_local_endpoint(sockaddr_to_endpoint(local));
+            sock.family_ = local.ss_family;
         }
-        sock.local_endpoint_state_.store(
-            uring_tcp_socket::endpoint_state::resolved,
-            std::memory_order_release);
+        else
+        {
+            sock.set_local_endpoint(endpoint{});
+        }
 
         sockaddr_storage remote{};
         socklen_t remote_len = sizeof(remote);
@@ -701,10 +666,9 @@ public:
         socklen_t local_len = sizeof(local);
         if (::getsockname(
                 sock.fd_, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
-            sock.local_endpoint_ = sockaddr_to_endpoint(local);
-        sock.local_endpoint_state_.store(
-            uring_tcp_socket::endpoint_state::resolved,
-            std::memory_order_release);
+            sock.set_local_endpoint(sockaddr_to_endpoint(local));
+        else
+            sock.set_local_endpoint(endpoint{});
         return {};
     }
 
@@ -728,9 +692,7 @@ public:
         // call, avoiding syscalls on accept-heavy paths that never
         // query them and avoiding shared-buffer races in multishot
         // accept.
-        p->local_endpoint_state_.store(
-            uring_tcp_socket::endpoint_state::lazy_pending,
-            std::memory_order_release);
+        p->mark_local_endpoint_lazy();
         p->remote_endpoint_state_.store(
             uring_tcp_socket::endpoint_state::lazy_pending,
             std::memory_order_release);
@@ -1504,19 +1466,11 @@ public:
 
     corosio::local_endpoint remote_endpoint() const noexcept override
     {
-        if (remote_endpoint_state_.load(std::memory_order_acquire) ==
-                endpoint_state::lazy_pending &&
-            fd_ >= 0)
-        {
-            sockaddr_storage remote{};
-            socklen_t len = sizeof(remote);
-            if (::getpeername(
-                    fd_, reinterpret_cast<sockaddr*>(&remote), &len) == 0)
-                remote_endpoint_ = sockaddr_to_local_endpoint(remote, len);
-            remote_endpoint_state_.store(
-                endpoint_state::resolved, std::memory_order_release);
-        }
-        return remote_endpoint_;
+        auto const st = remote_endpoint_state_.load(std::memory_order_acquire);
+        if (st == endpoint_state::resolved || st == endpoint_state::unresolved)
+            return remote_endpoint_;
+        return resolve_lazy_endpoint(
+            remote_endpoint_state_, remote_endpoint_, fd_, &::getpeername);
     }
 };
 

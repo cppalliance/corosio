@@ -75,7 +75,8 @@ protected:
 
 protected:
     using core_type::svc_;
-    int fd_ = -1;
+    int fd_             = -1;
+    mutable int family_ = AF_UNSPEC;
     Endpoint local_endpoint_;
 
 public:
@@ -103,7 +104,23 @@ public:
 
     corosio::family family() const noexcept override
     {
-        return to_family(socket_family(fd_));
+        return to_family(native_family());
+    }
+
+    /// Return the acceptor's cached or probed native address family.
+    int native_family() const noexcept
+    {
+        if (fd_ < 0)
+            return AF_UNSPEC;
+        if (family_ == AF_UNSPEC)
+            family_ = socket_family(fd_);
+        return family_;
+    }
+
+    /// Cache the native address family when known.
+    void set_family(int family) noexcept
+    {
+        family_ = family;
     }
 
     /// Release and return the native handle without closing it.
@@ -156,9 +173,10 @@ public:
     }
 
     /// Assign the fd and initialize descriptor state for the acceptor.
-    void init_acceptor_fd(int fd) noexcept
+    void init_acceptor_fd(int fd, int family = AF_UNSPEC) noexcept
     {
         fd_            = fd;
+        family_        = family;
         desc_state_.fd = fd;
         {
             conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
@@ -182,12 +200,14 @@ public:
         retains ownership of @a fd; otherwise a default constructed
         error code.
     */
-    std::error_code init_and_register(int fd) noexcept
+    std::error_code init_and_register(int fd, int family = AF_UNSPEC) noexcept
     {
-        fd_ = fd;
+        fd_     = fd;
+        family_ = family;
         if (auto ec = this->register_fd(fd))
         {
-            fd_ = -1;
+            fd_     = -1;
+            family_ = AF_UNSPEC;
             return ec;
         }
         return {};
@@ -252,12 +272,12 @@ public:
     */
     void do_close_socket() noexcept
     {
+        if (fd_ < 0)
+            return;
         this->abandon_all();
-        if (fd_ >= 0)
-        {
-            ::close(fd_);
-            fd_ = -1;
-        }
+        ::close(fd_);
+        fd_             = -1;
+        family_         = AF_UNSPEC;
         local_endpoint_ = Endpoint{};
     }
 
@@ -267,6 +287,7 @@ public:
         this->abandon_all();
         native_handle_type released = fd_;
         fd_                         = -1;
+        family_                     = AF_UNSPEC;
         local_endpoint_             = Endpoint{};
         return released;
     }
@@ -285,6 +306,7 @@ public:
     void reuse() noexcept
     {
         fd_             = -1;
+        family_         = AF_UNSPEC;
         local_endpoint_ = Endpoint{};
         this->reset_desc_state();
         BOOST_COROSIO_ASSERT(!acc_.stop_cb);
@@ -307,6 +329,7 @@ public:
             std::memset(static_cast<void*>(&field), 0xDB, sizeof(field));
         };
         smash(fd_);
+        smash(family_);
         smash(local_endpoint_);
         this->poison_desc_state();
     }
@@ -390,7 +413,7 @@ reactor_acceptor<
     Endpoint>::do_bind(Endpoint const& ep)
 {
     sockaddr_storage storage{};
-    socklen_t addrlen = to_sockaddr(ep, socket_family(fd_), storage);
+    socklen_t addrlen = to_sockaddr(ep, native_family(), storage);
     if (::bind(fd_, reinterpret_cast<sockaddr*>(&storage), addrlen) < 0)
         return make_err(errno);
 
@@ -539,7 +562,7 @@ reactor_acceptor<
         return std::noop_coroutine();
     }
 
-    svc_.work_started();
+    svc_.scheduler().work_started_for_io();
 
     // Posted after the descriptor lock is released: the scheduler
     // takes its own lock before descriptor locks.

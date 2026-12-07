@@ -217,11 +217,25 @@ public:
         do_close_socket();
     }
 
-    /// Cache local and remote endpoints.
+    /// Cache authoritative local and remote endpoints.
     void set_endpoints(Endpoint local, Endpoint remote) noexcept
     {
-        this->local_endpoint_ = std::move(local);
-        remote_endpoint_      = std::move(remote);
+        this->set_local_endpoint(std::move(local));
+        remote_endpoint_ = std::move(remote);
+    }
+
+    /// Cache remote endpoint and mark local endpoint for lazy resolution.
+    void
+    set_endpoints_lazy_local(Endpoint fallback_local, Endpoint remote) noexcept
+    {
+        this->mark_local_endpoint_lazy(std::move(fallback_local));
+        remote_endpoint_ = std::move(remote);
+    }
+
+    /// Return the current cached local endpoint value without querying the fd.
+    Endpoint const& cached_local_endpoint() const noexcept
+    {
+        return this->local_endpoint_;
     }
 
     /** Shared send_to dispatch.
@@ -321,6 +335,8 @@ public:
     */
     void do_close_socket() noexcept
     {
+        if (this->fd_ < 0)
+            return;
         base_type::do_close_socket();
         remote_endpoint_ = Endpoint{};
     }
@@ -721,16 +737,7 @@ reactor_datagram_socket<
         ::connect(this->fd_, reinterpret_cast<sockaddr*>(&storage), addrlen);
 
     if (result == 0)
-    {
-        sockaddr_storage local_storage{};
-        socklen_t local_len = sizeof(local_storage);
-        if (::getsockname(
-                this->fd_, reinterpret_cast<sockaddr*>(&local_storage),
-                &local_len) == 0)
-            this->local_endpoint_ =
-                from_sockaddr_as(local_storage, local_len, Endpoint{});
-        remote_endpoint_ = ep;
-    }
+        set_endpoints_lazy_local(this->local_endpoint_, ep);
 
     // A datagram connect cannot block — it only records the peer
     // address — so the result is handled synchronously; the deferred

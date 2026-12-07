@@ -1371,6 +1371,64 @@ struct reactor_common_faults
         BOOST_TEST_EQ(f.count(), 0u);
     }
 
+    // Connect and accept leave the local endpoint for the first read of
+    // it, and an opened acceptor caches its family without probing.
+    void testConnectAndAcceptDeferLocalEndpoint()
+    {
+        io_context ioc(Backend);
+        {
+            tcp_acceptor a(ioc);
+            BOOST_TEST(!a.open(family::v4));
+            fault_scope f(sys::getsockname, EBADF, 1u << 30);
+            test::must_ok(a.set_option(socket_option::reuse_address(true)));
+            BOOST_TEST_EQ(f.count(), 0u);
+        }
+
+        tcp_acceptor acc(ioc, loopback());
+        tcp_socket c(ioc), s(ioc);
+        BOOST_TEST(!c.open(family::v4));
+
+        std::size_t at_connect  = 1;
+        std::size_t at_accept   = 1;
+        std::size_t at_c_read   = 0;
+        std::size_t at_c_reread = 0;
+        std::size_t at_s_read   = 0;
+        std::size_t at_s_reread = 0;
+        endpoint c_local, s_local;
+
+        auto body = [&]() -> capy::task<> {
+            fault_scope f(sys::getsockname, EBADF, 1u << 30);
+            auto [cec] = co_await c.connect(acc.local_endpoint());
+            BOOST_TEST(!cec);
+            at_connect = f.count();
+
+            auto [aec] = co_await acc.accept(s);
+            BOOST_TEST(!aec);
+            at_accept = f.count();
+
+            c_local     = c.local_endpoint();
+            at_c_read   = f.count();
+            std::ignore = c.local_endpoint();
+            at_c_reread = f.count();
+
+            s_local     = s.local_endpoint();
+            at_s_read   = f.count();
+            std::ignore = s.local_endpoint();
+            at_s_reread = f.count();
+        };
+        capy::run_async(ioc.get_executor())(body());
+        ioc.run();
+
+        BOOST_TEST_EQ(at_connect, 0u);
+        BOOST_TEST_EQ(at_accept, 0u);
+        BOOST_TEST_EQ(at_c_read, 1u);
+        BOOST_TEST_EQ(at_c_reread, 1u);
+        BOOST_TEST_EQ(at_s_read, 2u);
+        BOOST_TEST_EQ(at_s_reread, 2u);
+        BOOST_TEST(c_local.port() != 0);
+        BOOST_TEST(s_local == acc.local_endpoint());
+    }
+
     void testErrorEventSoError()
     {
         io_context ioc(Backend);
@@ -1634,6 +1692,7 @@ struct reactor_common_faults
         testWaitFailureLeavesPeerPolling();
         testOpenedSocketKnowsFamily();
         testAdoptedSocketsKnowFamily();
+        testConnectAndAcceptDeferLocalEndpoint();
         testPostedWakeRunsBeforeNextPoll();
         testStoppedDeferralPollsFirst();
         testRestartWhileRunningKeepsPolling();

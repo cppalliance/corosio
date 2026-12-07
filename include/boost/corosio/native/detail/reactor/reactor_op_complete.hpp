@@ -97,8 +97,8 @@ complete_wait_op(Op& op)
 
 /** Complete a connect operation with endpoint caching.
 
-    On success, queries the local endpoint via getsockname and
-    caches both endpoints in the socket impl. Then resumes the
+    On success, marks the local endpoint for lazy resolution and
+    caches the remote endpoint in the socket impl. Then resumes the
     caller via symmetric transfer.
 
     @tparam Op The concrete connect operation type.
@@ -118,15 +118,8 @@ complete_connect_op(Op& op)
 
     if (success && op.socket_impl_)
     {
-        using ep_type = decltype(op.target_endpoint);
-        ep_type local_ep;
-        sockaddr_storage local_storage{};
-        socklen_t local_len = sizeof(local_storage);
-        if (::getsockname(
-                op.fd, reinterpret_cast<sockaddr*>(&local_storage),
-                &local_len) == 0)
-            local_ep = from_sockaddr_as(local_storage, local_len, ep_type{});
-        op.socket_impl_->set_endpoints(local_ep, op.target_endpoint);
+        op.socket_impl_->set_endpoints_lazy_local(
+            op.socket_impl_->cached_local_endpoint(), op.target_endpoint);
     }
 
     decode_results(
@@ -136,29 +129,6 @@ complete_connect_op(Op& op)
         /*is_read=*/false, /*bytes=*/0, /*empty_buffer=*/false);
 
     coro_resume(&op);
-}
-
-/** Return the local endpoint of a descriptor accepted by an acceptor.
-
-    The acceptor's own endpoint is not a substitute: a wildcard-bound
-    acceptor takes connections on every local address, and a
-    transparent one takes them for addresses it is not bound to.
-
-    @param fd The accepted descriptor.
-    @param acceptor_ep The acceptor's cached local endpoint.
-
-    @return The local side of the accepted connection, or
-        `acceptor_ep` if the kernel cannot report it.
-*/
-template<class Endpoint>
-Endpoint
-accepted_local_endpoint(int fd, Endpoint const& acceptor_ep) noexcept
-{
-    sockaddr_storage storage{};
-    socklen_t len = sizeof(storage);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&storage), &len) != 0)
-        return acceptor_ep;
-    return from_sockaddr_as(storage, len, Endpoint{});
 }
 
 /** Construct and register a peer socket from an accepted fd.
@@ -197,7 +167,9 @@ setup_accepted_socket(
 
     auto& impl = static_cast<SocketImpl&>(*socket_svc->construct());
     impl.set_socket(
-        accepted_fd, peer_addrlen > 0 ? peer_storage.ss_family : AF_UNSPEC);
+        accepted_fd,
+        peer_addrlen > 0 ? peer_storage.ss_family
+                         : acceptor_impl->native_family());
 
     impl.desc_state_.fd = accepted_fd;
     {
@@ -217,8 +189,8 @@ setup_accepted_socket(
     }
 
     using ep_type = decltype(acceptor_impl->local_endpoint());
-    impl.set_endpoints(
-        accepted_local_endpoint(accepted_fd, acceptor_impl->local_endpoint()),
+    impl.set_endpoints_lazy_local(
+        acceptor_impl->local_endpoint(),
         from_sockaddr_as(peer_storage, peer_addrlen, ep_type{}));
 
     if (impl_out)
