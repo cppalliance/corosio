@@ -1577,28 +1577,30 @@ struct io_context_test
         BOOST_TEST_EQ(destroyed, 3);
     }
 
-    // Exercises scheduler shutdown drain on posted continuations.
+    // Exercises scheduler shutdown drain on posted coroutine chains.
     void testContinuationOpDestroyOnShutdown()
     {
         int destroyed = 0;
 
-        // Continuations live outside the io_context scope; the scheduler
-        // links them through their own reserved slot and destroys their
-        // coroutine frames on shutdown.
-        capy::continuation cont1;
-        capy::continuation cont2;
-        cont1.h = make_destroy_coro(destroyed);
-        cont2.h = make_destroy_coro(destroyed);
+        // Chain states live outside the io_context scope; the scheduler
+        // links them through their own work_node::next slot and destroys
+        // their coroutine frames on shutdown.
+        capy::chain_state st1;
+        capy::chain_state st2;
+        st1.bind_root(make_destroy_coro(destroyed));
+        st1.arm_root();
+        st2.bind_root(make_destroy_coro(destroyed));
+        st2.arm_root();
 
         {
             io_context ioc(Backend);
             auto ex = ioc.get_executor();
 
-            ex.post(cont1);
-            ex.post(cont2);
+            ex.post(capy::coro_chain::from_address(&st1));
+            ex.post(capy::coro_chain::from_address(&st2));
 
-            // io_context destructor drains the ready queue and calls
-            // h.destroy() on each queued continuation's handle.
+            // io_context destructor drains the ready queue and unwinds
+            // each queued coro_chain.
         }
 
         BOOST_TEST_EQ(destroyed, 2);
@@ -1848,11 +1850,39 @@ struct io_context_shutdown_test
         BOOST_TEST(!ioc.stopped());
     }
 
+    // run_for / run_one_for with extreme durations must saturate the
+    // deadline rather than overflowing steady_clock::time_point.
+    void testRunForMaxDuration()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        bool ran1 = false;
+        capy::run_async(ex)([](bool& f) -> capy::task<> {
+            f = true;
+            co_return;
+        }(ran1));
+        std::size_t n1 = ioc.run_for((std::chrono::hours::max)());
+        BOOST_TEST(ran1);
+        BOOST_TEST_GE(n1, 1u);
+
+        ioc.restart();
+        bool ran2 = false;
+        capy::run_async(ex)([](bool& f) -> capy::task<> {
+            f = true;
+            co_return;
+        }(ran2));
+        std::size_t n2 = ioc.run_one_for((std::chrono::hours::max)());
+        BOOST_TEST(ran2);
+        BOOST_TEST_EQ(n2, 1u);
+    }
+
     void run()
     {
         testShutdownDestroysPostedCoroutineFrames();
         testShutdownAfterStopDestroysPostedFrames();
         testConstructionWithBackendAndOptions();
+        testRunForMaxDuration();
     }
 };
 

@@ -21,14 +21,18 @@
 #include <boost/capy/concept/write_stream.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/ex/run_async.hpp>
-#include <boost/capy/read.hpp>
+#include <boost/capy/io/read.hpp>
 #include <boost/capy/task.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <stop_token>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <tuple>
+#include <vector>
 
 #include "context.hpp"
 #include "test_suite.hpp"
@@ -596,6 +600,135 @@ struct win_stream_handle_test
         BOOST_TEST(!h.is_open());
     }
 
+    void testStopRaceWithClose()
+    {
+        io_context ioc(Backend, 2);
+        auto ex = ioc.get_executor();
+
+        std::atomic<bool> quit{false};
+        std::vector<std::thread> runners;
+        for (int i = 0; i < 2; ++i)
+            runners.emplace_back([&] {
+                while (!quit.load(std::memory_order_acquire))
+                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
+            });
+
+        for (int i = 0; i < 100; ++i)
+        {
+            win_stream_handle h(ioc);
+            auto p = test::make_pipe_pair();
+            adopt(h, p);
+
+            std::stop_source ss;
+            std::atomic<bool> done{false};
+            char buf[8]{};
+            capy::run_async(ex, ss.get_token())(
+                [](win_stream_handle& sh, char* b,
+                   std::atomic<bool>& d) -> capy::task<> {
+                    std::ignore = co_await sh.read_some(capy::mutable_buffer(b, 8));
+                    d.store(true, std::memory_order_release);
+                }(h, buf, done));
+
+            std::thread stopper([&] { ss.request_stop(); });
+            h.close();
+            stopper.join();
+
+            for (int k = 0; k < 400 && !done.load(std::memory_order_acquire); ++k)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            BOOST_TEST(done.load(std::memory_order_acquire));
+        }
+
+        quit.store(true, std::memory_order_release);
+        for (auto& t : runners)
+            t.join();
+    }
+
+    void testCancelReleaseReassignStress()
+    {
+        io_context ioc(Backend, 2);
+        auto ex = ioc.get_executor();
+
+        win_stream_handle h(ioc);
+        auto p = test::make_pipe_pair();
+        adopt(h, p);
+
+        for (int i = 0; i < 100; ++i)
+        {
+            std::atomic<bool> done1{false};
+            char buf1[8]{};
+            capy::run_async(ex)(
+                [](win_stream_handle& sh, char* b,
+                   std::atomic<bool>& d) -> capy::task<> {
+                    std::ignore =
+                        co_await sh.read_some(capy::mutable_buffer(b, 8));
+                    d.store(true, std::memory_order_release);
+                }(h, buf1, done1));
+
+            // Drive coroutine 1 to its suspension point so the overlapped
+            // ReadFile is guaranteed in flight before the worker runs.
+            std::ignore = ioc.run_one();
+
+            std::thread worker([&] { ioc.run(); });
+
+            h.cancel();
+
+            native_handle_type rel = detail::invalid_native_handle;
+            auto const deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            for (int k = 0; std::chrono::steady_clock::now() < deadline; ++k)
+            {
+                auto [ec, nh] = h.release();
+                if (!ec)
+                {
+                    rel = nh;
+                    break;
+                }
+                if (k < 2000)
+                    std::this_thread::yield();
+                else
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            BOOST_TEST(rel != detail::invalid_native_handle);
+
+            // Re-assign immediately after release() sees idle, exercising
+            // slot_op::do_complete's in_flight release ordering.
+            BOOST_TEST(!h.assign(rel));
+
+            std::atomic<bool> done2{false};
+            std::error_code ec2;
+            std::size_t n2 = 0;
+            char buf2[8]{};
+            capy::run_async(ex)(
+                [](win_stream_handle& sh, char* b, std::error_code& ec_out,
+                   std::size_t& n_out, std::atomic<bool>& d) -> capy::task<> {
+                    auto [ec, n] =
+                        co_await sh.read_some(capy::mutable_buffer(b, 8));
+                    ec_out = ec;
+                    n_out  = n;
+                    d.store(true, std::memory_order_release);
+                }(h, buf2, ec2, n2, done2));
+
+            BOOST_TEST(test::write_all(p.client.get(), "z", 1));
+
+            worker.join();
+            ioc.restart();
+
+            // If worker exited before coroutine 2 was posted, finish it now.
+            if (!done2.load(std::memory_order_acquire))
+            {
+                ioc.run();
+                ioc.restart();
+            }
+
+            BOOST_TEST(done1.load(std::memory_order_acquire));
+            BOOST_TEST(done2.load(std::memory_order_acquire));
+            BOOST_TEST(!ec2);
+            BOOST_TEST_EQ(n2, 1u);
+        }
+
+        h.close();
+    }
+
     void run()
     {
         testConstruction();
@@ -621,6 +754,8 @@ struct win_stream_handle_test
         testReleaseWithPendingFailsAndKeeps();
         testServerDisconnectIsEof();
         testAssignRejectsSocket();
+        testStopRaceWithClose();
+        testCancelReleaseReassignStress();
     }
 };
 

@@ -15,7 +15,7 @@
 #include <boost/corosio/wolfssl_stream.hpp>
 #endif
 
-#include <boost/capy/read.hpp>
+#include <boost/capy/io/read.hpp>
 
 #include "must.hpp"
 #include "tls_stream_tests.hpp"
@@ -621,6 +621,63 @@ struct openssl_stream_test
             });
     }
 
+    struct zero_write_stream
+    {
+        corosio::test::mocket* m_ = nullptr;
+        bool return_zero_         = false;
+
+        template<class MutableBufferSequence>
+        capy::task<capy::results<std::size_t>>
+        read_some(MutableBufferSequence buffers)
+        {
+            co_return co_await m_->read_some(buffers);
+        }
+
+        template<class ConstBufferSequence>
+        capy::task<capy::results<std::size_t>>
+        write_some(ConstBufferSequence buffers)
+        {
+            if (return_zero_)
+                co_return {std::error_code{}, 0};
+            co_return co_await m_->write_some(buffers);
+        }
+    };
+
+    void testZeroByteWriteSomeFailsCleanly()
+    {
+        zero_write_stream zws{};
+        runWrappedSession(
+            zws,
+            [&zws](io_context& ioc, auto& client, auto&, auto& m1, auto& m2) {
+                zws.return_zero_ = true;
+                std::error_code wec;
+                bool done = false;
+                auto writer = [&]() -> capy::task<> {
+                    // First write buffers the flush error because the
+                    // payload fits in one record; second write surfaces it.
+                    auto [ec1, n1] = co_await client.write_some(
+                        capy::const_buffer("hello", 5));
+                    std::ignore = n1;
+                    if (ec1)
+                        wec = ec1;
+                    else
+                    {
+                        auto [ec2, n2] = co_await client.write_some(
+                            capy::const_buffer("x", 1));
+                        std::ignore = n2;
+                        wec         = ec2;
+                    }
+                    done = true;
+                };
+                capy::run_async(ioc.get_executor())(writer());
+                ioc.run();
+                BOOST_TEST(done);
+                BOOST_TEST(wec == std::errc::no_buffer_space);
+                m1.close();
+                m2.close();
+            });
+    }
+
     void run()
     {
         test::testIoBeforeHandshake(make_stream);
@@ -668,6 +725,7 @@ struct openssl_stream_test
         test::testShutdownTruncation(make_stream);
         test::testHostnameRetryAfterFailure(make_stream);
         test::testHostnameIpLiteral(make_stream, /*ip_supported=*/true);
+        test::testHostnameEmbeddedNul(make_stream);
         test::testAlpnAccessorEmpty(make_stream);
         test::testAlpn(make_stream, /*alpn_supported=*/true);
         test::testAlpnNoOverlap(make_stream, /*alpn_supported=*/true);
@@ -702,6 +760,7 @@ struct openssl_stream_test
         testCorruptRecordFailsReadAndShutdown();
         testOversizedWriteRoundTrips();
         testShutdownOnDeadTransportReportsTruncation();
+        testZeroByteWriteSomeFailsCleanly();
 
         test::testReset(make_stream, cert_modes);
         test::testResetViaHandshake(make_stream, cert_modes);

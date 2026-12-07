@@ -17,7 +17,7 @@
 #if BOOST_COROSIO_HAS_IOCP
 
 #include <boost/corosio/detail/config.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
 #include <boost/corosio/native/detail/iocp/win_dissociate.hpp>
@@ -151,12 +151,12 @@ accept_op::do_complete(
 
     op->stop_cb.reset();
 
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
 
     if (op->ec_out)
     {
-        if (op->cancelled.load(std::memory_order_acquire))
+        if (is_cancelled)
             *op->ec_out = capy::error::canceled;
         else if (op->dwError != 0)
             *op->ec_out = iocp_make_err(op->dwError, /*accept_path=*/true);
@@ -170,22 +170,49 @@ accept_op::do_complete(
             op->accepted_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
             reinterpret_cast<char*>(&op->listen_socket), sizeof(SOCKET));
 
-        op->peer_wrapper->set_socket(op->accepted_socket);
+        op->peer_wrapper->set_socket(op->accepted_socket, op->accepted_family);
 
-        sockaddr_storage local_storage{};
-        int local_len = sizeof(local_storage);
-        sockaddr_storage remote_storage{};
-        int remote_len = sizeof(remote_storage);
-
+        // Parse local and remote endpoints in user space from AcceptEx's
+        // output buffer via GetAcceptExSockaddrs, avoiding two kernel
+        // syscalls (getsockname + getpeername) per accepted connection.
         endpoint local_ep, remote_ep;
-        if (::getsockname(
-                op->accepted_socket,
-                reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-            local_ep = from_sockaddr(local_storage);
-        if (::getpeername(
-                op->accepted_socket,
-                reinterpret_cast<sockaddr*>(&remote_storage), &remote_len) == 0)
-            remote_ep = from_sockaddr(remote_storage);
+        if (auto get_addrs =
+                op->acceptor.socket_service().get_accept_ex_sockaddrs())
+        {
+            DWORD const addr_size = static_cast<DWORD>(
+                (op->accepted_family == AF_INET6 ? sizeof(sockaddr_in6)
+                                                 : sizeof(sockaddr_in)) +
+                16);
+            sockaddr* local_addr  = nullptr;
+            int local_len         = 0;
+            sockaddr* remote_addr = nullptr;
+            int remote_len        = 0;
+            get_addrs(
+                op->addr_buf, 0, addr_size, addr_size, &local_addr, &local_len,
+                &remote_addr, &remote_len);
+
+            local_ep  = from_sockaddr(local_addr, local_len);
+            remote_ep = from_sockaddr(remote_addr, remote_len);
+        }
+
+        if (local_ep == endpoint{})
+        {
+            sockaddr_storage local_storage{};
+            int len = sizeof(local_storage);
+            if (::getsockname(
+                    op->accepted_socket,
+                    reinterpret_cast<sockaddr*>(&local_storage), &len) == 0)
+                local_ep = from_sockaddr(local_storage);
+        }
+        if (remote_ep == endpoint{})
+        {
+            sockaddr_storage remote_storage{};
+            int len = sizeof(remote_storage);
+            if (::getpeername(
+                    op->accepted_socket,
+                    reinterpret_cast<sockaddr*>(&remote_storage), &len) == 0)
+                remote_ep = from_sockaddr(remote_storage);
+        }
 
         op->peer_wrapper->set_endpoints(local_ep, remote_ep);
         op->accepted_socket = INVALID_SOCKET;
@@ -215,9 +242,10 @@ accept_op::do_complete(
     }
 
     auto saved_ex                      = op->ex;
+    auto c                             = std::move(op->cont);
     auto prevent_premature_destruction = std::move(op->object_ref_);
 
-    dispatch_coro(saved_ex, *op->cont).resume();
+    dispatch_coro(saved_ex, std::move(c)).resume();
 }
 
 // acceptor_wait_op completion handler
@@ -260,6 +288,8 @@ win_tcp_acceptor::reuse() noexcept
     BOOST_COROSIO_ASSERT(!wt_.stop_cb);
     BOOST_COROSIO_ASSERT(acc_.peer_wrapper == nullptr);
     BOOST_COROSIO_ASSERT(acc_.accepted_socket == INVALID_SOCKET);
+    acc_.listen_socket = INVALID_SOCKET;
+    wt_.listen_socket  = INVALID_SOCKET;
 }
 
 inline win_tcp_service&
@@ -294,7 +324,7 @@ win_tcp_acceptor::set_local_endpoint(endpoint ep) noexcept
 
 inline std::coroutine_handle<>
 win_tcp_acceptor::accept(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     std::stop_token token,
     std::error_code* ec,
@@ -316,7 +346,9 @@ win_tcp_acceptor::accept(
     // whatever stale pointer it finds here.
     op.peer_wrapper    = nullptr;
     op.accepted_socket = INVALID_SOCKET;
-    op.cont            = &cont;
+    op.accepted_family = AF_UNSPEC;
+    op.listen_socket   = socket_;
+    op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
     op.impl_out        = impl_out;
@@ -324,8 +356,8 @@ win_tcp_acceptor::accept(
 
     svc_.work_started();
 
-    // Derive AF from the listening socket's cached local endpoint
-    int af = native_family(local_endpoint_.address().family());
+    // Derive AF from the listening socket's address family
+    int af = family_ == AF_INET6 ? AF_INET6 : AF_INET;
 
     // Create the accepted socket with matching address family
     SOCKET accepted = ::WSASocketW(
@@ -352,8 +384,8 @@ win_tcp_acceptor::accept(
 
     // Set up the accept operation
     op.accepted_socket = accepted;
+    op.accepted_family = af;
     op.peer_wrapper    = &peer_wrapper;
-    op.listen_socket   = socket_;
 
     auto accept_ex = svc_.accept_ex();
     if (!accept_ex)
@@ -401,7 +433,7 @@ win_tcp_acceptor::accept(
 
 inline std::coroutine_handle<>
 win_tcp_acceptor::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     wait_type w,
     std::stop_token token,
@@ -412,7 +444,7 @@ win_tcp_acceptor::wait(
 
     auto& op = wt_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = nullptr;
@@ -458,13 +490,18 @@ win_tcp_acceptor::cancel() noexcept
 inline void
 win_tcp_acceptor::close_socket() noexcept
 {
+    if (socket_ == INVALID_SOCKET &&
+        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+        return;
+
     // Flag the accept op cancelled before closing so a closesocket-delivered
     // ERROR_NETNAME_DELETED is short-circuited to canceled rather than mapped
     // to connection_aborted by iocp_make_err (see win_tcp_socket close_socket).
     acc_.request_cancel();
     // Tear down any aux-reactor-parked wait op first.
     wt_.request_cancel();
-    svc_.scheduler().cancel_wait(&wt_);
+    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
 
     if (socket_ != INVALID_SOCKET)
     {

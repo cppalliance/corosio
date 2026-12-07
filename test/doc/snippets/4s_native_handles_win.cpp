@@ -28,7 +28,7 @@
 #include <boost/corosio/win_stream_handle.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/cond.hpp>
-#include <boost/capy/read.hpp>
+#include <boost/capy/io/read.hpp>
 #include <boost/capy/task.hpp>
 #include <boost/capy/when_all.hpp>
 

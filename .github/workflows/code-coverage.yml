@@ -275,9 +275,11 @@ jobs:
             gcovr/coverage-fixed.json \
             --repo "${module}"
 
-          # Create symlinks so gcovr can find source files at repo-relative paths
-          ln -sfn "boost-root/libs/${module}/include" include 2>/dev/null || true
-          ln -sfn "boost-root/libs/${module}/src" src 2>/dev/null || true
+          # Copy source directories so gcovr can find source files at repo-relative paths
+          # (symlinks break gcovr >= 8.9 when .resolve() escapes the root directory)
+          rm -rf include src
+          cp -r "boost-root/libs/${module}/include" include 2>/dev/null || true
+          cp -r "boost-root/libs/${module}/src" src 2>/dev/null || true
 
           # Second pass: generate nested HTML from fixed JSON with gcovr's boost theme
           gcovr \
@@ -504,9 +506,11 @@ jobs:
             gcovr/coverage-fixed.json \
             --repo "${module}"
 
-          # Create symlinks so gcovr can find source files at repo-relative paths
-          ln -sfn "boost-root/libs/${module}/include" include 2>/dev/null || true
-          ln -sfn "boost-root/libs/${module}/src" src 2>/dev/null || true
+          # Copy source directories so gcovr can find source files at repo-relative paths
+          # (symlinks break gcovr >= 8.9 when .resolve() escapes the root directory)
+          rm -rf include src
+          cp -r "boost-root/libs/${module}/include" include 2>/dev/null || true
+          cp -r "boost-root/libs/${module}/src" src 2>/dev/null || true
 
           # Second pass: generate nested HTML from fixed JSON with gcovr's boost theme
           gcovr \

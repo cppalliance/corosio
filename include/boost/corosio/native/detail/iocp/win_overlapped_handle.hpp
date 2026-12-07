@@ -28,7 +28,7 @@
 #include <boost/corosio/native/detail/iocp/win_scheduler.hpp>
 #include <boost/corosio/native/detail/iocp/win_validate_handle.hpp>
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/results.hpp>
 
@@ -82,8 +82,6 @@ class win_handle_base;
 /// An overlapped read or write on an adopted handle.
 struct handle_io_op : overlapped_op
 {
-    void* buf              = nullptr;
-    DWORD buf_len          = 0;
     win_handle_base* owner = nullptr;
 
     explicit handle_io_op(func_type f) noexcept;
@@ -110,23 +108,34 @@ public:
 
     HANDLE native_handle() const noexcept
     {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
         return handle_;
     }
 
     bool is_open() const noexcept
     {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
         return handle_ != INVALID_HANDLE_VALUE;
     }
 
     /// Close the handle; pending ops complete with ERROR_OPERATION_ABORTED.
     void close_handle() noexcept
     {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
         if (handle_ != INVALID_HANDLE_VALUE)
         {
             ::CancelIoEx(handle_, nullptr);
             ::CloseHandle(handle_);
             handle_ = INVALID_HANDLE_VALUE;
         }
+    }
+
+    /// Cancel an overlapped operation (or all if @p op is null) under handle_mutex_.
+    void cancel_op(OVERLAPPED* op) noexcept
+    {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
+        if (handle_ != INVALID_HANDLE_VALUE)
+            ::CancelIoEx(handle_, op);
     }
 
 protected:
@@ -162,6 +171,7 @@ protected:
     */
     capy::results<HANDLE> detach_or_error(bool idle) noexcept
     {
+        std::lock_guard<win_mutex> lock(handle_mutex_);
         if (!idle)
             return {
                 std::make_error_code(std::errc::device_or_resource_busy),
@@ -183,8 +193,6 @@ protected:
     void start_io(
         handle_io_op& op, std::uint64_t offset, buffer_param param) noexcept
     {
-        static constexpr std::size_t max_buffers = 16;
-
         // Closed-object contract: bad_file_descriptor without the kernel.
         if (handle_ == INVALID_HANDLE_VALUE)
         {
@@ -192,8 +200,10 @@ protected:
             return;
         }
 
-        capy::mutable_buffer bufs[max_buffers];
-        auto const count = param.copy_to(bufs, max_buffers);
+        // ReadFile/WriteFile take a single contiguous buffer; unroll at
+        // most 1 non-empty buffer descriptor rather than a 16-element array.
+        capy::mutable_buffer buf;
+        auto const count = param.copy_to(&buf, 1);
         if (count == 0)
         {
             op.empty_buffer = true;
@@ -201,16 +211,15 @@ protected:
             return;
         }
 
-        // ReadFile/WriteFile take one contiguous buffer.
-        op.buf     = bufs[0].data();
-        op.buf_len = static_cast<DWORD>(
-            (std::min)(bufs[0].size(), std::size_t(0x7fffffff)));
+        void* const ptr = buf.data();
+        DWORD const len = static_cast<DWORD>(
+            (std::min)(buf.size(), std::size_t(0x7fffffff)));
         op.Offset     = static_cast<DWORD>(offset & 0xFFFFFFFF);
         op.OffsetHigh = static_cast<DWORD>(offset >> 32);
 
         BOOL const ok = op.is_read
-            ? ::ReadFile(handle_, op.buf, op.buf_len, nullptr, &op)
-            : ::WriteFile(handle_, op.buf, op.buf_len, nullptr, &op);
+            ? ::ReadFile(handle_, ptr, len, nullptr, &op)
+            : ::WriteFile(handle_, ptr, len, nullptr, &op);
         DWORD const err = ok ? 0 : ::GetLastError();
 
         // ERROR_MORE_DATA completed a partial message and still queues
@@ -235,6 +244,7 @@ protected:
 
     win_scheduler& sched_;
     io_object::implementation& io_;
+    mutable win_mutex handle_mutex_;
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 };
 
@@ -248,8 +258,8 @@ handle_io_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<handle_io_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
-    if (op->owner && op->owner->is_open())
-        ::CancelIoEx(op->owner->native_handle(), op);
+    if (op->owner)
+        op->owner->cancel_op(op);
 }
 
 /** One read and one write in flight: stream_file, win_stream_handle. */
@@ -266,7 +276,7 @@ public:
     }
 
     std::coroutine_handle<> read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -274,11 +284,12 @@ public:
         std::size_t* bytes_out)
     {
         return start(
-            rd_, true, cont, ex, param, std::move(token), ec, bytes_out);
+            rd_, true, std::move(cont), ex, param, std::move(token), ec,
+            bytes_out);
     }
 
     std::coroutine_handle<> write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -286,13 +297,13 @@ public:
         std::size_t* bytes_out)
     {
         return start(
-            wr_, false, cont, ex, param, std::move(token), ec, bytes_out);
+            wr_, false, std::move(cont), ex, param, std::move(token), ec,
+            bytes_out);
     }
 
     void cancel() noexcept
     {
-        if (handle_ != INVALID_HANDLE_VALUE)
-            ::CancelIoEx(handle_, nullptr);
+        cancel_op(nullptr);
         rd_.request_cancel();
         wr_.request_cancel();
     }
@@ -347,10 +358,13 @@ protected:
             std::uint32_t /*error*/)
         {
             auto* op = static_cast<slot_op*>(base);
-            op->in_flight.store(false, std::memory_order_release);
             if (!owner)
             {
-                op->destroy_awaiting();
+                auto keep = std::move(op->object_ref_);
+                op->stop_cb.reset();
+                auto c = std::move(op->cont);
+                op->in_flight.store(false, std::memory_order_release);
+                c.reset();
                 return;
             }
 
@@ -364,16 +378,28 @@ protected:
                 self->offset_.fetch_add(
                     op->bytes_transferred, std::memory_order_acq_rel);
 
-            op->dwError = normalize_handle_error(op->dwError, op->is_read);
-            auto prevent_premature_destruction = std::move(op->object_ref_);
-            op->invoke_handler();
+            op->stop_cb.reset();
+            DWORD const err = normalize_handle_error(op->dwError, op->is_read);
+            decode_results(
+                op->ec_out, op->bytes_out,
+                op->cancelled.load(std::memory_order_acquire),
+                err != 0 ? iocp_make_err(err, /*accept_path=*/false)
+                         : std::error_code{},
+                op->is_read, static_cast<std::size_t>(op->bytes_transferred),
+                op->empty_buffer);
+
+            auto c                = std::move(op->cont);
+            capy::executor_ref ex = op->ex;
+            auto keep             = std::move(op->object_ref_);
+            op->in_flight.store(false, std::memory_order_release);
+            dispatch_coro(ex, std::move(c)).resume();
         }
     };
 
     std::coroutine_handle<> start(
         slot_op& op,
         bool is_read,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -384,7 +410,7 @@ protected:
         op.reset();
         op.owner     = this;
         op.is_read   = is_read;
-        op.cont      = &cont;
+        op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
         op.bytes_out = bytes_out;
@@ -423,7 +449,7 @@ public:
 
     std::coroutine_handle<> read_some_at(
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -431,12 +457,13 @@ public:
         std::size_t* bytes_out)
     {
         return start(
-            true, offset, cont, ex, param, std::move(token), ec, bytes_out);
+            true, offset, std::move(cont), ex, param, std::move(token), ec,
+            bytes_out);
     }
 
     std::coroutine_handle<> write_some_at(
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -444,13 +471,13 @@ public:
         std::size_t* bytes_out)
     {
         return start(
-            false, offset, cont, ex, param, std::move(token), ec, bytes_out);
+            false, offset, std::move(cont), ex, param, std::move(token), ec,
+            bytes_out);
     }
 
     void cancel() noexcept
     {
-        if (handle_ != INVALID_HANDLE_VALUE)
-            ::CancelIoEx(handle_, nullptr);
+        cancel_op(nullptr);
         request_cancel_all();
     }
 
@@ -501,10 +528,9 @@ protected:
 
             if (!owner)
             {
-                auto* c = std::exchange(op->cont, nullptr);
+                auto c = std::move(op->cont);
                 self->recycle_op(op);
-                if (c && c->h)
-                    capy::abandon(*c);
+                c.reset();
                 return;
             }
 
@@ -517,11 +543,11 @@ protected:
                 op->is_read, static_cast<std::size_t>(op->bytes_transferred),
                 op->empty_buffer);
 
-            capy::continuation* c = op->cont;
+            auto c                = std::move(op->cont);
             capy::executor_ref ex = op->ex;
             // Once recycled, a concurrent initiation may refill the op.
             self->recycle_op(op);
-            dispatch_coro(ex, *c).resume();
+            dispatch_coro(ex, std::move(c)).resume();
         }
     };
 
@@ -543,7 +569,7 @@ protected:
     std::coroutine_handle<> start(
         bool is_read,
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
         std::stop_token token,
@@ -561,7 +587,7 @@ protected:
         op->reset();
         op->owner     = this;
         op->is_read   = is_read;
-        op->cont      = &cont;
+        op->cont      = std::move(cont);
         op->ex        = ex;
         op->ec_out    = ec;
         op->bytes_out = bytes_out;

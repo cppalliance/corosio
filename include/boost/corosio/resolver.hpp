@@ -26,7 +26,7 @@
 
 #include <cassert>
 #include <concepts>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 #include <coroutine>
 #include <stop_token>
@@ -206,7 +206,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
             resolver& r,
             std::string_view host,
             std::string_view service,
-            resolve_flags flags) noexcept
+            resolve_flags flags)
             : r_(r)
             , host_(host)
             , service_(service)
@@ -221,10 +221,11 @@ class BOOST_COROSIO_DECL resolver : public io_object
         resolve_flags flags_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return r_.get().resolve(
-                cont, ex, host_, service_, flags_, token_, &ec_, &value_);
+                std::move(cont), ex, host_, service_, flags_, token_, &ec_,
+                &value_);
         }
     };
 
@@ -235,7 +236,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         friend resolver;
 
         resolve_host_awaitable(
-            resolver& r, std::string_view host, resolve_flags flags) noexcept
+            resolver& r, std::string_view host, resolve_flags flags)
             : r_(r)
             , host_(host)
             , flags_(flags)
@@ -249,12 +250,12 @@ class BOOST_COROSIO_DECL resolver : public io_object
         resolve_flags flags_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             // An empty service reaches the system resolver as null,
             // which is the host-only query
             return r_.get().resolve(
-                cont, ex, host_, {}, flags_, token_, &ec_, &value_);
+                std::move(cont), ex, host_, {}, flags_, token_, &ec_, &value_);
         }
 
     public:
@@ -308,10 +309,10 @@ class BOOST_COROSIO_DECL resolver : public io_object
         reverse_flags flags_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return r_.get().reverse_resolve(
-                cont, ex, ep_, flags_, token_, &ec_, &value_);
+                std::move(cont), ex, ep_, flags_, token_, &ec_, &value_);
         }
     };
 
@@ -536,7 +537,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> resolve(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             std::string_view host,
             std::string_view service,
@@ -547,8 +548,7 @@ public:
 
         /** Initiate an asynchronous reverse DNS resolution.
 
-            @param cont Continuation to resume on completion; it lives in
-                the awaiting frame until then.
+            @param cont Coroutine chain to resume on completion.
             @param ex Executor for dispatching the completion.
             @param ep The endpoint to resolve.
             @param flags Flags controlling the lookup.
@@ -559,7 +559,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> reverse_resolve(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             endpoint const& ep,
             reverse_flags flags,

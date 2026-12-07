@@ -276,8 +276,14 @@ select_scheduler::notify_reactor() const
 inline void
 select_scheduler::interrupt_reactor() const
 {
-    char byte               = 1;
-    [[maybe_unused]] auto r = ::write(pipe_fds_[1], &byte, 1);
+    char byte = 1;
+    ssize_t r;
+    do
+    {
+        r = ::write(pipe_fds_[1], &byte, 1);
+    }
+    while (r < 0 && errno == EINTR);
+    (void)r;
 }
 
 inline long
@@ -298,15 +304,17 @@ select_scheduler::calculate_timeout(long requested_timeout_us) const
         return 0;
 
     auto timer_timeout_us =
-        std::chrono::duration_cast<std::chrono::microseconds>(nearest - now)
-            .count();
+        std::chrono::ceil<std::chrono::microseconds>(nearest - now).count();
 
-    constexpr auto long_max =
-        static_cast<long long>((std::numeric_limits<long>::max)());
+    // macOS/BSD select() rejects tv_sec >= 100'000'000 with EINVAL.
+    constexpr long long max_select_us = 3600LL * 24 * 1000000;
+    constexpr auto max_cap = (std::min)(
+        static_cast<long long>((std::numeric_limits<long>::max)()),
+        max_select_us);
     auto capped_timer_us =
         (std::min)((std::max)(static_cast<long long>(timer_timeout_us),
                               static_cast<long long>(0)),
-                   long_max);
+                   max_cap);
 
     if (requested_timeout_us < 0)
         return static_cast<long>(capped_timer_us);
@@ -394,8 +402,12 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     struct timeval* tv_ptr = nullptr;
     if (effective_timeout_us >= 0)
     {
-        tv.tv_sec  = effective_timeout_us / 1000000;
-        tv.tv_usec = effective_timeout_us % 1000000;
+        constexpr long long max_select_us = 3600LL * 24 * 1000000;
+        long long clamped_us =
+            (std::min)(static_cast<long long>(effective_timeout_us),
+                       max_select_us);
+        tv.tv_sec  = static_cast<decltype(tv.tv_sec)>(clamped_us / 1000000);
+        tv.tv_usec = static_cast<decltype(tv.tv_usec)>(clamped_us % 1000000);
         tv_ptr     = &tv;
     }
 
@@ -418,7 +430,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     if (auto* tsvc = timers())
         tsvc->process_expired();
 
-    ready_queue local_ops;
+    capy::work_queue local_ops;
 
     if (ready > 0)
     {

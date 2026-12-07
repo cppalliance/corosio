@@ -162,9 +162,10 @@ local_stream_connect_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<local_stream_connect_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -173,9 +174,10 @@ local_stream_read_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<local_stream_read_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -184,9 +186,10 @@ local_stream_write_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<local_stream_write_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -195,9 +198,12 @@ local_stream_wait_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<local_stream_wait_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
-    if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
+        }
     }
     op->internal.svc_.scheduler().cancel_wait(op);
 }
@@ -221,28 +227,36 @@ local_stream_connect_op::do_complete(
         return;
     }
 
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
-    if (success && op->internal.socket_ != INVALID_SOCKET)
-    {
-        // Required after ConnectEx
-        ::setsockopt(
-            op->internal.socket_, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
-            nullptr, 0);
+    op->stop_cb.reset();
 
-        corosio::local_endpoint local_ep;
-        sockaddr_storage local_storage{};
-        int local_len = sizeof(local_storage);
-        if (::getsockname(
-                op->internal.socket_,
-                reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-            local_ep = from_sockaddr_local(
-                local_storage, static_cast<socklen_t>(local_len));
-        op->internal.set_endpoints(local_ep, op->target_endpoint);
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
+    if (success)
+    {
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            // Required after ConnectEx
+            ::setsockopt(
+                op->internal.socket_, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
+                nullptr, 0);
+
+            corosio::local_endpoint local_ep;
+            sockaddr_storage local_storage{};
+            int local_len = sizeof(local_storage);
+            if (::getsockname(
+                    op->internal.socket_,
+                    reinterpret_cast<sockaddr*>(&local_storage),
+                    &local_len) == 0)
+                local_ep = from_sockaddr_local(
+                    local_storage, static_cast<socklen_t>(local_len));
+            op->internal.local_endpoint_  = local_ep;
+            op->internal.remote_endpoint_ = op->target_endpoint;
+        }
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->invoke_handler(is_cancelled);
 }
 
 // ============================================================
@@ -331,12 +345,14 @@ inline win_local_stream_socket::win_local_stream_socket(
     , wr_(*this)
     , wt_(*this)
 {
+    socket_mutex_.set_enabled(svc_.scheduler().io_locking_enabled());
 }
 
 inline void
 win_local_stream_socket::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
+    BOOST_COROSIO_ASSERT(!bound_);
     // A connect completing on another thread while the socket closed
     // can still have written these.
     local_endpoint_  = corosio::local_endpoint{};
@@ -351,6 +367,7 @@ inline void
 win_local_stream_socket::set_socket(SOCKET s) noexcept
 {
     socket_ = s;
+    bound_  = (s != INVALID_SOCKET);
 }
 
 inline void
@@ -363,7 +380,7 @@ win_local_stream_socket::set_endpoints(
 
 inline std::coroutine_handle<>
 win_local_stream_socket::connect(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     corosio::local_endpoint ep,
     std::stop_token token,
@@ -373,7 +390,7 @@ win_local_stream_socket::connect(
 
     auto& op = conn_;
     op.reset();
-    op.cont            = &cont;
+    op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
     op.target_endpoint = ep;
@@ -383,7 +400,7 @@ win_local_stream_socket::connect(
 
     // ConnectEx requires the socket to be bound. For AF_UNIX,
     // bind to a family-only sockaddr_un (empty path).
-    if (local_endpoint_.empty())
+    if (!bound_)
     {
         un_sa_t bind_sa{};
         bind_sa.sun_family = AF_UNIX;
@@ -396,6 +413,7 @@ win_local_stream_socket::connect(
             svc_.on_completion(&op, ::WSAGetLastError(), 0);
             return std::noop_coroutine();
         }
+        bound_ = true;
     }
 
     auto connect_ex = svc_.connect_ex();
@@ -425,7 +443,7 @@ win_local_stream_socket::connect(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -434,7 +452,7 @@ win_local_stream_socket::connect(
 
 inline std::coroutine_handle<>
 win_local_stream_socket::read_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     std::stop_token token,
@@ -446,7 +464,7 @@ win_local_stream_socket::read_some(
     auto& op = rd_;
     op.reset();
     op.is_read   = true;
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -463,27 +481,28 @@ win_local_stream_socket::read_some(
     }
 
     capy::mutable_buffer bufs[local_stream_read_op::max_buffers];
-    op.wsabuf_count = static_cast<DWORD>(
+    DWORD const wsabuf_count = static_cast<DWORD>(
         param.copy_to(bufs, local_stream_read_op::max_buffers));
 
-    if (op.wsabuf_count == 0)
+    if (wsabuf_count == 0)
     {
         op.empty_buffer = true;
         svc_.on_completion(&op, 0, 0);
         return std::noop_coroutine();
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[local_stream_read_op::max_buffers];
+    for (DWORD i = 0; i < wsabuf_count; ++i)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(
+        wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+        wsabufs[i].len = static_cast<ULONG>(
             (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
     }
 
-    op.flags = 0;
+    DWORD flags = 0;
 
     int result = ::WSARecv(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, &op.flags, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, &flags, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -498,7 +517,7 @@ win_local_stream_socket::read_some(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -507,7 +526,7 @@ win_local_stream_socket::read_some(
 
 inline std::coroutine_handle<>
 win_local_stream_socket::write_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     std::stop_token token,
@@ -518,7 +537,7 @@ win_local_stream_socket::write_some(
 
     auto& op = wr_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -535,24 +554,25 @@ win_local_stream_socket::write_some(
     }
 
     capy::mutable_buffer bufs[local_stream_write_op::max_buffers];
-    op.wsabuf_count = static_cast<DWORD>(
+    DWORD const wsabuf_count = static_cast<DWORD>(
         param.copy_to(bufs, local_stream_write_op::max_buffers));
 
-    if (op.wsabuf_count == 0)
+    if (wsabuf_count == 0)
     {
         svc_.on_completion(&op, 0, 0);
         return std::noop_coroutine();
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[local_stream_write_op::max_buffers];
+    for (DWORD i = 0; i < wsabuf_count; ++i)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(
+        wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+        wsabufs[i].len = static_cast<ULONG>(
             (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
     }
 
     int result = ::WSASend(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, 0, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, 0, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -567,7 +587,7 @@ win_local_stream_socket::write_some(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -576,7 +596,7 @@ win_local_stream_socket::write_some(
 
 inline std::coroutine_handle<>
 win_local_stream_socket::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     wait_type w,
     std::stop_token token,
@@ -586,7 +606,7 @@ win_local_stream_socket::wait(
 
     auto& op = wt_;
     op.reset();
-    op.cont         = &cont;
+    op.cont         = std::move(cont);
     op.ex           = d;
     op.ec_out       = ec;
     op.bytes_out    = nullptr;
@@ -608,11 +628,11 @@ win_local_stream_socket::wait(
     {
         // Zero-byte WSARecv — completes when data is available
         // without consuming any bytes.
-        op.wsabuf = WSABUF{0, nullptr};
-        op.flags  = 0;
+        WSABUF wsabuf{0, nullptr};
+        DWORD flags = 0;
 
         int result =
-            ::WSARecv(socket_, &op.wsabuf, 1, nullptr, &op.flags, &op, nullptr);
+            ::WSARecv(socket_, &wsabuf, 1, nullptr, &flags, &op, nullptr);
 
         if (result == SOCKET_ERROR)
         {
@@ -627,7 +647,7 @@ win_local_stream_socket::wait(
         // Must precede on_pending: once it runs another thread may
         // complete the op and recycle this impl.
         if (op.cancelled.load(std::memory_order_acquire))
-            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
         svc_.on_pending(&op);
 
@@ -645,9 +665,12 @@ win_local_stream_socket::wait(
 inline void
 win_local_stream_socket::cancel() noexcept
 {
-    if (socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        if (socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), nullptr);
+        }
     }
 
     conn_.request_cancel();
@@ -660,6 +683,10 @@ win_local_stream_socket::cancel() noexcept
 inline void
 win_local_stream_socket::close_socket() noexcept
 {
+    if (socket_.load(std::memory_order_relaxed) == INVALID_SOCKET &&
+        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+        return;
+
     // Flag every op cancelled before closing so a closesocket-delivered
     // ERROR_NETNAME_DELETED is short-circuited to canceled rather than mapped
     // to connection_reset by iocp_make_err (see win_tcp_socket close_socket).
@@ -667,15 +694,19 @@ win_local_stream_socket::close_socket() noexcept
     rd_.request_cancel();
     wr_.request_cancel();
     wt_.request_cancel();
-    svc_.scheduler().cancel_wait(&wt_);
+    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
 
-    if (socket_ != INVALID_SOCKET)
+    std::lock_guard<win_mutex> lock(socket_mutex_);
+    SOCKET const s = socket_.load(std::memory_order_relaxed);
+    if (s != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
-        ::closesocket(socket_);
-        socket_ = INVALID_SOCKET;
+        ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+        ::closesocket(s);
+        socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
     }
 
+    bound_           = false;
     local_endpoint_  = corosio::local_endpoint{};
     remote_endpoint_ = corosio::local_endpoint{};
 }
@@ -707,24 +738,37 @@ win_local_stream_socket::shutdown(
 inline native_handle_type
 win_local_stream_socket::native_handle() const noexcept
 {
-    return static_cast<native_handle_type>(socket_);
+    return static_cast<native_handle_type>(
+        socket_.load(std::memory_order_relaxed));
 }
 
 inline native_handle_type
 win_local_stream_socket::release_socket() noexcept
 {
-    SOCKET s = socket_;
-    if (s != INVALID_SOCKET)
+    SOCKET s = INVALID_SOCKET;
     {
-        cancel();
-        // Sever the port association so the descriptor can be
-        // adopted again; best-effort, the caller keeps a working
-        // socket either way.
-        dissociate_from_iocp(s);
-        socket_          = INVALID_SOCKET;
-        local_endpoint_  = corosio::local_endpoint{};
-        remote_endpoint_ = corosio::local_endpoint{};
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        s = socket_.load(std::memory_order_relaxed);
+        if (s != INVALID_SOCKET)
+        {
+            conn_.request_cancel();
+            rd_.request_cancel();
+            wr_.request_cancel();
+            wt_.request_cancel();
+            ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+            // Sever the port association so the descriptor can be
+            // adopted again; best-effort, the caller keeps a working
+            // socket either way.
+            dissociate_from_iocp(s);
+            socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
+            bound_           = false;
+            local_endpoint_  = corosio::local_endpoint{};
+            remote_endpoint_ = corosio::local_endpoint{};
+        }
     }
+    if (s != INVALID_SOCKET &&
+        wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
     return static_cast<native_handle_type>(s);
 }
 
@@ -754,12 +798,14 @@ win_local_stream_socket::get_option(
 inline corosio::local_endpoint
 win_local_stream_socket::local_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return local_endpoint_;
 }
 
 inline corosio::local_endpoint
 win_local_stream_socket::remote_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return remote_endpoint_;
 }
 
@@ -862,7 +908,10 @@ win_local_stream_service::assign_socket(
     int local_len = sizeof(local);
     corosio::local_endpoint lep{}, rep{};
     if (::getsockname(s, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
-        lep = from_sockaddr_local(local, static_cast<socklen_t>(local_len));
+    {
+        lep         = from_sockaddr_local(local, static_cast<socklen_t>(local_len));
+        sock.bound_ = true;
+    }
     sockaddr_storage remote{};
     int remote_len = sizeof(remote);
     if (::getpeername(s, reinterpret_cast<sockaddr*>(&remote), &remote_len) ==

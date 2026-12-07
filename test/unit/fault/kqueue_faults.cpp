@@ -18,9 +18,11 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/local_connect_pair.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
+#include <boost/corosio/posix_stream_descriptor.hpp>
 #include <boost/corosio/signal_set.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/wait_type.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
@@ -32,6 +34,7 @@
 #include <thread>
 #include <tuple>
 
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -581,6 +584,115 @@ struct kqueue_faults
         BOOST_TEST(second_n > 0u);
     }
 
+    /* A write-only pipe whose EVFILT_READ is refused with EINVAL must
+       fall back to EVFILT_WRITE rather than being marked unpollable.
+       If both filters are refused with EINVAL, adoption succeeds
+       unwatched and a parked wait fails with EOPNOTSUPP. Any other
+       error on the fallback fails adoption and leaves the fd unowned.
+    */
+    void testWriteOnlyPipeRegisterFallback()
+    {
+        io_context ioc(kqueue);
+        {
+            int fds[2];
+            BOOST_TEST_EQ(::pipe(fds), 0);
+            posix_stream_descriptor d(ioc);
+            {
+                // Fail EVFILT_READ with EINVAL; EVFILT_WRITE succeeds.
+                fault_scope f(sys::kevent_register, EINVAL, 1);
+                auto ec = d.assign(fds[1]);
+                BOOST_TEST(f.fired());
+                BOOST_TEST_EQ(f.count(), 1u);
+                BOOST_TEST(!ec);
+            }
+
+            // Fill the pipe so the next async write must park.
+            int flags = ::fcntl(fds[1], F_GETFL, 0);
+            BOOST_TEST(flags != -1);
+            BOOST_TEST_EQ(::fcntl(fds[1], F_SETFL, flags | O_NONBLOCK), 0);
+            char chunk[4096]{};
+            while (::write(fds[1], chunk, sizeof(chunk)) > 0)
+            {
+            }
+
+            std::error_code wec;
+            std::size_t wn = 0;
+            auto writer    = [&]() -> capy::task<> {
+                auto [ec, n] = co_await d.write_some(
+                    capy::const_buffer(chunk, sizeof(chunk)));
+                wec = ec;
+                wn  = n;
+            };
+            auto drainer = [&]() -> capy::task<> {
+                std::ignore =
+                    co_await corosio::delay(std::chrono::milliseconds(10));
+                int rflags = ::fcntl(fds[0], F_GETFL, 0);
+                BOOST_TEST(rflags != -1);
+                BOOST_TEST_EQ(
+                    ::fcntl(fds[0], F_SETFL, rflags | O_NONBLOCK), 0);
+                char sink[4096];
+                while (::read(fds[0], sink, sizeof(sink)) > 0)
+                {
+                }
+            };
+            capy::run_async(ioc.get_executor())(writer());
+            capy::run_async(ioc.get_executor())(drainer());
+            ioc.run();
+            ioc.restart();
+
+            BOOST_TEST(!wec);
+            BOOST_TEST(wn > 0u);
+            ::close(fds[0]);
+        }
+        {
+            // Both EVFILT_READ and EVFILT_WRITE refused with EINVAL:
+            // adopted unwatched, so a wait that would park reports
+            // EOPNOTSUPP.
+            int fds[2];
+            BOOST_TEST_EQ(::pipe(fds), 0);
+            posix_stream_descriptor d(ioc);
+            {
+                fault_scope f1(sys::kevent_register, EINVAL, 1);
+                fault_scope f2(sys::kevent_register, EINVAL, 2);
+                auto ec = d.assign(fds[1]);
+                BOOST_TEST(f1.fired());
+                BOOST_TEST(f2.fired());
+                BOOST_TEST(!ec);
+            }
+            std::error_code wec;
+            auto waiter = [&]() -> capy::task<> {
+                auto [ec] = co_await d.wait(wait_type::error);
+                wec       = ec;
+            };
+            capy::run_async(ioc.get_executor())(waiter());
+            ioc.run();
+            ioc.restart();
+
+            BOOST_TEST(wec == std::errc::operation_not_supported);
+            ::close(fds[0]);
+        }
+        {
+            // EVFILT_READ refused with EINVAL, EVFILT_WRITE fails with
+            // ENOMEM: adoption fails and caller keeps the fd.
+            int fds[2];
+            BOOST_TEST_EQ(::pipe(fds), 0);
+            int const before = open_fds();
+            posix_stream_descriptor d(ioc);
+            {
+                fault_scope f1(sys::kevent_register, EINVAL, 1);
+                fault_scope f2(sys::kevent_register, ENOMEM, 2);
+                auto ec = d.assign(fds[1]);
+                BOOST_TEST(f1.fired());
+                BOOST_TEST(f2.fired());
+                BOOST_TEST(ec == std::errc::not_enough_memory);
+            }
+            BOOST_TEST(!d.is_open());
+            BOOST_TEST_EQ(open_fds(), before);
+            ::close(fds[0]);
+            ::close(fds[1]);
+        }
+    }
+
     void run()
     {
         if (skip_under_valgrind())
@@ -593,6 +705,7 @@ struct kqueue_faults
         testAcceptFails();
         testPostedAcceptRegisterFails();
         testParkedWriteRegisterFails();
+        testWriteOnlyPipeRegisterFallback();
         testAcceptConfigureFails();
         testRunLoopFaults();
         testInterruptTriggerFails();

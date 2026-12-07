@@ -31,6 +31,7 @@
 #include <boost/corosio/native/detail/msg_flags.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
 
+#include <algorithm>
 #include <cstring>
 
 #include <ws2tcpip.h>
@@ -147,9 +148,10 @@ send_to_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<send_to_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -158,9 +160,10 @@ recv_from_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<recv_from_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -202,16 +205,18 @@ recv_from_op::do_complete(
         return;
     }
 
+    op->stop_cb.reset();
+
     // Extract source endpoint on success
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
     if (success && op->source_out)
     {
         *op->source_out = from_sockaddr(op->source_storage);
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->invoke_handler(is_cancelled);
 }
 
 // Connected-mode cancellation
@@ -228,9 +233,10 @@ udp_send_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<udp_send_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -239,9 +245,10 @@ udp_recv_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<udp_recv_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -250,9 +257,12 @@ udp_wait_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<udp_wait_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
-    if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
+        }
     }
     op->internal.svc_.scheduler().cancel_wait(op);
 }
@@ -274,22 +284,29 @@ udp_connect_op::do_complete(
         return;
     }
 
+    op->stop_cb.reset();
+
     // Cache endpoints on success
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
     if (success)
     {
-        sockaddr_storage local_storage{};
-        int local_len = sizeof(local_storage);
-        if (::getsockname(
-                op->internal.socket_,
-                reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-            op->internal.local_endpoint_ = from_sockaddr(local_storage);
-        op->internal.remote_endpoint_ = op->target_endpoint;
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            sockaddr_storage local_storage{};
+            int local_len = sizeof(local_storage);
+            if (::getsockname(
+                    op->internal.socket_,
+                    reinterpret_cast<sockaddr*>(&local_storage),
+                    &local_len) == 0)
+                op->internal.local_endpoint_ = from_sockaddr(local_storage);
+            op->internal.remote_endpoint_ = op->target_endpoint;
+        }
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->invoke_handler(is_cancelled);
 }
 
 inline void
@@ -360,6 +377,7 @@ inline win_udp_socket::win_udp_socket(win_udp_service& svc) noexcept
     , recv_rd_(*this)
     , wt_(*this)
 {
+    socket_mutex_.set_enabled(svc_.scheduler().io_locking_enabled());
 }
 
 inline void
@@ -382,24 +400,27 @@ win_udp_socket::reuse() noexcept
 inline native_handle_type
 win_udp_socket::native_handle() const noexcept
 {
-    return static_cast<native_handle_type>(socket_);
+    return static_cast<native_handle_type>(
+        socket_.load(std::memory_order_relaxed));
 }
 
 inline endpoint
 win_udp_socket::local_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return local_endpoint_;
 }
 
 inline endpoint
 win_udp_socket::remote_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return remote_endpoint_;
 }
 
 inline std::coroutine_handle<>
 win_udp_socket::send_to(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     endpoint dest,
@@ -413,7 +434,7 @@ win_udp_socket::send_to(
 
     auto& op = wr_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -421,24 +442,36 @@ win_udp_socket::send_to(
 
     svc_.work_started();
 
-    // Prepare buffers
+    // Prepare buffers and destination address on the stack
     capy::mutable_buffer bufs[send_to_op::max_buffers];
-    op.wsabuf_count =
+    DWORD wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, send_to_op::max_buffers));
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[send_to_op::max_buffers];
+    if (wsabuf_count == 0)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        wsabufs[0].buf = nullptr;
+        wsabufs[0].len = 0;
+        wsabuf_count   = 1;
+    }
+    else
+    {
+        for (DWORD i = 0; i < wsabuf_count; ++i)
+        {
+            wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            wsabufs[i].len = static_cast<ULONG>(
+                (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
+        }
     }
 
-    // Prepare destination address
-    op.dest_len = static_cast<int>(to_sockaddr(dest, family_, op.dest_storage));
+    sockaddr_storage dest_storage{};
+    int const dest_len =
+        static_cast<int>(to_sockaddr(dest, family_, dest_storage));
 
     int result = ::WSASendTo(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr,
+        socket_, wsabufs, wsabuf_count, nullptr,
         static_cast<DWORD>(to_native_msg_flags(flags)),
-        reinterpret_cast<sockaddr*>(&op.dest_storage), op.dest_len, &op,
+        reinterpret_cast<sockaddr*>(&dest_storage), dest_len, &op,
         nullptr);
 
     if (result == SOCKET_ERROR)
@@ -454,7 +487,7 @@ win_udp_socket::send_to(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -463,7 +496,7 @@ win_udp_socket::send_to(
 
 inline std::coroutine_handle<>
 win_udp_socket::recv_from(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     endpoint* source,
@@ -477,7 +510,7 @@ win_udp_socket::recv_from(
 
     auto& op = rd_;
     op.reset();
-    op.cont       = &cont;
+    op.cont       = std::move(cont);
     op.ex         = d;
     op.ec_out     = ec;
     op.bytes_out  = bytes_out;
@@ -486,31 +519,35 @@ win_udp_socket::recv_from(
 
     svc_.work_started();
 
-    // Prepare buffers
+    // Prepare buffers on the stack; source_storage/source_len remain in op
+    // because WSARecvFrom writes them upon completion.
     capy::mutable_buffer bufs[recv_from_op::max_buffers];
-    op.wsabuf_count =
+    DWORD wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, recv_from_op::max_buffers));
 
-    // Handle empty buffer: complete immediately with 0 bytes
-    if (op.wsabuf_count == 0 || (op.wsabuf_count == 1 && bufs[0].size() == 0))
+    WSABUF wsabufs[recv_from_op::max_buffers];
+    if (wsabuf_count == 0)
     {
-        op.empty_buffer = true;
-        svc_.on_completion(&op, 0, 0);
-        return std::noop_coroutine();
+        wsabufs[0].buf = nullptr;
+        wsabufs[0].len = 0;
+        wsabuf_count   = 1;
+    }
+    else
+    {
+        for (DWORD i = 0; i < wsabuf_count; ++i)
+        {
+            wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            wsabufs[i].len = static_cast<ULONG>(
+                (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
+        }
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
-    {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
-    }
-
-    op.flags = static_cast<DWORD>(to_native_msg_flags(flags));
+    DWORD recv_flags = static_cast<DWORD>(to_native_msg_flags(flags));
     std::memset(&op.source_storage, 0, sizeof(op.source_storage));
     op.source_len = sizeof(op.source_storage);
 
     int result = ::WSARecvFrom(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, &op.flags,
+        socket_, wsabufs, wsabuf_count, nullptr, &recv_flags,
         reinterpret_cast<sockaddr*>(&op.source_storage), &op.source_len, &op,
         nullptr);
 
@@ -527,7 +564,7 @@ win_udp_socket::recv_from(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -537,7 +574,7 @@ win_udp_socket::recv_from(
 // UDP connect is synchronous on Windows
 inline std::coroutine_handle<>
 win_udp_socket::connect(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     endpoint ep,
     std::stop_token token,
@@ -547,7 +584,7 @@ win_udp_socket::connect(
 
     auto& op = conn_;
     op.reset();
-    op.cont            = &cont;
+    op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
     op.target_endpoint = ep;
@@ -556,7 +593,7 @@ win_udp_socket::connect(
     svc_.work_started();
 
     sockaddr_storage storage{};
-    socklen_t addrlen = detail::to_sockaddr(ep, storage);
+    socklen_t addrlen = detail::to_sockaddr(ep, family_, storage);
     int result        = ::WSAConnect(
         socket_, reinterpret_cast<sockaddr*>(&storage),
         static_cast<int>(addrlen), nullptr, nullptr, nullptr, nullptr);
@@ -571,7 +608,7 @@ win_udp_socket::connect(
 
 inline std::coroutine_handle<>
 win_udp_socket::send(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     int flags,
@@ -583,7 +620,7 @@ win_udp_socket::send(
 
     auto& op = send_wr_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -592,17 +629,28 @@ win_udp_socket::send(
     svc_.work_started();
 
     capy::mutable_buffer bufs[udp_send_op::max_buffers];
-    op.wsabuf_count =
+    DWORD wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, udp_send_op::max_buffers));
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[udp_send_op::max_buffers];
+    if (wsabuf_count == 0)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
+        wsabufs[0].buf = nullptr;
+        wsabufs[0].len = 0;
+        wsabuf_count   = 1;
+    }
+    else
+    {
+        for (DWORD i = 0; i < wsabuf_count; ++i)
+        {
+            wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            wsabufs[i].len = static_cast<ULONG>(
+                (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
+        }
     }
 
     int result = ::WSASend(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr,
+        socket_, wsabufs, wsabuf_count, nullptr,
         static_cast<DWORD>(to_native_msg_flags(flags)), &op, nullptr);
 
     if (result == SOCKET_ERROR)
@@ -618,7 +666,7 @@ win_udp_socket::send(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -627,7 +675,7 @@ win_udp_socket::send(
 
 inline std::coroutine_handle<>
 win_udp_socket::recv(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     int flags,
@@ -639,7 +687,7 @@ win_udp_socket::recv(
 
     auto& op = recv_rd_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -648,26 +696,30 @@ win_udp_socket::recv(
     svc_.work_started();
 
     capy::mutable_buffer bufs[udp_recv_op::max_buffers];
-    op.wsabuf_count =
+    DWORD wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, udp_recv_op::max_buffers));
 
-    if (op.wsabuf_count == 0 || (op.wsabuf_count == 1 && bufs[0].size() == 0))
+    WSABUF wsabufs[udp_recv_op::max_buffers];
+    if (wsabuf_count == 0)
     {
-        op.empty_buffer = true;
-        svc_.on_completion(&op, 0, 0);
-        return std::noop_coroutine();
+        wsabufs[0].buf = nullptr;
+        wsabufs[0].len = 0;
+        wsabuf_count   = 1;
+    }
+    else
+    {
+        for (DWORD i = 0; i < wsabuf_count; ++i)
+        {
+            wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+            wsabufs[i].len = static_cast<ULONG>(
+                (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
+        }
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
-    {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(bufs[i].size());
-    }
-
-    op.flags = static_cast<DWORD>(to_native_msg_flags(flags));
+    DWORD recv_flags = static_cast<DWORD>(to_native_msg_flags(flags));
 
     int result = ::WSARecv(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, &op.flags, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, &recv_flags, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -682,7 +734,7 @@ win_udp_socket::recv(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -691,7 +743,7 @@ win_udp_socket::recv(
 
 inline std::coroutine_handle<>
 win_udp_socket::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     wait_type w,
     std::stop_token token,
@@ -701,7 +753,7 @@ win_udp_socket::wait(
 
     auto& op = wt_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = nullptr;
@@ -730,9 +782,12 @@ win_udp_socket::wait(
 inline void
 win_udp_socket::cancel() noexcept
 {
-    if (socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        if (socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), nullptr);
+        }
     }
 
     wr_.request_cancel();
@@ -747,6 +802,10 @@ win_udp_socket::cancel() noexcept
 inline void
 win_udp_socket::close_socket() noexcept
 {
+    if (socket_.load(std::memory_order_relaxed) == INVALID_SOCKET &&
+        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+        return;
+
     // Flag every op cancelled before closing so a closesocket-delivered
     // ERROR_NETNAME_DELETED is short-circuited to canceled rather than mapped
     // to connection_reset by iocp_make_err (see win_tcp_socket close_socket).
@@ -756,13 +815,16 @@ win_udp_socket::close_socket() noexcept
     send_wr_.request_cancel();
     recv_rd_.request_cancel();
     wt_.request_cancel();
-    svc_.scheduler().cancel_wait(&wt_);
+    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
 
-    if (socket_ != INVALID_SOCKET)
+    std::lock_guard<win_mutex> lock(socket_mutex_);
+    SOCKET const s = socket_.load(std::memory_order_relaxed);
+    if (s != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
-        ::closesocket(socket_);
-        socket_ = INVALID_SOCKET;
+        ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+        ::closesocket(s);
+        socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
     }
 
     family_ = AF_UNSPEC;
@@ -797,16 +859,29 @@ win_udp_socket::shutdown(udp_socket::shutdown_type what) noexcept
 inline native_handle_type
 win_udp_socket::release_socket() noexcept
 {
-    SOCKET s = socket_;
-    if (s != INVALID_SOCKET)
+    SOCKET s = INVALID_SOCKET;
     {
-        cancel();
-        dissociate_from_iocp(s);
-        socket_          = INVALID_SOCKET;
-        family_          = AF_UNSPEC;
-        local_endpoint_  = endpoint{};
-        remote_endpoint_ = endpoint{};
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        s = socket_.load(std::memory_order_relaxed);
+        if (s != INVALID_SOCKET)
+        {
+            wr_.request_cancel();
+            rd_.request_cancel();
+            conn_.request_cancel();
+            send_wr_.request_cancel();
+            recv_rd_.request_cancel();
+            wt_.request_cancel();
+            ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+            dissociate_from_iocp(s);
+            socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
+            family_          = AF_UNSPEC;
+            local_endpoint_  = endpoint{};
+            remote_endpoint_ = endpoint{};
+        }
     }
+    if (s != INVALID_SOCKET &&
+        wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
     return static_cast<native_handle_type>(s);
 }
 

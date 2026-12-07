@@ -90,9 +90,10 @@ class native_local_stream_acceptor : public local_stream_acceptor
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return acc_.get_impl().wait(cont, ex, w_, this->token_, &this->ec_);
+            return acc_.get_impl().wait(
+                std::move(cont), ex, w_, this->token_, &this->ec_);
         }
     };
 
@@ -127,10 +128,10 @@ class native_local_stream_acceptor : public local_stream_acceptor
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return acc_.get_impl().accept(
-                cont, ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
         }
     };
 
@@ -160,16 +161,21 @@ class native_local_stream_acceptor : public local_stream_acceptor
             if (this->ec_ || !peer_impl_)
                 return {this->ec_, native_local_stream_socket<Backend>()};
 
-            native_local_stream_socket<Backend> peer(acc_.context());
-            acc_.reset_peer_impl(peer, std::exchange(peer_impl_, nullptr));
-            return {this->ec_, std::move(peer)};
+            using peer_service_type =
+                typename native_local_stream_socket<Backend>::service_type;
+            auto& ctx = acc_.context();
+            return {
+                this->ec_,
+                native_local_stream_socket<Backend>(handle(
+                    ctx, ctx.template use_service<peer_service_type>(),
+                    std::exchange(peer_impl_, nullptr)))};
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return acc_.get_impl().accept(
-                cont, ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
         }
     };
 
@@ -313,7 +319,10 @@ public:
     */
     [[nodiscard]] auto wait(wait_type w)
     {
-        return native_wait_awaitable(*this, w);
+        native_wait_awaitable aw(*this, w);
+        if (!is_open())
+            aw.ec_ = make_error_code(std::errc::bad_file_descriptor);
+        return aw;
     }
 };
 

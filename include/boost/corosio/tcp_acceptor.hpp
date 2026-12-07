@@ -30,7 +30,7 @@
 #include <system_error>
 
 #include <concepts>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 #include <coroutine>
 #include <cstddef>
@@ -84,9 +84,9 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
         wait_type w_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return acc_.get().wait(cont, ex, w_, token_, &ec_);
+            return acc_.get().wait(std::move(cont), ex, w_, token_, &ec_);
         }
     };
 
@@ -108,10 +108,10 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return acc_.get().accept(
-                cont, ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
         }
 
     public:
@@ -146,10 +146,10 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return acc_.get().accept(
-                cont, ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
         }
 
     public:
@@ -636,7 +636,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> accept(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             std::stop_token token,
             std::error_code* ec,
@@ -649,8 +649,7 @@ public:
             for an incoming connection), or an error condition is
             reported. No connection is consumed.
 
-            @param cont Continuation to resume on completion; it lives in
-                the awaiting frame until then.
+            @param cont Coroutine chain to resume on completion.
             @param ex Executor for dispatching the completion.
             @param w The direction to wait on.
             @param token Stop token for cancellation.
@@ -659,7 +658,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> wait(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             wait_type w,
             std::stop_token token,
@@ -781,15 +780,7 @@ protected:
     static capy::results<tcp_socket> take_peer(
         tcp_acceptor& acc,
         std::error_code ec,
-        io_object::implementation*& impl) noexcept
-    {
-        if (ec || !impl)
-            return {ec, tcp_socket()};
-
-        tcp_socket peer(acc.context());
-        peer.h_.reset(std::exchange(impl, nullptr));
-        return {ec, std::move(peer)};
-    }
+        io_object::implementation*& impl) noexcept;
 
     /// Close and release a non-null accepted peer no socket took over.
     static void

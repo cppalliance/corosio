@@ -35,7 +35,8 @@ namespace boost::corosio::detail {
 
     The kernel produces a CQE for each accepted connection, carrying
     the new fd in `res` (>= 0) or a negative errno. Every CQE but the
-    last sets `IORING_CQE_F_MORE`; the last ends the arming.
+    last sets `IORING_CQE_F_MORE`; the last ends the arming. A
+    single-shot arming (`multishot` false) ends with its first CQE.
 
     While armed, the op is owned by the kernel: it holds a reference on
     its acceptor (`object_ref_`) and the acceptor only remembers it by
@@ -48,11 +49,11 @@ struct uring_multi_accept_op
     : uring_op
     , intrusive_list<uring_multi_accept_op>::node
 {
-    /// Filled by the kernel for each accept. Address of this struct
-    /// is registered with the SQE; kernel writes peer address here.
-    sockaddr_storage peer_storage{};
-    socklen_t peer_len = sizeof(peer_storage);
-    int listen_fd      = -1;
+    int listen_fd = -1;
+
+    /// False to take a single connection per arming, for kernels
+    /// that refuse multishot accept.
+    bool multishot = true;
 
     /// The acceptor that armed this op.
     void* acceptor_impl = nullptr;
@@ -85,19 +86,32 @@ struct uring_multi_accept_op
 
     uring_multi_accept_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep)
     {
+        uring_scheduler::mark_internal(*this);
     }
 
     static void do_prep(uring_op* base, ::io_uring_sqe* sqe) noexcept
     {
         auto* self = static_cast<uring_multi_accept_op*>(base);
-        ::io_uring_prep_multishot_accept(
-            sqe, self->listen_fd,
-            reinterpret_cast<sockaddr*>(&self->peer_storage), &self->peer_len,
-            SOCK_NONBLOCK | SOCK_CLOEXEC);
+        // Pass null peer address pointers: a multishot arming shares one
+        // SQE across every connection it delivers, so a shared buffer would
+        // be overwritten between CQEs and a shrunken socklen would truncate
+        // later peers. Sockets resolve their peer lazily via getpeername().
+        if (self->multishot)
+            ::io_uring_prep_multishot_accept(
+                sqe, self->listen_fd, nullptr, nullptr,
+                SOCK_NONBLOCK | SOCK_CLOEXEC);
+        else
+            ::io_uring_prep_accept(
+                sqe, self->listen_fd, nullptr, nullptr,
+                SOCK_NONBLOCK | SOCK_CLOEXEC);
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(
+        uring_op* base,
+        int res,
+        unsigned flags,
+        capy::work_queue& local) noexcept
     {
         auto* self = static_cast<uring_multi_accept_op*>(base);
         bool more  = (flags & IORING_CQE_F_MORE) != 0;
@@ -137,15 +151,10 @@ struct uring_accept_op : uring_op
 {
     int accepted_fd = -1;
     int err         = 0;
-    sockaddr_storage peer_storage{};
-    socklen_t peer_len = 0;
 
     /// Set by the acceptor's `async_accept` entry point; filled by
     /// `do_handler` with the new socket impl.
     io_object::implementation** impl_out = nullptr;
-
-    /// Optional output for the peer endpoint.
-    endpoint* peer_endpoint_out = nullptr;
 
     /// The peer service used to wrap the accepted fd.
     void* peer_service = nullptr;
@@ -153,9 +162,7 @@ struct uring_accept_op : uring_op
     /// Acceptor-supplied wrapper: adopts `fd` into the right impl type.
     io_object::implementation* (*adopt_fn)(
         void* peer_service,
-        int fd,
-        sockaddr_storage const& peer,
-        socklen_t peer_len) noexcept = nullptr;
+        int fd) noexcept = nullptr;
 
     /** Disposal hook, run exactly once when the op is consumed.
 
@@ -176,7 +183,7 @@ struct uring_accept_op : uring_op
 
     // LCOV_EXCL_START: never receives a CQE; present for vtable
     // completeness.
-    static void do_cqe(uring_op*, int, unsigned, ready_queue&) noexcept {}
+    static void do_cqe(uring_op*, int, unsigned, capy::work_queue&) noexcept {}
     // LCOV_EXCL_STOP
 
     static void do_handler(
@@ -209,7 +216,9 @@ struct uring_accept_op : uring_op
                 *self->ec_out = was_cancelled
                     ? std::error_code(capy::error::canceled)
                     : make_err(self->err);
-            auto next = dispatch_coro(self->ex, *self->cont);
+            auto c    = std::move(self->cont);
+            auto ex   = self->ex;
+            auto next = dispatch_coro(ex, std::move(c));
             self->dispose(self);
             next.resume();
             return;
@@ -217,19 +226,14 @@ struct uring_accept_op : uring_op
 
         if (self->adopt_fn && self->impl_out)
             *self->impl_out = self->adopt_fn(
-                self->peer_service, self->accepted_fd, self->peer_storage,
-                self->peer_len);
-
-        // LCOV_EXCL_START: no public accept overload reports the peer
-        // endpoint on this backend yet.
-        if (self->peer_endpoint_out)
-            *self->peer_endpoint_out = sockaddr_to_endpoint(self->peer_storage);
-        // LCOV_EXCL_STOP
+                self->peer_service, self->accepted_fd);
 
         if (self->ec_out)
             *self->ec_out = {};
 
-        auto next = dispatch_coro(self->ex, *self->cont);
+        auto c    = std::move(self->cont);
+        auto ex   = self->ex;
+        auto next = dispatch_coro(ex, std::move(c));
         self->dispose(self);
         next.resume();
     }

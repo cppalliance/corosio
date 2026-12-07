@@ -20,9 +20,9 @@
 #include <boost/corosio/native/native_local_stream_socket.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
-#include <boost/capy/read.hpp>
+#include <boost/capy/io/read.hpp>
 #include <boost/capy/task.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 #include <atomic>
 #include <chrono>

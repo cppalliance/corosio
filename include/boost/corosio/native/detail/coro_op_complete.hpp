@@ -147,7 +147,9 @@ coro_resume(coro_op* self) noexcept
     // drained on another thread can reuse this op via reset() the instant
     // it runs, so this write must be ordered before the publish, not after.
     auto suicide = std::move(self->object_ref_);
-    auto next    = dispatch_coro(self->ex, *self->cont);
+    auto c       = std::move(self->cont);
+    auto ex      = self->ex;
+    auto next    = dispatch_coro(ex, std::move(c));
     next.resume();
     // suicide drops here; may destroy impl + self.
 }

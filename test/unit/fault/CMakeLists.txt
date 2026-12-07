@@ -46,7 +46,8 @@ if(WIN32)
         ${CMAKE_CURRENT_SOURCE_DIR}/win_faults.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/iocp_faults.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/iocp_dissociate_faults.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/alloc_faults.cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/alloc_faults.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/tls_faults.cpp)
 else()
     list(FILTER FAULT_FILES EXCLUDE REGEX "fault_win\\.cpp$")
     if(NOT BOOST_COROSIO_HAVE_LIBURING)

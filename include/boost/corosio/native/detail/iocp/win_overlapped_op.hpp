@@ -170,6 +170,7 @@ struct overlapped_op
     DWORD dwError                 = 0;
     DWORD bytes_transferred       = 0;
     cancel_func_type cancel_func_ = nullptr;
+    std::atomic<bool> in_wait_reactor_{false};
 
     explicit overlapped_op(func_type func) noexcept : coro_op(func)
     {
@@ -189,6 +190,7 @@ struct overlapped_op
     {
         reset_overlapped();
         ready_.store(0, std::memory_order_relaxed);
+        in_wait_reactor_.store(false, std::memory_order_relaxed);
         dwError           = 0;
         bytes_transferred = 0;
         empty_buffer      = false;
@@ -225,18 +227,26 @@ struct overlapped_op
         dwError           = err;
     }
 
-    /** Write results to output parameters and resume coroutine. */
-    void invoke_handler()
+    /** Write results to output parameters and resume coroutine, using a
+        previously snapshotted cancellation flag (caller already reset stop_cb). */
+    void invoke_handler(bool is_cancelled)
     {
-        stop_cb.reset();
-
         decode_results(
-            ec_out, bytes_out, cancelled.load(std::memory_order_acquire),
+            ec_out, bytes_out, is_cancelled,
             dwError != 0 ? iocp_make_err(dwError, /*accept_path=*/false)
                          : std::error_code{},
             is_read, static_cast<std::size_t>(bytes_transferred), empty_buffer);
 
-        dispatch_coro(ex, *cont).resume();
+        auto c = std::move(cont);
+        auto e = ex;
+        dispatch_coro(e, std::move(c)).resume();
+    }
+
+    /** Write results to output parameters and resume coroutine. */
+    void invoke_handler()
+    {
+        stop_cb.reset();
+        invoke_handler(cancelled.load(std::memory_order_acquire));
     }
 };
 

@@ -21,6 +21,7 @@
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/thread_pool.hpp>
 
+#include <cerrno>
 #include <vector>
 
 namespace boost::corosio::detail {
@@ -175,7 +176,7 @@ posix_resolver_detail::convert_results(struct addrinfo* ai)
 }
 
 inline std::error_code
-posix_resolver_detail::make_gai_error(int gai_err)
+posix_resolver_detail::make_gai_error(int gai_err, int sys_errno)
 {
     // Map GAI errors to appropriate generic error codes
     switch (gai_err)
@@ -228,8 +229,11 @@ posix_resolver_detail::make_gai_error(int gai_err)
             std::generic_category());
 
     case EAI_SYSTEM:
-        // System error - use errno
-        return std::error_code(errno, std::generic_category());
+        // System error - use errno captured on the worker thread
+        if (sys_errno != 0)
+            return std::error_code(sys_errno, std::generic_category());
+        return std::error_code(
+            static_cast<int>(std::errc::io_error), std::generic_category());
 
     default:
         // Unknown error
@@ -255,6 +259,7 @@ posix_resolver::resolve_op::reset() noexcept
     flags          = resolve_flags::none;
     stored_results = std::vector<endpoint>{};
     gai_error      = 0;
+    sys_errno      = 0;
     cancelled.store(false, std::memory_order_relaxed);
     stop_cb.reset();
     ec_out = nullptr;
@@ -273,7 +278,8 @@ posix_resolver::resolve_op::operator()()
         if (was_cancelled)
             *ec_out = capy::error::canceled;
         else if (gai_error != 0)
-            *ec_out = posix_resolver_detail::make_gai_error(gai_error);
+            *ec_out = posix_resolver_detail::make_gai_error(
+                gai_error, sys_errno);
         else
             *ec_out = {}; // Clear on success
     }
@@ -284,8 +290,10 @@ posix_resolver::resolve_op::operator()()
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(object_ref_);
+    auto c               = std::move(cont);
+    auto e               = ex;
     svc->work_finished();
-    dispatch_coro(ex, *cont).resume();
+    dispatch_coro(e, std::move(c)).resume();
 }
 
 inline void
@@ -308,6 +316,7 @@ posix_resolver::reverse_resolve_op::reset() noexcept
     stored_host.clear();
     stored_service.clear();
     gai_error = 0;
+    sys_errno = 0;
     cancelled.store(false, std::memory_order_relaxed);
     stop_cb.reset();
     ec_out     = nullptr;
@@ -326,7 +335,8 @@ posix_resolver::reverse_resolve_op::operator()()
         if (was_cancelled)
             *ec_out = capy::error::canceled;
         else if (gai_error != 0)
-            *ec_out = posix_resolver_detail::make_gai_error(gai_error);
+            *ec_out = posix_resolver_detail::make_gai_error(
+                gai_error, sys_errno);
         else
             *ec_out = {}; // Clear on success
     }
@@ -340,8 +350,10 @@ posix_resolver::reverse_resolve_op::operator()()
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(object_ref_);
+    auto c               = std::move(cont);
+    auto e               = ex;
     svc->work_finished();
-    dispatch_coro(ex, *cont).resume();
+    dispatch_coro(e, std::move(c)).resume();
 }
 
 inline void
@@ -358,7 +370,7 @@ posix_resolver::reverse_resolve_op::destroy()
 
 inline std::coroutine_handle<>
 posix_resolver::resolve(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     std::string_view host,
     std::string_view service,
@@ -369,13 +381,13 @@ posix_resolver::resolve(
 {
     if (svc_.resolver_unavailable())
     {
-        *ec        = std::make_error_code(std::errc::operation_not_supported);
-        return dispatch_coro(ex, cont);
+        *ec = std::make_error_code(std::errc::operation_not_supported);
+        return dispatch_coro(ex, std::move(cont));
     }
 
     auto& op = op_;
     op.reset();
-    op.cont    = &cont;
+    op.cont    = std::move(cont);
     op.ex      = ex;
     op.ec_out  = ec;
     op.out     = out;
@@ -402,15 +414,15 @@ posix_resolver::resolve(
         resolve_pool_op_.ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec       = pec;
-        return dispatch_coro(ex, cont);
+        *ec = pec;
+        return dispatch_coro(ex, std::move(op.cont));
     }
     return std::noop_coroutine();
 }
 
 inline std::coroutine_handle<>
 posix_resolver::reverse_resolve(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     endpoint const& ep,
     reverse_flags flags,
@@ -421,12 +433,12 @@ posix_resolver::reverse_resolve(
     if (svc_.resolver_unavailable())
     {
         *ec = std::make_error_code(std::errc::operation_not_supported);
-        return dispatch_coro(ex, cont);
+        return dispatch_coro(ex, std::move(cont));
     }
 
     auto& op = reverse_op_;
     op.reset();
-    op.cont       = &cont;
+    op.cont       = std::move(cont);
     op.ex         = ex;
     op.ec_out     = ec;
     op.result_out = result_out;
@@ -452,8 +464,8 @@ posix_resolver::reverse_resolve(
         reverse_pool_op_.ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec       = pec;
-        return dispatch_coro(ex, cont);
+        *ec = pec;
+        return dispatch_coro(ex, std::move(op.cont));
     }
     return std::noop_coroutine();
 }
@@ -481,6 +493,7 @@ posix_resolver::do_resolve_work(pool_work_item* w) noexcept
         self->op_.host.empty() ? nullptr : self->op_.host.c_str(),
         self->op_.service.empty() ? nullptr : self->op_.service.c_str(), &hints,
         &ai);
+    int saved_err = (result == EAI_SYSTEM) ? errno : 0;
 
     if (!self->op_.cancelled.load(std::memory_order_acquire))
     {
@@ -489,10 +502,12 @@ posix_resolver::do_resolve_work(pool_work_item* w) noexcept
             self->op_.stored_results =
                 posix_resolver_detail::convert_results(ai);
             self->op_.gai_error = 0;
+            self->op_.sys_errno = 0;
         }
         else
         {
             self->op_.gai_error = result;
+            self->op_.sys_errno = saved_err;
         }
     }
 
@@ -535,6 +550,7 @@ posix_resolver::do_reverse_resolve_work(pool_work_item* w) noexcept
         reinterpret_cast<sockaddr*>(&ss), ss_len, host, sizeof(host), service,
         sizeof(service),
         posix_resolver_detail::flags_to_ni_flags(self->reverse_op_.flags));
+    int saved_err = (result == EAI_SYSTEM) ? errno : 0;
 
     if (!self->reverse_op_.cancelled.load(std::memory_order_acquire))
     {
@@ -543,10 +559,12 @@ posix_resolver::do_reverse_resolve_work(pool_work_item* w) noexcept
             self->reverse_op_.stored_host    = host;
             self->reverse_op_.stored_service = service;
             self->reverse_op_.gai_error      = 0;
+            self->reverse_op_.sys_errno      = 0;
         }
         else
         {
             self->reverse_op_.gai_error = result;
+            self->reverse_op_.sys_errno = saved_err;
         }
     }
 

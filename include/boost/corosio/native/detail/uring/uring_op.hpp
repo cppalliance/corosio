@@ -15,7 +15,7 @@
 #if BOOST_COROSIO_HAS_URING
 
 #include <boost/corosio/native/detail/coro_op.hpp>
-#include <boost/corosio/detail/ready_queue.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 // Forward declare to avoid circular include with uring_scheduler.hpp.
 namespace boost::corosio::detail {
@@ -45,7 +45,7 @@ struct uring_op : coro_op
     /// process_completions can splice the batch into completed_ops_
     /// atomically and do_one dispatches one handler at a time.
     using cqe_func_type = void (*)(
-        uring_op*, int res, unsigned flags, ready_queue& local) noexcept;
+        uring_op*, int res, unsigned flags, capy::work_queue& local) noexcept;
 
     /// SQE-preparation dispatcher type. Called by the leader during
     /// its drain step to fill an SQE for this op. Concrete op types

@@ -24,6 +24,7 @@
 // The engine header is vendor-free; this single-vendor TU pulls in
 // the real headers itself for the native-handle tests (key update,
 // renegotiation).
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 
@@ -33,7 +34,9 @@
 
 #include <boost/capy/error.hpp>
 
+#include <atomic>
 #include <string>
+#include <thread>
 #include <vector>
 #include <tuple>
 
@@ -514,8 +517,64 @@ struct openssl_engine_test
             BOOST_TEST(r.want == engine_want::done);
     }
 
+    void testResetDrainsStaleInputAndOutput()
+    {
+        auto client_ctx = test::make_client_context();
+        auto server_ctx = test::make_server_context();
+        ossl_engine client;
+        ossl_engine server;
+        BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+        BOOST_TEST(test::run_engine_handshake(client, server));
+
+        // Stage unconsumed outbound ciphertext on server (in int_bio -> ext_bio_).
+        std::string const msg = "unsent payload before reset";
+        auto rw               = server.perform(
+            engine_op::write, const_cast<char*>(msg.data()), msg.size());
+        BOOST_TEST(!rw.ec);
+        BOOST_TEST(server.pending_output() > 0);
+
+        // Stage unconsumed inbound wire bytes on server (in ext_bio_ -> int_bio).
+        unsigned char garbage[256];
+        for (std::size_t i = 0; i < sizeof(garbage); ++i)
+            garbage[i] = static_cast<unsigned char>(i * 37 + 11);
+        BOOST_TEST_EQ(
+            server.put_input(garbage, sizeof(garbage)), sizeof(garbage));
+        BOOST_TEST(BIO_ctrl_pending(SSL_get_rbio(server.native_handle())) > 0);
+
+        // Reset both engines: both BIO directions must be empty.
+        server.reset();
+        client.reset();
+        BOOST_TEST_EQ(server.pending_output(), 0u);
+        BOOST_TEST_EQ(
+            BIO_ctrl_pending(SSL_get_rbio(server.native_handle())), 0u);
+
+        // A fresh handshake and app data transfer must succeed cleanly
+        // without being corrupted by the pre-reset bytes.
+        BOOST_TEST(test::run_engine_handshake(client, server));
+        std::string got;
+        BOOST_TEST(test::engine_send(client, server, "after-reset"));
+        BOOST_TEST(test::engine_recv(server, client, got, 11));
+        BOOST_TEST(got == "after-reset");
+
+        // Also cover reset after a failed handshake that left trailing
+        // unconsumed garbage in the inbound BIO.
+        server.reset();
+        client.reset();
+        BOOST_TEST_EQ(
+            server.put_input(garbage, sizeof(garbage)), sizeof(garbage));
+        auto const rf = server.perform(engine_op::handshake_server, nullptr, 0);
+        BOOST_TEST(rf.ec);
+
+        server.reset();
+        BOOST_TEST_EQ(server.pending_output(), 0u);
+        BOOST_TEST_EQ(
+            BIO_ctrl_pending(SSL_get_rbio(server.native_handle())), 0u);
+        BOOST_TEST(test::run_engine_handshake(client, server));
+    }
+
     void run()
     {
+        testConcurrentContextInit();
         testHandshake();
         testAppDataBothDirections();
         testCloseNotifySequence();
@@ -524,12 +583,16 @@ struct openssl_engine_test
         testRekeyWriteNeedsRead();
         testWriteWantWrite();
         testHandshakeFatalGarbageInput();
+        testResetDrainsStaleInputAndOutput();
         testTruncatedRecordWaitsForInput();
         testCorruptRecordMapsError();
         testPartialPutInputNoLoss();
         testDerCertificateAndKey();
         testPasswordTruncation();
         testGarbageDerCertificateFailsSetup();
+        testGarbageCertificateChainFailsSetup();
+        testCorruptIntermediateInChainFailsSetup();
+        testMismatchedCertAndKeyFailsSetup();
         testInvertedVersionWindowFailsSetup();
         testGarbagePrivateKeyFailsSetup();
         testGarbageCaFailsSetup();
@@ -538,8 +601,10 @@ struct openssl_engine_test
         testCorruptCaInBundleFailsSetup();
         testGarbagePkcs12FailsSetup();
         testGarbageCrlFailsSetup();
+        testDuplicateCrlAllowedAndClearsErrorQueue();
         testInvalidCipherListFailsSetup();
         testInvalidTls13CiphersuitesFailsSetup();
+        testInvalidCipherClearsErrorQueue();
     }
 
     // Convert a PEM cert/key fixture to DER with OpenSSL itself so the
@@ -763,6 +828,81 @@ struct openssl_engine_test
         BOOST_TEST(!!eng.check_context());
     }
 
+    // Concurrent lazy initialization of distinct tls_context instances
+    // must not race on the global ex_data index, and every context must
+    // still invoke its verify callback and SNI callback.
+    void testConcurrentContextInit()
+    {
+#if defined(__SANITIZE_THREAD__)
+        return;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+        return;
+#endif
+#endif
+        // Pre-initialize OpenSSL so worker threads do not serialize on
+        // one-time library init before reaching sni_ctx_data_index.
+#if OPENSSL_VERSION_NUMBER >= 0x10100000L
+        OPENSSL_init_ssl(0, nullptr);
+#endif
+
+        constexpr int num_threads = 8;
+        std::atomic<int> ready{0};
+
+        std::atomic<int> init_ok{0};
+        std::atomic<int> handshake_ok{0};
+        std::atomic<int> verify_called{0};
+        std::atomic<int> sni_called{0};
+
+        std::vector<std::thread> threads;
+        threads.reserve(num_threads);
+        for (int i = 0; i < num_threads; ++i)
+        {
+            threads.emplace_back([&] {
+                auto client_ctx = test::make_client_context();
+                auto server_ctx = test::make_server_context();
+                std::atomic<bool> this_verify{false};
+                std::atomic<bool> this_sni{false};
+                client_ctx.set_verify_callback(
+                    [&this_verify](bool preverified, verify_context&) -> bool {
+                        this_verify.store(true, std::memory_order_relaxed);
+                        return preverified;
+                    });
+                server_ctx.set_servername_callback(
+                    [&this_sni](std::string_view) -> bool {
+                        this_sni.store(true, std::memory_order_relaxed);
+                        return true;
+                    });
+
+                ready.fetch_add(1, std::memory_order_relaxed);
+                while (ready.load(std::memory_order_relaxed) < num_threads)
+                    std::this_thread::yield();
+
+                ossl_engine client;
+                ossl_engine server;
+                if (!client.prepare(
+                        client_ctx, tls_role::client, "www.example.com") &&
+                    !server.prepare(server_ctx, tls_role::server, {}))
+                {
+                    init_ok.fetch_add(1, std::memory_order_relaxed);
+                    if (test::run_engine_handshake(client, server))
+                        handshake_ok.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (this_verify.load(std::memory_order_relaxed))
+                    verify_called.fetch_add(1, std::memory_order_relaxed);
+                if (this_sni.load(std::memory_order_relaxed))
+                    sni_called.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& t : threads)
+            t.join();
+
+        BOOST_TEST_EQ(init_ok.load(), num_threads);
+        BOOST_TEST_EQ(handshake_ok.load(), num_threads);
+        BOOST_TEST_EQ(verify_called.load(), num_threads);
+        BOOST_TEST_EQ(sni_called.load(), num_threads);
+    }
+
     // A TLS 1.3 ciphersuite string OpenSSL rejects must fail setup.
     void testInvalidTls13CiphersuitesFailsSetup()
     {
@@ -776,6 +916,95 @@ struct openssl_engine_test
         ossl_engine eng;
         BOOST_TEST(!eng.init(ctx));
         BOOST_TEST(!!eng.check_context());
+    }
+
+    // A certificate chain whose leaf fails to parse must fail setup.
+    void testGarbageCertificateChainFailsSetup()
+    {
+        tls_context ctx;
+        std::ignore = ctx.use_certificate_chain("not a certificate");
+        std::ignore =
+            ctx.use_private_key(test::server_key_pem, tls_file_format::pem);
+
+        ossl_engine eng;
+        BOOST_TEST(!eng.init(ctx));
+        BOOST_TEST(!!eng.check_context());
+    }
+
+    // A corrupt intermediate certificate after a valid leaf in a chain
+    // must fail setup rather than silently sending a partial chain.
+    void testCorruptIntermediateInChainFailsSetup()
+    {
+        tls_context ctx;
+        std::ignore = ctx.use_certificate_chain(
+            std::string(test::chain_server_cert_pem) +
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+        std::ignore = ctx.use_private_key(
+            test::chain_server_key_pem, tls_file_format::pem);
+
+        ossl_engine eng;
+        BOOST_TEST(!eng.init(ctx));
+        BOOST_TEST(!!eng.check_context());
+    }
+
+    // A certificate and private key that do not match must fail setup.
+    void testMismatchedCertAndKeyFailsSetup()
+    {
+        {
+            tls_context ctx;
+            std::ignore = ctx.use_certificate(
+                test::server_cert_pem, tls_file_format::pem);
+            std::ignore = ctx.use_private_key(
+                test::client_key_pem, tls_file_format::pem);
+
+            ossl_engine eng;
+            BOOST_TEST(!eng.init(ctx));
+            BOOST_TEST(!!eng.check_context());
+        }
+        {
+            tls_context ctx;
+            std::ignore = ctx.use_certificate_chain(test::server_fullchain_pem);
+            std::ignore = ctx.use_private_key(
+                test::server_key_pem, tls_file_format::pem);
+
+            ossl_engine eng;
+            BOOST_TEST(!eng.init(ctx));
+            BOOST_TEST(!!eng.check_context());
+        }
+    }
+
+    // Adding the same CRL twice is tolerated (already in hash table) and
+    // leaves OpenSSL's thread-local error queue clean.
+    void testDuplicateCrlAllowedAndClearsErrorQueue()
+    {
+        tls_context ctx;
+        std::ignore =
+            ctx.use_certificate(test::server_cert_pem, tls_file_format::pem);
+        std::ignore =
+            ctx.use_private_key(test::server_key_pem, tls_file_format::pem);
+        ctx.set_revocation_policy(tls_revocation_policy::hard_fail);
+        std::ignore = ctx.add_crl(test::revoked_crl_pem);
+        std::ignore = ctx.add_crl(test::revoked_crl_pem);
+
+        ERR_clear_error();
+        ossl_engine eng;
+        BOOST_TEST(!eng.init(ctx));
+        BOOST_TEST(!eng.check_context());
+        BOOST_TEST_EQ(ERR_peek_error(), 0ul);
+    }
+
+    // A failing cipher list in openssl_native_context must leave the
+    // thread-local OpenSSL error queue empty.
+    void testInvalidCipherClearsErrorQueue()
+    {
+        tls_context ctx;
+        std::ignore = ctx.set_ciphersuites("NOT_A_VALID_CIPHER_SPEC");
+
+        ERR_clear_error();
+        ossl_engine eng;
+        BOOST_TEST(!eng.init(ctx));
+        BOOST_TEST(!!eng.check_context());
+        BOOST_TEST_EQ(ERR_peek_error(), 0ul);
     }
 };
 

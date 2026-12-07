@@ -1106,6 +1106,82 @@ struct stream_file_test
         }
     }
 
+    void testSeekOverflowAndInvalidOrigin()
+    {
+        temp_file tmp("sf_seekovf_", "0123456789");
+        io_context ioc(Backend);
+        stream_file f(ioc);
+
+        BOOST_TEST(!f.open(tmp.path, file_base::read_only));
+
+        auto [sec, spos] = f.seek(5, file_base::seek_set);
+        BOOST_TEST(!sec);
+        BOOST_TEST_EQ(spos, 5u);
+
+        auto const max_off = (std::numeric_limits<std::int64_t>::max)();
+
+        auto expect_overflow = [](std::error_code ec) {
+#if BOOST_COROSIO_HAS_URING
+            if constexpr (
+                std::is_same_v<std::remove_const_t<decltype(Backend)>, uring_t>)
+            {
+                // Linux lseek() reports EINVAL rather than EOVERFLOW on
+                // 64-bit off_t overflow.
+                BOOST_TEST(
+                    ec == std::errc::value_too_large ||
+                    ec == std::errc::invalid_argument);
+                return;
+            }
+#endif
+            BOOST_TEST(ec == std::errc::value_too_large);
+        };
+
+        // seek_cur overflow: must report overflow and keep position
+        {
+            auto [ec, pos] = f.seek(max_off, file_base::seek_cur);
+            expect_overflow(ec);
+            BOOST_TEST_EQ(pos, 0u);
+            auto [cec, cpos] = f.seek(0, file_base::seek_cur);
+            BOOST_TEST(!cec);
+            BOOST_TEST_EQ(cpos, 5u);
+        }
+
+        // seek_end overflow: must report overflow and keep position
+        {
+            auto [ec, pos] = f.seek(max_off, file_base::seek_end);
+            expect_overflow(ec);
+            BOOST_TEST_EQ(pos, 0u);
+            auto [cec, cpos] = f.seek(0, file_base::seek_cur);
+            BOOST_TEST(!cec);
+            BOOST_TEST_EQ(cpos, 5u);
+        }
+
+        // Invalid origin: must report invalid_argument and keep position
+        {
+            auto [ec, pos] =
+                f.seek(0, static_cast<file_base::seek_basis>(99));
+            BOOST_TEST(ec == std::errc::invalid_argument);
+            BOOST_TEST_EQ(pos, 0u);
+            auto [cec, cpos] = f.seek(0, file_base::seek_cur);
+            BOOST_TEST(!cec);
+            BOOST_TEST_EQ(cpos, 5u);
+        }
+    }
+
+#if BOOST_COROSIO_POSIX
+    void testOpenSetsCloexec()
+    {
+        temp_file tmp("sf_cloexec_", "data");
+        io_context ioc(Backend);
+        stream_file f(ioc);
+
+        BOOST_TEST(!f.open(tmp.path, file_base::read_only));
+        int flags = ::fcntl(f.native_handle(), F_GETFD);
+        BOOST_TEST(flags >= 0);
+        BOOST_TEST((flags & FD_CLOEXEC) != 0);
+    }
+#endif
+
     // Destroy the io_context with a file the service still owns. The
     // file and the parked accept share a coroutine frame that the
     // accept never unwinds, so the service reclaims a live implementation
@@ -1484,6 +1560,10 @@ struct stream_file_test
         testReassignIgnoresStaleCompletion();
 #endif
         testSeekNegative();
+        testSeekOverflowAndInvalidOrigin();
+#if BOOST_COROSIO_POSIX
+        testOpenSetsCloexec();
+#endif
         testCancelWithStoppedToken();
         testStopRaceReportsTransfer();
 

@@ -93,10 +93,11 @@ class native_local_stream_socket : public local_stream_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().read_some(
-                cont, ex, buffers_, this->token_, &this->ec_, &this->bytes_);
+                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                &this->bytes_);
         }
     };
 
@@ -116,10 +117,11 @@ class native_local_stream_socket : public local_stream_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().write_some(
-                cont, ex, buffers_, this->token_, &this->ec_, &this->bytes_);
+                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                &this->bytes_);
         }
     };
 
@@ -136,10 +138,10 @@ class native_local_stream_socket : public local_stream_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().wait(
-                cont, ex, w_, this->token_, &this->ec_);
+                std::move(cont), ex, w_, this->token_, &this->ec_);
         }
     };
 
@@ -158,10 +160,10 @@ class native_local_stream_socket : public local_stream_socket
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().connect(
-                cont, ex, endpoint_, this->token_, &this->ec_);
+                std::move(cont), ex, endpoint_, this->token_, &this->ec_);
         }
     };
 
@@ -171,6 +173,11 @@ class native_local_stream_socket : public local_stream_socket
     friend class native_local_stream_acceptor;
 
     native_local_stream_socket() noexcept = default;
+
+    explicit native_local_stream_socket(handle h) noexcept
+        : io_object(std::move(h))
+    {
+    }
 
 public:
     /** Construct a native socket from an execution context.

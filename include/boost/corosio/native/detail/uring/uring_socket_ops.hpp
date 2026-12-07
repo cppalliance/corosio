@@ -89,13 +89,13 @@ uring_direct_write(int fd, iovec* iovecs, int count) noexcept
     return n;
 }
 
-/** Resolution state of a TCP socket's cached local endpoint.
+/** Resolution state of a socket's cached endpoint.
 
     @li `unresolved`: never set; the accessor returns the default
         endpoint (open-but-unbound socket, failed connect).
-    @li `lazy_pending`: the socket has an authoritative local endpoint
-        that has not been fetched; the accessor calls `getsockname` on
-        first read.
+    @li `lazy_pending`: the socket has an authoritative endpoint that
+        has not been fetched; the accessor calls `getsockname` or
+        `getpeername` on first read.
     @li `resolved`: the cached endpoint is authoritative.
 */
 enum class uring_endpoint_state : int
@@ -189,7 +189,7 @@ struct uring_read_op : uring_op
         @pre This slot has no in-flight op (its prior op completed).
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         std::size_t* bytes,
@@ -200,7 +200,7 @@ struct uring_read_op : uring_op
         buffer_param buffers,
         std::stop_token const& token) noexcept
     {
-        cont         = &awaiting;
+        cont         = std::move(awaiting);
         ex           = executor;
         ec_out       = ec;
         bytes_out    = bytes;
@@ -236,7 +236,7 @@ struct uring_read_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_read_op*>(base);
         self->res       = res;
@@ -287,7 +287,7 @@ struct uring_write_op : uring_op
 
     /** Reset and initialize for a new submission. See uring_read_op::prepare. */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         std::size_t* bytes,
@@ -298,7 +298,7 @@ struct uring_write_op : uring_op
         buffer_param buffers,
         std::stop_token const& token) noexcept
     {
-        cont         = &awaiting;
+        cont         = std::move(awaiting);
         ex           = executor;
         ec_out       = ec;
         bytes_out    = bytes;
@@ -338,7 +338,7 @@ struct uring_write_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_write_op*>(base);
         self->res       = res;
@@ -400,7 +400,7 @@ struct uring_connect_op : uring_op
         caller, not the op.
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         int file_descriptor,
@@ -411,7 +411,7 @@ struct uring_connect_op : uring_op
         endpoint* local_out,
         std::stop_token const& token) noexcept
     {
-        cont                = &awaiting;
+        cont                = std::move(awaiting);
         ex                  = executor;
         ec_out              = ec;
         bytes_out           = nullptr;
@@ -436,7 +436,7 @@ struct uring_connect_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_connect_op*>(base);
         self->res       = res;
@@ -650,7 +650,7 @@ struct uring_wait_op : uring_op
 
     /** Reset and initialize for a new submission. */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         int file_descriptor,
@@ -659,7 +659,7 @@ struct uring_wait_op : uring_op
         int flags,
         std::stop_token const& token) noexcept
     {
-        cont        = &awaiting;
+        cont        = std::move(awaiting);
         ex          = executor;
         ec_out      = ec;
         bytes_out   = nullptr;
@@ -679,7 +679,7 @@ struct uring_wait_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_wait_op*>(base);
         self->res       = res;
@@ -779,7 +779,7 @@ struct uring_local_connect_op : uring_op
         Caller pre-fills `addr` and `addrlen` (see uring_connect_op::prepare).
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         int file_descriptor,
@@ -790,7 +790,7 @@ struct uring_local_connect_op : uring_op
         corosio::local_endpoint* local_out,
         std::stop_token const& token) noexcept
     {
-        cont                = &awaiting;
+        cont                = std::move(awaiting);
         ex                  = executor;
         ec_out              = ec;
         bytes_out           = nullptr;
@@ -814,7 +814,7 @@ struct uring_local_connect_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_local_connect_op*>(base);
         self->res       = res;

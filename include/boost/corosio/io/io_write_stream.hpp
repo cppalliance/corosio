@@ -19,7 +19,7 @@
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/ex/await_context.hpp>
 
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 #include <coroutine>
 #include <cstddef>
@@ -67,17 +67,17 @@ protected:
         ConstBufferSequence buffers_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return ios_.do_write_some(
-                cont, ex, buffers_, this->token_, &this->ec_, &this->bytes_);
+                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                &this->bytes_);
         }
     };
 
     /** Dispatch a write through the concrete implementation.
 
-        @param cont Continuation to resume on completion; it lives in
-            the awaiting frame until then.
+        @param cont Coroutine chain to resume on completion.
         @param ex Executor for dispatching the completion.
         @param buffers Source buffer sequence.
         @param token Stop token for cancellation.
@@ -87,7 +87,7 @@ protected:
         @return Coroutine handle to resume immediately.
     */
     virtual std::coroutine_handle<> do_write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         detail::buffer_param buffers,
         std::stop_token token,

@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <csignal>
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <stop_token>
 #include <thread>
@@ -32,9 +33,13 @@
 
 #include "context.hpp"
 #include "test_suite.hpp"
+#include "valgrind.hpp"
 
 #if BOOST_COROSIO_POSIX
+#include <boost/corosio/native/detail/posix/posix_signal_service.hpp>
 #include <signal.h>
+#elif BOOST_COROSIO_HAS_IOCP
+#include <boost/corosio/native/detail/iocp/win_signals.hpp>
 #endif
 
 namespace boost::corosio {
@@ -1534,6 +1539,39 @@ struct signal_set_test
         BOOST_TEST_EQ(received_signal, SIGINT);
     }
 
+    void testDontCareUpgradesToConcreteFlags()
+    {
+        io_context ioc(Backend);
+        signal_set s1(ioc);
+        signal_set s2(ioc);
+        signal_set s3(ioc);
+
+        BOOST_TEST(!s1.add(SIGUSR1, signal_set::dont_care));
+        BOOST_TEST(!s2.add(SIGUSR1, signal_set::restart));
+
+        // SA_RESTART must now be active on the installed sigaction.
+        struct sigaction current = {};
+        BOOST_TEST_EQ(::sigaction(SIGUSR1, nullptr, &current), 0);
+        BOOST_TEST((current.sa_flags & SA_RESTART) != 0);
+
+        // A third set requesting incompatible concrete flags must fail.
+        auto ec = s3.add(SIGUSR1, signal_set::none);
+        BOOST_TEST(ec == std::errc::invalid_argument);
+    }
+
+#ifdef SIGRTMAX
+    void testAddSigrtmax()
+    {
+        // Valgrind reserves SIGRTMAX (SIGRT32) internally and ignores sigaction.
+        if (test::running_under_valgrind())
+            return;
+        io_context ioc(Backend);
+        signal_set s(ioc);
+        BOOST_TEST(!s.add(SIGRTMAX));
+        BOOST_TEST(!s.remove(SIGRTMAX));
+    }
+#endif
+
 #else // !BOOST_COROSIO_POSIX
     // Signal flags tests (Windows only)
 
@@ -1546,6 +1584,74 @@ struct signal_set_test
         auto result = s.add(SIGINT, signal_set::restart);
         BOOST_TEST(!!result);
         BOOST_TEST(result == std::errc::operation_not_supported);
+    }
+
+    // Issue #454: corosio_signal_handler must not re-install itself after
+    // registration_count drops to 0.
+    void testSignalHandlerNotReinstalledAfterRemove()
+    {
+        // Deterministic check: an in-flight invocation of the installed
+        // handler after the last registration has been removed must leave
+        // SIG_DFL in place.
+        {
+            io_context ioc(Backend);
+            signal_set s(ioc);
+            BOOST_TEST(!s.add(SIGINT));
+
+            auto handler = std::signal(SIGINT, SIG_DFL);
+            BOOST_TEST(handler != SIG_DFL);
+            BOOST_TEST(handler != SIG_ERR);
+            if (handler != SIG_DFL && handler != SIG_ERR)
+            {
+                std::signal(SIGINT, handler);
+                BOOST_TEST(!s.remove(SIGINT));
+
+                // Simulate an in-flight signal handler completing after
+                // remove() has already restored SIG_DFL.
+                handler(SIGINT);
+
+                auto after = std::signal(SIGINT, SIG_DFL);
+                BOOST_TEST(after == SIG_DFL);
+            }
+        }
+
+        // Concurrent check: a woken coroutine removing the last signal_set
+        // registration on the io_context thread while std::raise() is still
+        // returning from corosio_signal_handler must leave SIG_DFL in place.
+        for (int i = 0; i < 200; ++i)
+        {
+            io_context ioc(Backend);
+            signal_set s(ioc, SIGINT);
+            std::atomic<bool> waiting{false};
+            std::atomic<bool> removed{false};
+
+            auto task = [&]() -> capy::task<> {
+                waiting.store(true, std::memory_order_release);
+                auto [ec, sig] = co_await s.wait();
+                std::ignore    = ec;
+                std::ignore    = sig;
+                std::ignore    = s.remove(SIGINT);
+                removed.store(true, std::memory_order_release);
+            };
+            capy::run_async(ioc.get_executor())(task());
+
+            std::thread runner([&] { ioc.run(); });
+
+            while (!waiting.load(std::memory_order_acquire))
+                std::this_thread::yield();
+
+            // Raise from this thread while runner thread is parked in IOCP;
+            // runner can wake and call s.remove(SIGINT) before std::raise()
+            // returns from corosio_signal_handler.
+            std::raise(SIGINT);
+
+            runner.join();
+            BOOST_TEST(removed.load(std::memory_order_acquire));
+
+            auto after = std::signal(SIGINT, SIG_DFL);
+            if (!BOOST_TEST(after == SIG_DFL))
+                break;
+        }
     }
 
 #endif // BOOST_COROSIO_POSIX
@@ -1592,9 +1698,11 @@ struct signal_set_test
             std::ignore = co_await set.wait();
             ++count;
         };
-        capy::await_context env{ex, std::stop_token{}, nullptr};
+        capy::chain_state chain;
+        capy::await_context env{ex, std::stop_token{}, nullptr, &chain};
         std::optional<capy::task<>> parked;
         parked.emplace(waiter(s2, resumed2));
+        chain.bind(parked->handle(), ex);
         parked->await_suspend(std::noop_coroutine(), &env).resume();
 
         ioc.restart();
@@ -1610,6 +1718,275 @@ struct signal_set_test
         {
         }
         BOOST_TEST_EQ(resumed2, 1);
+    }
+
+    // Service shutdown() must balance the work_started() recorded by
+    // start_wait() for every parked waiter.
+    void testShutdownReleasesWork()
+    {
+        io_context ioc(Backend);
+        signal_set s(ioc, SIGINT);
+
+        capy::run_async(ioc.get_executor())(
+            [](signal_set& set) -> capy::task<> {
+                std::ignore = co_await set.wait();
+            }(s));
+        std::ignore = ioc.poll(); // parks the wait (outstanding_work_ == 1)
+        BOOST_TEST(!ioc.stopped());
+
+#if BOOST_COROSIO_POSIX
+        ioc.use_service<detail::posix_signal_service>().shutdown();
+#elif BOOST_COROSIO_HAS_IOCP
+        ioc.use_service<detail::win_signals>().shutdown();
+#endif
+        // Drain any abandon trampoline posted by run_async so only
+        // start_wait()'s work credit could keep the context alive.
+        std::ignore = ioc.poll();
+        BOOST_TEST(ioc.stopped());
+    }
+
+    // Draining a queued signal_op via scheduler shutdown (signal_op::destroy())
+    // must balance the work_started() from start_wait().
+    void testSignalOpDestroyReleasesWork()
+    {
+        struct test_io_context : io_context
+        {
+            using io_context::io_context;
+            using execution_context::shutdown;
+        };
+
+        test_io_context ioc(Backend);
+        signal_set s(ioc, SIGINT);
+
+        capy::run_async(ioc.get_executor())(
+            [](signal_set& set) -> capy::task<> {
+                std::ignore = co_await set.wait();
+            }(s));
+        std::ignore = ioc.poll(); // parks the wait (outstanding_work_ == 1)
+        BOOST_TEST(!ioc.stopped());
+
+        // Deliver directly so pending_op_ is queued without running it yet
+        // (outstanding_work_ == 2: +1 from start_wait, +1 from post).
+#if BOOST_COROSIO_POSIX
+        detail::posix_signal_service::deliver_signal(SIGINT);
+#elif BOOST_COROSIO_HAS_IOCP
+        detail::win_signals::deliver_signal(SIGINT);
+#endif
+        // Balance the post()'s work_started so only start_wait()'s credit
+        // remains; destroy_queued() -> signal_op::destroy() must release it.
+        ioc.get_executor().on_work_finished();
+        BOOST_TEST(!ioc.stopped());
+
+        ioc.shutdown();
+        BOOST_TEST(ioc.stopped());
+    }
+
+    // start_wait() must post immediate cancellations outside mutex_ so an
+    // inline executor resuming into signal_set methods does not deadlock.
+    void testCancelledStartWaitPostsOutsideMutex()
+    {
+        struct inline_executor
+        {
+            io_context* ctx_;
+
+            bool operator==(inline_executor const& o) const noexcept
+            {
+                return ctx_ == o.ctx_;
+            }
+
+            io_context& context() const noexcept
+            {
+                return *ctx_;
+            }
+
+            void on_work_started() const noexcept {}
+            void on_work_finished() const noexcept {}
+
+            std::coroutine_handle<> dispatch(capy::coro_chain&& c) const noexcept
+            {
+                return c.release_handle();
+            }
+
+            void post(capy::work_item&& w) const
+            {
+                w.resume();
+            }
+        };
+
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        auto ok   = std::make_shared<std::atomic<bool>>(false);
+
+        std::thread worker([done, ok] {
+            auto ioc = std::make_shared<io_context>(Backend);
+            auto s   = std::make_shared<signal_set>(*ioc, SIGINT);
+            s->cancel();
+
+            bool reentered = false;
+            inline_executor ex{ioc.get()};
+            capy::run_async(ex)(
+                [](signal_set& set, bool& flag) -> capy::task<> {
+                    auto [ec, sig] = co_await set.wait();
+                    std::ignore    = sig;
+                    if (ec == capy::cond::canceled)
+                    {
+                        // Acquires signal service mutex_ on the same thread.
+                        set.cancel();
+                        flag = true;
+                    }
+                }(*s, reentered));
+
+            ok->store(reentered, std::memory_order_release);
+            done->store(true, std::memory_order_release);
+        });
+
+        auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(500);
+        while (!done->load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        if (done->load(std::memory_order_acquire))
+            worker.join();
+        else
+            worker.detach();
+
+        BOOST_TEST(done->load(std::memory_order_acquire));
+        BOOST_TEST(ok->load(std::memory_order_acquire));
+    }
+
+    // stop_cb_ must be disarmed as soon as a wait completes, is cancelled,
+    // or the service shuts down -- not retained until the next wait or dtor.
+    void testStopCallbackDisarmedAfterCompletion()
+    {
+        struct probe_signal_set : signal_set
+        {
+            using signal_set::signal_set;
+#if BOOST_COROSIO_POSIX
+            using impl_type = detail::posix_signal;
+#elif BOOST_COROSIO_HAS_IOCP
+            using impl_type = detail::win_signal;
+#endif
+            bool stop_armed() const noexcept
+            {
+                return static_cast<impl_type const*>(h_.get())->stop_armed();
+            }
+        };
+
+        // 1. Normal signal delivery
+        {
+            io_context ioc(Backend);
+            probe_signal_set s(ioc, SIGINT);
+            std::stop_source src;
+            bool done = false;
+
+            capy::run_async(ioc.get_executor(), src.get_token())(
+                [](probe_signal_set& set, bool& flag) -> capy::task<> {
+                    auto [ec, sig] = co_await set.wait();
+                    BOOST_TEST(!ec);
+                    BOOST_TEST_EQ(sig, SIGINT);
+                    BOOST_TEST(!set.stop_armed());
+                    flag = true;
+                }(s, done));
+            std::ignore = ioc.poll();
+            BOOST_TEST(s.stop_armed());
+
+            std::raise(SIGINT);
+            ioc.run();
+            BOOST_TEST(done);
+            BOOST_TEST(!s.stop_armed());
+        }
+
+        // 2. Explicit cancel() while parked
+        {
+            io_context ioc(Backend);
+            probe_signal_set s(ioc, SIGINT);
+            std::stop_source src;
+            bool done = false;
+
+            capy::run_async(ioc.get_executor(), src.get_token())(
+                [](probe_signal_set& set, bool& flag) -> capy::task<> {
+                    auto [ec, sig] = co_await set.wait();
+                    std::ignore    = sig;
+                    BOOST_TEST(ec == capy::cond::canceled);
+                    BOOST_TEST(!set.stop_armed());
+                    flag = true;
+                }(s, done));
+            std::ignore = ioc.poll();
+            BOOST_TEST(s.stop_armed());
+
+            s.cancel();
+            BOOST_TEST(!s.stop_armed());
+            ioc.run();
+            BOOST_TEST(done);
+        }
+
+        // 3. Pre-cancelled start_wait()
+        {
+            io_context ioc(Backend);
+            probe_signal_set s(ioc, SIGINT);
+            std::stop_source src;
+            bool done = false;
+
+            s.cancel();
+            capy::run_async(ioc.get_executor(), src.get_token())(
+                [](probe_signal_set& set, bool& flag) -> capy::task<> {
+                    auto [ec, sig] = co_await set.wait();
+                    std::ignore    = sig;
+                    BOOST_TEST(ec == capy::cond::canceled);
+                    BOOST_TEST(!set.stop_armed());
+                    flag = true;
+                }(s, done));
+            ioc.run();
+            BOOST_TEST(done);
+            BOOST_TEST(!s.stop_armed());
+        }
+
+        // 4. Queued signal immediate completion
+        {
+            io_context ioc(Backend);
+            probe_signal_set s(ioc, SIGINT);
+            std::stop_source src;
+            bool done = false;
+
+            std::raise(SIGINT);
+            std::ignore = ioc.poll();
+            ioc.restart();
+
+            capy::run_async(ioc.get_executor(), src.get_token())(
+                [](probe_signal_set& set, bool& flag) -> capy::task<> {
+                    auto [ec, sig] = co_await set.wait();
+                    BOOST_TEST(!ec);
+                    BOOST_TEST_EQ(sig, SIGINT);
+                    BOOST_TEST(!set.stop_armed());
+                    flag = true;
+                }(s, done));
+            ioc.run();
+            BOOST_TEST(done);
+            BOOST_TEST(!s.stop_armed());
+        }
+
+        // 5. Service shutdown() while parked
+        {
+            io_context ioc(Backend);
+            probe_signal_set s(ioc, SIGINT);
+            std::stop_source src;
+
+            capy::run_async(ioc.get_executor(), src.get_token())(
+                [](probe_signal_set& set) -> capy::task<> {
+                    std::ignore = co_await set.wait();
+                }(s));
+            std::ignore = ioc.poll();
+            BOOST_TEST(s.stop_armed());
+
+#if BOOST_COROSIO_POSIX
+            ioc.use_service<detail::posix_signal_service>().shutdown();
+#elif BOOST_COROSIO_HAS_IOCP
+            ioc.use_service<detail::win_signals>().shutdown();
+#endif
+            BOOST_TEST(!s.stop_armed());
+        }
     }
 
     void run()
@@ -1702,14 +2079,23 @@ struct signal_set_test
         testMultipleSetsIncompatibleFlags();
         testMultipleSetsWithDontCare();
         testWaitWithFlagsWorks();
+        testDontCareUpgradesToConcreteFlags();
+#ifdef SIGRTMAX
+        testAddSigrtmax();
+#endif
 #else
         // Signal flags tests (Windows only)
         testFlagsNotSupportedOnWindows();
+        testSignalHandlerNotReinstalledAfterRemove();
 #endif
 
         testShutdownReleasesRegistration();
         testTeardownDoesNotResumeParkedWait();
         testShutdownKeepsOtherContextRegistered();
+        testShutdownReleasesWork();
+        testSignalOpDestroyReleasesWork();
+        testCancelledStartWaitPostsOutsideMutex();
+        testStopCallbackDisarmedAfterCompletion();
     }
 };
 

@@ -303,33 +303,49 @@ resolve_op::do_complete(
 
     op->stop_cb.reset();
 
-    if (op->ec_out)
-    {
-        if (op->cancelled.load(std::memory_order_acquire))
-            *op->ec_out = capy::error::canceled;
-        else if (op->dwError != 0)
-            *op->ec_out = make_err(op->dwError);
-        else
-            *op->ec_out = {};
-    }
-
-    if (op->out && !op->cancelled.load(std::memory_order_acquire) &&
-        op->dwError == 0 && op->results)
-    {
-        *op->out = resolver_detail::convert_results(op->results);
-    }
-
-    if (op->results)
-    {
-        ::FreeAddrInfoExW(op->results);
-        op->results = nullptr;
-    }
-
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(op->object_ref_);
-    svc.work_finished();
-    dispatch_coro(op->ex, *op->cont).resume();
+    auto c               = std::move(op->cont);
+    auto e               = op->ex;
+
+    {
+        struct work_and_results_guard
+        {
+            win_resolver_service& svc;
+            resolve_op* op;
+
+            ~work_and_results_guard() noexcept
+            {
+                if (op->results)
+                {
+                    ::FreeAddrInfoExW(op->results);
+                    op->results = nullptr;
+                }
+                svc.work_finished();
+            }
+        } guard{svc, op};
+
+        bool const is_cancelled =
+            op->cancelled.load(std::memory_order_acquire);
+
+        if (op->ec_out)
+        {
+            if (is_cancelled)
+                *op->ec_out = capy::error::canceled;
+            else if (op->dwError != 0)
+                *op->ec_out = make_err(op->dwError);
+            else
+                *op->ec_out = {};
+        }
+
+        if (op->out && !is_cancelled && op->dwError == 0 && op->results)
+        {
+            *op->out = resolver_detail::convert_results(op->results);
+        }
+    }
+
+    dispatch_coro(e, std::move(c)).resume();
 }
 
 // reverse_resolve_op
@@ -383,8 +399,10 @@ reverse_resolve_op::do_complete(
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(op->object_ref_);
+    auto c               = std::move(op->cont);
+    auto e               = op->ex;
     svc.work_finished();
-    dispatch_coro(op->ex, *op->cont).resume();
+    dispatch_coro(e, std::move(c)).resume();
 }
 
 // win_resolver
@@ -396,7 +414,7 @@ inline win_resolver::win_resolver(win_resolver_service& svc) noexcept
 
 inline std::coroutine_handle<>
 win_resolver::resolve(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     std::string_view host,
     std::string_view service,
@@ -407,7 +425,7 @@ win_resolver::resolve(
 {
     auto& op = op_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.out       = out;
@@ -479,7 +497,7 @@ win_resolver::resolve(
         }
         else
         {
-            op.dwError = static_cast<DWORD>(::WSAGetLastError());
+            op.dwError = static_cast<DWORD>(result);
         }
 
         // Post only, as above; svc_ is read through this, which the post
@@ -492,7 +510,7 @@ win_resolver::resolve(
 
 inline std::coroutine_handle<>
 win_resolver::reverse_resolve(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     endpoint const& ep,
     reverse_flags flags,
@@ -502,7 +520,7 @@ win_resolver::reverse_resolve(
 {
     auto& op = reverse_op_;
     op.reset();
-    op.cont       = &cont;
+    op.cont       = std::move(cont);
     op.ex         = d;
     op.ec_out     = ec;
     op.result_out = result_out;
@@ -528,8 +546,8 @@ win_resolver::reverse_resolve(
         reverse_pool_op_.ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec       = pec;
-        return dispatch_coro(d, cont);
+        *ec = pec;
+        return dispatch_coro(d, std::move(op.cont));
     }
     // The work the pool took completes on its own thread and is always
     // posted to the scheduler queue, never inline.

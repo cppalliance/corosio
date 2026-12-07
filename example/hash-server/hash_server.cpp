@@ -16,7 +16,7 @@
 #include <boost/capy/ex/run.hpp>
 #include <boost/capy/ex/thread_pool.hpp>
 #include <boost/capy/task.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 // end::assume[]
 #include <cstdint>

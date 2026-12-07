@@ -20,11 +20,14 @@
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
+
+#include <signal.h>
 
 #include <coroutine>
 #include <cstddef>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <system_error>
@@ -36,18 +39,24 @@ namespace detail {
 // Forward declarations
 class posix_signal_service;
 
-// Maximum signal number supported (NSIG is typically 64 on Linux)
+// Maximum signal number supported (covers SIGRTMAX = 64 on Linux and 126 on FreeBSD)
 enum
 {
-    max_signal_number = 64
+#if defined(_SIG_MAXSIG)
+    max_signal_number = _SIG_MAXSIG + 1
+#elif defined(NSIG) && (NSIG > 64)
+    max_signal_number = NSIG
+#else
+    max_signal_number = 65
+#endif
 };
 
 // signal_op - pending wait operation
 
 struct signal_op : scheduler_op
 {
-    /// The awaitable's continuation; see coro_op::cont.
-    capy::continuation* cont = nullptr;
+    /// The awaitable's coroutine chain; see coro_op::cont.
+    capy::coro_chain cont;
     capy::executor_ref d;
     /// Holds the owning set while this op sits in the scheduler queue.
     detail::object_ref keep;
@@ -102,10 +111,14 @@ class posix_signal final
 
     /** Armed for the duration of one wait; see wait().
 
-        Never reset while `posix_signal_service::mutex_` is held:
-        `~stop_callback` blocks until a concurrently running callback
-        returns, and that callback takes the same mutex.
+        Guarded by `stop_mutex_` so completion/cancellation paths can
+        disarm concurrently with `destroy()`. Never acquire `stop_mutex_`
+        while holding `posix_signal_service::mutex_` or `signal_state::mutex`,
+        and never acquire it inside `token_canceller`: `~stop_callback`
+        blocks until a concurrently running callback returns, and that
+        callback takes `posix_signal_service::mutex_`.
     */
+    mutable std::mutex stop_mutex_;
     std::optional<std::stop_callback<token_canceller>> stop_cb_;
 
     /** Set when a stop request arrives for the current wait.
@@ -152,7 +165,7 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         std::stop_token,
         std::error_code*,
@@ -163,10 +176,25 @@ public:
     std::error_code clear() override;
     void cancel() noexcept override;
 
-    /// Disarm the wait's stop callback. Called before teardown.
+    /// Arm the wait's stop callback. Must not be called under service locks.
+    void arm_stop(std::stop_token const& token)
+    {
+        std::lock_guard lock(stop_mutex_);
+        stop_cb_.emplace(token, token_canceller{this});
+    }
+
+    /// Disarm the wait's stop callback. Must not be called under service locks.
     void disarm_stop() noexcept
     {
+        std::lock_guard lock(stop_mutex_);
         stop_cb_.reset();
+    }
+
+    /// Return true if a stop callback is currently armed.
+    bool stop_armed() const noexcept
+    {
+        std::lock_guard lock(stop_mutex_);
+        return stop_cb_.has_value();
     }
 };
 

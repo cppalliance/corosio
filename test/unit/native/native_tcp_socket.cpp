@@ -198,6 +198,16 @@ struct native_tcp_socket_test
             BOOST_TEST(wec == std::errc::bad_file_descriptor);
             BOOST_TEST_EQ(wn, 0u);
 
+            auto [rec0, rn0] =
+                co_await s.read_some(capy::mutable_buffer(buf, 0));
+            BOOST_TEST(rec0 == std::errc::bad_file_descriptor);
+            BOOST_TEST_EQ(rn0, 0u);
+
+            auto [wec0, wn0] =
+                co_await s.write_some(capy::const_buffer(buf, 0));
+            BOOST_TEST(wec0 == std::errc::bad_file_descriptor);
+            BOOST_TEST_EQ(wn0, 0u);
+
             auto [tec] = co_await s.wait(wait_type::read);
             BOOST_TEST(tec == std::errc::bad_file_descriptor);
             done = true;

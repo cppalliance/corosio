@@ -136,6 +136,7 @@ sanitizer_interceptor const sanitizer_interceptors[] = {
 namespace boost::corosio::test::fault {
 
 thread_local cqe_slot tls_cqe;
+thread_local sqe_slot tls_sqe;
 
 // The arm machinery lives in fault_arm.cpp; this is the one piece of
 // it that has to know what platform it is on.
@@ -205,6 +206,33 @@ cqe_fault_scope::cqe_fault_scope(
     tls_cqe.opcode      = opcode;
     tls_cqe.res         = res;
     tls_cqe.flags_clear = flags_to_clear;
+}
+
+sqe_fault_scope::sqe_fault_scope(int opcode, unsigned short ioprio_or)
+{
+    claim_completion_slot(
+        tls_sqe,
+        "sqe_fault_scope: a submission fault is already armed on this thread");
+    tls_sqe.opcode    = opcode;
+    tls_sqe.ioprio_or = ioprio_or;
+}
+
+sqe_fault_scope::sqe_fault_scope(int opcode, unsigned short ioprio_or, int fd)
+    : sqe_fault_scope(opcode, ioprio_or)
+{
+    tls_sqe.fd         = fd;
+    tls_sqe.replace_fd = true;
+}
+
+sqe_fault_scope::~sqe_fault_scope()
+{
+    release_completion_slot(tls_sqe);
+}
+
+bool
+sqe_fault_scope::fired() const noexcept
+{
+    return tls_sqe.fired;
 }
 
 cqe_fault_scope::~cqe_fault_scope()

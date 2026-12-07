@@ -14,6 +14,7 @@
 // close-during-pending-op races.
 
 #include <boost/corosio/detail/platform.hpp>
+#include <boost/corosio/detail/scheduler.hpp>
 
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
@@ -46,7 +47,10 @@
 #include <boost/corosio/local_endpoint.hpp>
 #include <boost/corosio/local_stream_acceptor.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
+#include <boost/corosio/native/native_local_stream_acceptor.hpp>
+#include <boost/corosio/native/detail/reactor/reactor_scheduler.hpp>
 
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -552,17 +556,21 @@ struct reactor_paths_test
         BOOST_TEST(wait_ec == capy::cond::canceled);
     }
 
-    // UDP recv_from with a zero-length buffer should complete immediately
-    // with zero bytes. Exercises the empty-buffer branch in do_recv_from.
+    // UDP recv_from with a zero-length buffer should wait for and dequeue
+    // a zero-length datagram and capture the source endpoint.
     void testUdpRecvFromEmpty()
     {
         io_context ioc(Backend);
         auto ex = ioc.get_executor();
 
         udp_socket sock(ioc);
+        udp_socket sender(ioc);
         BOOST_TEST(!sock.open(family::v4));
+        BOOST_TEST(!sender.open(family::v4));
         auto bec = sock.bind(endpoint(ipv4_address::loopback(), 0));
         BOOST_TEST(!bec);
+        auto sbec = sender.bind(endpoint(ipv4_address::loopback(), 0));
+        BOOST_TEST(!sbec);
 
         std::error_code rf_ec;
         std::size_t rf_n = 1;
@@ -575,11 +583,18 @@ struct reactor_paths_test
             rf_n  = n;
         };
 
+        auto writer = [&]() -> capy::task<> {
+            std::ignore = co_await sender.send_to(
+                capy::const_buffer(nullptr, 0), sock.local_endpoint());
+        };
+
         capy::run_async(ex)(reader());
+        capy::run_async(ex)(writer());
         ioc.run();
 
         BOOST_TEST(!rf_ec);
         BOOST_TEST_EQ(rf_n, 0u);
+        BOOST_TEST_EQ(src, sender.local_endpoint());
     }
 
     // UDP send with a zero-length buffer should complete immediately.
@@ -671,7 +686,13 @@ struct reactor_paths_test
             recv_n       = n;
         };
 
+        auto writer = [&]() -> capy::task<> {
+            std::ignore = co_await s2.send_to(
+                capy::const_buffer(nullptr, 0), s1.local_endpoint());
+        };
+
         capy::run_async(ex)(receiver());
+        capy::run_async(ex)(writer());
         ioc.run();
 
         BOOST_TEST(!recv_ec);
@@ -1592,7 +1613,12 @@ struct reactor_paths_test
             recv_n       = n;
         };
 
+        auto writer = [&]() -> capy::task<> {
+            std::ignore = co_await s2.send(capy::const_buffer(nullptr, 0));
+        };
+
         capy::run_async(ex)(receiver());
+        capy::run_async(ex)(writer());
         ioc.run();
 
         BOOST_TEST(!recv_ec);
@@ -1819,10 +1845,302 @@ struct reactor_paths_test
         // Sockets and io_context destruct here with the ops parked.
         BOOST_TEST_PASS();
     }
+
+    void testNativeLocalAcceptorWaitClosedAndMovedFrom()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        native_local_stream_acceptor<Backend> acc(ioc);
+        native_local_stream_acceptor<Backend> moved_from(ioc);
+        native_local_stream_acceptor<Backend> moved_to(std::move(moved_from));
+        std::ignore = moved_to;
+
+        std::error_code closed_rd_ec;
+        std::error_code closed_wr_ec;
+        std::error_code moved_rd_ec;
+        std::error_code moved_wr_ec;
+        bool done = false;
+
+        auto waiter = [&]() -> capy::task<> {
+            std::tie(closed_rd_ec) = co_await acc.wait(wait_type::read);
+            std::tie(closed_wr_ec) = co_await acc.wait(wait_type::write);
+            std::tie(moved_rd_ec)  = co_await moved_from.wait(wait_type::read);
+            std::tie(moved_wr_ec)  = co_await moved_from.wait(wait_type::write);
+            done                   = true;
+        };
+        capy::run_async(ex)(waiter());
+        ioc.run();
+
+        BOOST_TEST(done);
+        BOOST_TEST(closed_rd_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(closed_wr_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(moved_rd_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(moved_wr_ec == std::errc::bad_file_descriptor);
+    }
+
+    void testLargeTimeoutClamping()
+    {
+        // A 64-bit timeout_us that wraps to 0 when truncated to int
+        // must clamp to INT_MAX rather than turning into a 0ms poll.
+        if constexpr (sizeof(long) >= 8)
+        {
+            io_context ioc(Backend);
+            auto ex     = ioc.get_executor();
+            auto& sched = detail::get_scheduler(ioc);
+
+            bool fired = false;
+            auto t     = [&]() -> capy::task<> {
+                std::ignore = co_await corosio::delay(
+                    std::chrono::milliseconds(20));
+                fired = true;
+            };
+            capy::run_async(ex)(t());
+            // Park the timer so wait_one() enters the reactor.
+            BOOST_TEST_EQ(ioc.poll(), 1u);
+
+            constexpr long wrap_zero_us =
+                static_cast<long>(4294967296LL * 1000LL);
+            BOOST_TEST_EQ(sched.wait_one(wrap_zero_us), 1u);
+            BOOST_TEST(fired);
+        }
+
+        // LONG_MAX wait_one and very long timer delay must not overflow
+        // or cause select() EINVAL.
+        {
+            io_context ioc(Backend);
+            auto ex     = ioc.get_executor();
+            auto& sched = detail::get_scheduler(ioc);
+
+            bool short_fired = false;
+            auto long_wait   = [&]() -> capy::task<> {
+                std::ignore =
+                    co_await corosio::delay(std::chrono::hours(100000));
+            };
+            auto short_wait = [&]() -> capy::task<> {
+                std::ignore = co_await corosio::delay(
+                    std::chrono::milliseconds(20));
+                short_fired = true;
+            };
+            capy::run_async(ex)(long_wait());
+            capy::run_async(ex)(short_wait());
+            BOOST_TEST_EQ(ioc.poll(), 2u);
+
+            BOOST_TEST_EQ(
+                sched.wait_one((std::numeric_limits<long>::max)()), 1u);
+            BOOST_TEST(short_fired);
+            ioc.stop();
+        }
+    }
+
+    void testRunOneIgnoresZeroHandlerWakeup()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        int fds[2];
+        BOOST_TEST_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+        int fl = ::fcntl(fds[0], F_GETFL, 0);
+        BOOST_TEST(fl != -1);
+        BOOST_TEST_EQ(::fcntl(fds[0], F_SETFL, fl | O_NONBLOCK), 0);
+
+        local_stream_socket s1(ioc);
+        BOOST_TEST(!s1.assign(fds[0]));
+
+        char buf[16];
+        bool started = false;
+        bool done    = false;
+        auto reader  = [&]() -> capy::task<> {
+            started      = true;
+            auto [ec, n] = co_await s1.read_some(
+                capy::mutable_buffer(buf, sizeof(buf)));
+            std::ignore = ec;
+            std::ignore = n;
+            done        = true;
+        };
+        capy::run_async(ex)(reader());
+        // Run the coroutine up to its parked read_some().
+        BOOST_TEST_EQ(ioc.run_one(), 1u);
+        BOOST_TEST(started);
+        BOOST_TEST(!done);
+
+        // Freshly registered fd has an initial EPOLLOUT edge pending,
+        // but only a read is parked. poll_one() and run_one_for() must
+        // not report 1 when no user handler ran.
+        BOOST_TEST_EQ(ioc.poll_one(), 0u);
+        BOOST_TEST(!done);
+        BOOST_TEST_EQ(ioc.run_one_for(std::chrono::milliseconds(30)), 0u);
+        BOOST_TEST(!done);
+
+        // Now send a byte so the parked read completes and run_one()
+        // genuinely executes one user handler.
+        char const b = 'x';
+        BOOST_TEST_EQ(::send(fds[1], &b, 1, MSG_NOSIGNAL), 1);
+        BOOST_TEST_EQ(ioc.run_one(), 1u);
+        BOOST_TEST(done);
+
+        ::close(fds[1]);
+    }
+
+    void testSubMicrosecondTimerAndWaitOneBudget()
+    {
+        // Sub-microsecond timer must complete cleanly via wait_one().
+        {
+            io_context ioc(Backend);
+            auto ex     = ioc.get_executor();
+            auto& sched = detail::get_scheduler(ioc);
+
+            bool fired = false;
+            auto t     = [&]() -> capy::task<> {
+                std::ignore =
+                    co_await corosio::delay(std::chrono::nanoseconds(500));
+                fired = true;
+            };
+            capy::run_async(ex)(t());
+            BOOST_TEST_EQ(ioc.run_one(), 1u);
+            if (!fired)
+                BOOST_TEST_EQ(sched.wait_one(500'000), 1u);
+            BOOST_TEST(fired);
+        }
+
+        // A non-blocking reactor pass (more_handlers == true) must not
+        // zero wait_one()'s timeout_us before it ever blocks.
+        {
+            io_context ioc(Backend);
+            auto ex     = ioc.get_executor();
+            auto& sched = static_cast<detail::reactor_scheduler&>(
+                detail::get_scheduler(ioc));
+
+            bool fired = false;
+            auto t     = [&]() -> capy::task<> {
+                std::ignore =
+                    co_await corosio::delay(std::chrono::milliseconds(30));
+                fired = true;
+            };
+            capy::run_async(ex)(t());
+            BOOST_TEST_EQ(ioc.poll(), 1u);
+
+            struct comp_op final : detail::scheduler_op
+            {
+                detail::reactor_scheduler* s;
+                comp_op* next_to_post = nullptr;
+                void operator()() override
+                {
+                    if (next_to_post)
+                        s->post(next_to_post);
+                    s->compensating_work_started();
+                }
+                void destroy() override {}
+            };
+
+            comp_op c2;
+            c2.s = &sched;
+            comp_op c1;
+            c1.s            = &sched;
+            c1.next_to_post = &c2;
+
+            // Queue is [task_op_, c1]. task_op_ defers once, c1 runs
+            // and posts c2 behind task_op_, then task_op_ runs with
+            // more_handlers == true (non-blocking), then c2 runs and
+            // loops. wait_one() must still have its timeout to wait for
+            // the 30ms timer.
+            sched.post(&c1);
+            BOOST_TEST_EQ(sched.wait_one(500'000), 1u);
+            BOOST_TEST(fired);
+        }
+    }
+
+    void testWaitReadClosedRawFdReturnsEbadf()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        int fds[2];
+        BOOST_TEST_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+        int fl = ::fcntl(fds[0], F_GETFL, 0);
+        BOOST_TEST(fl != -1);
+        BOOST_TEST_EQ(::fcntl(fds[0], F_SETFL, fl | O_NONBLOCK), 0);
+
+        local_stream_socket s(ioc);
+        BOOST_TEST(!s.assign(fds[0]));
+
+        // Close the raw fd behind the socket's back so poll() reports POLLNVAL.
+        BOOST_TEST_EQ(::close(fds[0]), 0);
+
+        std::error_code wait_ec;
+        bool done   = false;
+        auto waiter = [&]() -> capy::task<> {
+            auto [ec] = co_await s.wait(wait_type::read);
+            wait_ec   = ec;
+            done      = true;
+        };
+        capy::run_async(ex)(waiter());
+        ioc.run();
+
+        BOOST_TEST(done);
+        BOOST_TEST(wait_ec == std::errc::bad_file_descriptor);
+
+        ::close(fds[1]);
+    }
+
+    void testIpv6AcceptorBindsIpv4Loopback()
+    {
+        io_context ioc(Backend);
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(family::v6));
+        BOOST_TEST(!acc.set_option(socket_option::v6_only(false)));
+
+        auto ec = acc.bind(endpoint(ipv4_address::loopback(), 0));
+        BOOST_TEST(!ec);
+    }
 #endif
+
+    void testUnopenedSocketOpsBeforeRun()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        tcp_socket ts(ioc);
+        udp_socket us(ioc);
+
+        std::error_code connect_ec;
+        std::error_code recv_from_ec;
+        std::error_code recv_ec;
+
+        char buf[16];
+        endpoint src;
+
+        auto t1 = [&]() -> capy::task<> {
+            auto [ec] =
+                co_await ts.connect(endpoint(ipv4_address::loopback(), 1));
+            connect_ec = ec;
+        };
+        auto t2 = [&]() -> capy::task<> {
+            auto [ec, n] = co_await us.recv_from(
+                capy::mutable_buffer(buf, sizeof(buf)), src);
+            std::ignore  = n;
+            recv_from_ec = ec;
+        };
+        auto t3 = [&]() -> capy::task<> {
+            auto [ec, n] =
+                co_await us.recv(capy::mutable_buffer(buf, sizeof(buf)));
+            std::ignore = n;
+            recv_ec     = ec;
+        };
+
+        capy::run_async(ex)(t1());
+        capy::run_async(ex)(t2());
+        capy::run_async(ex)(t3());
+        ioc.run();
+
+        BOOST_TEST(connect_ec);
+        BOOST_TEST(recv_from_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(recv_ec == std::errc::bad_file_descriptor);
+    }
 
     void run()
     {
+        testUnopenedSocketOpsBeforeRun();
         testConcurrentReadWrite();
         testConnectFailureReportsError();
         testConnectErrorFiresWaitError();
@@ -1870,6 +2188,12 @@ struct reactor_paths_test
         testStopTokenLocalStreamRead();
         testLocalStreamWriteEAGAIN();
         testShutdownWithParkedOps();
+        testNativeLocalAcceptorWaitClosedAndMovedFrom();
+        testLargeTimeoutClamping();
+        testRunOneIgnoresZeroHandlerWakeup();
+        testSubMicrosecondTimerAndWaitOneBudget();
+        testWaitReadClosedRawFdReturnsEbadf();
+        testIpv6AcceptorBindsIpv4Loopback();
 #endif
     }
 };

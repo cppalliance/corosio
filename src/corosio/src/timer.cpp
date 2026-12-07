@@ -11,7 +11,6 @@
 #include <boost/corosio/detail/timer.hpp>
 #include <boost/corosio/detail/timer_service.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
-#include <boost/capy/ex/abandon.hpp>
 
 namespace boost::corosio::detail {
 
@@ -60,7 +59,7 @@ timer::implementation::wait(waiter_node& w)
     if (already_expired())
     {
         w.ec_ = {};
-        w.d_.post(w.cont_);
+        w.d_.post(std::move(w.cont_));
         return std::noop_coroutine();
     }
     return publish(w);
@@ -100,6 +99,7 @@ timer::implementation::publish(waiter_node& w)
     catch (...)
     {
         w.reset_stop_cb();
+        std::ignore = w.cont_.release_handle();
         svc_->get_scheduler().work_finished();
         throw;
     }
@@ -177,8 +177,9 @@ waiter_node::completion_op::operator()() noexcept
         return;
     w->reset_stop_cb();
     auto d      = w->d_;
+    auto c      = std::move(w->cont_);
     auto& sched = w->svc_->get_scheduler();
-    dispatch_coro(d, w->cont_).resume();
+    dispatch_coro(d, std::move(c)).resume();
     sched.work_finished();
 }
 
@@ -195,14 +196,13 @@ waiter_node::completion_op::destroy()
     // do_complete(nullptr, ...). See also: timer_service::shutdown()
     // which drains waiters still in the timer heap (the other path).
     // Unwinding the frame also ends the node's storage, so the
-    // abandon is the last access.
+    // reset is the last access.
     auto* w = waiter_;
     w->reset_stop_cb();
-    auto c      = std::exchange(w->cont_, {});
+    auto c      = std::move(w->cont_);
     auto& sched = w->svc_->get_scheduler();
     sched.work_finished();
-    if (c.h)
-        capy::abandon(c);
+    c.reset();
 }
 
 } // namespace boost::corosio::detail

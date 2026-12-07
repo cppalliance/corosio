@@ -20,6 +20,12 @@
 #include <boost/corosio/local_datagram_socket.hpp>
 #endif
 
+#if BOOST_COROSIO_HAS_IOCP
+#include <boost/corosio/native/detail/iocp/win_windows.hpp>
+#include <filesystem>
+#include <string>
+#endif
+
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
@@ -147,10 +153,69 @@ struct local_connect_pair_test
     }
 #endif
 
+#if BOOST_COROSIO_HAS_IOCP
+    void testLongTempPathReturnsFilenameTooLong()
+    {
+        namespace fs = std::filesystem;
+
+        auto get_env = [](wchar_t const* name) -> std::pair<bool, std::wstring> {
+            DWORD n = ::GetEnvironmentVariableW(name, nullptr, 0);
+            if (n == 0)
+                return {false, {}};
+            std::wstring val(n - 1, L'\0');
+            ::GetEnvironmentVariableW(name, val.data(), n);
+            return {true, std::move(val)};
+        };
+
+        auto const orig_tmp  = get_env(L"TMP");
+        auto const orig_temp = get_env(L"TEMP");
+
+        std::error_code fs_ec;
+        fs::path const base = fs::temp_directory_path(fs_ec);
+        BOOST_TEST(!fs_ec);
+
+        // Create a subdirectory long enough that base / long_dir /
+        // "co_pair_<digits>/s" exceeds sizeof(sockaddr_un::sun_path) (108).
+        fs::path const long_dir = base / std::string(95, 'x');
+        fs::create_directories(long_dir, fs_ec);
+        BOOST_TEST(!fs_ec);
+
+        struct env_guard
+        {
+            std::pair<bool, std::wstring> tmp;
+            std::pair<bool, std::wstring> temp;
+            fs::path dir;
+            ~env_guard()
+            {
+                ::SetEnvironmentVariableW(
+                    L"TMP", tmp.first ? tmp.second.c_str() : nullptr);
+                ::SetEnvironmentVariableW(
+                    L"TEMP", temp.first ? temp.second.c_str() : nullptr);
+                std::error_code ec;
+                fs::remove_all(dir, ec);
+            }
+        } guard{orig_tmp, orig_temp, long_dir};
+
+        auto const wdir = long_dir.wstring();
+        BOOST_TEST(::SetEnvironmentVariableW(L"TMP", wdir.c_str()) != 0);
+        BOOST_TEST(::SetEnvironmentVariableW(L"TEMP", wdir.c_str()) != 0);
+
+        io_context ioc(Backend);
+        local_stream_socket a(ioc), b(ioc);
+        auto ec = connect_pair(a, b);
+        BOOST_TEST(ec == std::errc::filename_too_long);
+        BOOST_TEST(!a.is_open());
+        BOOST_TEST(!b.is_open());
+    }
+#endif
+
     void run()
     {
         testStreamPairExchangesData();
         testStreamPairRejectsOpenSocket();
+#if BOOST_COROSIO_HAS_IOCP
+        testLongTempPathReturnsFilenameTooLong();
+#endif
 #if BOOST_COROSIO_POSIX
         testDatagramPairRejectsOpenSocket();
         testDatagramPairExchangesData();

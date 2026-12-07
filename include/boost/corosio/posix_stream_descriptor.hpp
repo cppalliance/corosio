@@ -26,7 +26,7 @@
 #include <boost/capy/concept/executor.hpp>
 
 #include <concepts>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 #include <coroutine>
 #include <stop_token>
@@ -159,7 +159,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> wait(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             wait_type w,
             std::stop_token token,
@@ -204,9 +204,9 @@ public:
         wait_type w_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return d_.get().wait(cont, ex, w_, token_, &ec_);
+            return d_.get().wait(std::move(cont), ex, w_, token_, &ec_);
         }
     };
 

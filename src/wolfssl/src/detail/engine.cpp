@@ -37,6 +37,9 @@ namespace {
 // Large enough to hold the largest possible TLS record.
 constexpr std::size_t staging_size = std::size_t{17} * 1024;
 
+// Maximum plaintext bytes in a single TLS record (RFC 5246 / RFC 8446).
+constexpr std::size_t max_record_plaintext = std::size_t{16} * 1024;
+
 inline bool
 is_zero_return_error(int err) noexcept
 {
@@ -159,11 +162,27 @@ wolfssl_crl_soft_fail_cb(
 #endif
 
 #if defined(WOLFSSL_ALWAYS_VERIFY_CB)
-// WOLFSSL_CTX ex_data slot holding the portable tls_context_data pointer,
-// used to reach the user's verify callback from the trampoline. Allocated
-// dynamically (see apply_common_settings) rather than hardcoded, because
-// slot 0 is the OpenSSL-compat app-data slot.
-static int verify_cd_ex_index = -1;
+static int
+verify_cd_ex_index() noexcept
+{
+    static int const idx = [] {
+        int i = -1;
+#if defined(HAVE_EX_DATA_CRYPTO)
+        // Allocate a dedicated ex_data slot when the API is available.
+        i = wolfSSL_CTX_get_ex_new_index(
+            0, nullptr, nullptr, nullptr, nullptr);
+#endif
+        // wolfSSL_CTX_get_ex_new_index requires HAVE_EX_DATA_CRYPTO,
+        // which OPENSSL_EXTRA does not imply. Where it is unavailable
+        // (or returned slot 0, the OpenSSL-compat app-data slot),
+        // fall back to a fixed non-app-data slot. corosio stores no
+        // other ex_data on this WOLFSSL_CTX.
+        if (i <= 0)
+            i = 1;
+        return i;
+    }();
+    return idx;
+}
 
 // Trampoline installed via wolfSSL_CTX_set_verify.
 //
@@ -174,24 +193,32 @@ static int verify_cd_ex_index = -1;
 // that tightens verification would silently fail open; on such builds the
 // callback is refused entirely (see engine::init).
 //
-// The context data is recovered via the OpenSSL-compatible ex_data chain
-// (store -> WOLFSSL -> WOLFSSL_CTX -> ex_data), which those builds provide.
-// The native store->userCtx field is NOT used: it is left unset by WolfSSL
-// on OPENSSL_EXTRA builds, so relying on it silently drops the callback.
+// The context data is passed through WolfSSL's native cert callback context
+// (wolfSSL_SetCertCbCtx / wolfSSL_CTX_SetCertCbCtx -> store->userCtx), with
+// an ex_data fallback (compiled unconditionally because builds like vcpkg
+// pass -DHAVE_EX_DATA via CMAKE_C_FLAGS without defining it in options.h).
+// If the context pointer is ever missing when this trampoline runs, fail
+// closed rather than fall back to preverified.
 static int
 wolfssl_verify_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
 {
-    WOLFSSL* ssl = static_cast<WOLFSSL*>(wolfSSL_X509_STORE_CTX_get_ex_data(
-        store, wolfSSL_get_ex_data_X509_STORE_CTX_idx()));
-    if (!ssl)
-        return preverified;
-
-    WOLFSSL_CTX* wctx = wolfSSL_get_SSL_CTX(ssl);
-    auto* cd = wctx ? static_cast<tls_context_data const*>(
-                          wolfSSL_CTX_get_ex_data(wctx, verify_cd_ex_index))
-                    : nullptr;
+    tls_context_data const* cd = store
+        ? static_cast<tls_context_data const*>(store->userCtx)
+        : nullptr;
+    if (!cd && store)
+    {
+        auto* ssl = static_cast<WOLFSSL*>(wolfSSL_X509_STORE_CTX_get_ex_data(
+            store, wolfSSL_get_ex_data_X509_STORE_CTX_idx()));
+        if (ssl)
+        {
+            WOLFSSL_CTX* wctx = wolfSSL_get_SSL_CTX(ssl);
+            if (wctx)
+                cd = static_cast<tls_context_data const*>(
+                    wolfSSL_CTX_get_ex_data(wctx, verify_cd_ex_index()));
+        }
+    }
     if (!cd || !cd->verify_callback)
-        return preverified;
+        return 0;
 
     // Expose the current certificate's DER so the callback can inspect it.
     // On OPENSSL_EXTRA builds (the only builds this trampoline runs on) the
@@ -277,30 +304,19 @@ public:
             verify_mode_flag =
                 WOLFSSL_VERIFY_PEER | WOLFSSL_VERIFY_FAIL_IF_NO_PEER_CERT;
 
-        // On capable builds install the verify trampoline and stash the
-        // context data in the WOLFSSL_CTX ex_data, where the trampoline
-        // recovers it. On builds that cannot honor the callback the
-        // handshake is refused in engine::init instead.
+        // On capable builds install the verify trampoline and attach the
+        // context data via WolfSSL's native cert callback context, where
+        // the trampoline recovers it from store->userCtx. On builds that
+        // cannot honor the callback the handshake is refused in
+        // engine::init instead.
 #if defined(WOLFSSL_ALWAYS_VERIFY_CB)
         if (cd.verify_callback)
         {
-            if (verify_cd_ex_index < 0)
-            {
-#if defined(HAVE_EX_DATA_CRYPTO)
-                // Allocate a dedicated ex_data slot when the API is available.
-                verify_cd_ex_index = wolfSSL_CTX_get_ex_new_index(
-                    0, nullptr, nullptr, nullptr, nullptr);
-#endif
-                // wolfSSL_CTX_get_ex_new_index requires HAVE_EX_DATA_CRYPTO,
-                // which OPENSSL_EXTRA does not imply. Where it is unavailable
-                // (or returned slot 0, the OpenSSL-compat app-data slot),
-                // fall back to a fixed non-app-data slot. corosio stores no
-                // other ex_data on this WOLFSSL_CTX.
-                if (verify_cd_ex_index <= 0)
-                    verify_cd_ex_index = 1;
-            }
+            wolfSSL_CTX_SetCertCbCtx(
+                ctx, const_cast<tls_context_data*>(&cd));
             wolfSSL_CTX_set_ex_data(
-                ctx, verify_cd_ex_index, const_cast<tls_context_data*>(&cd));
+                ctx, verify_cd_ex_index(),
+                const_cast<tls_context_data*>(&cd));
             wolfSSL_CTX_set_verify(
                 ctx, verify_mode_flag, wolfssl_verify_callback);
         }
@@ -370,6 +386,11 @@ public:
                             ctx, pkey, static_cast<long>(pkeySz),
                             WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
                         setup_error_ = setup_error_ ? setup_error_ : 1;
+#if !defined(NO_CHECK_PRIVATE_KEY)
+                    if (cert && pkey &&
+                        wolfSSL_CTX_check_private_key(ctx) != WOLFSSL_SUCCESS)
+                        setup_error_ = setup_error_ ? setup_error_ : 1;
+#endif
                     if (ca)
                         wc_FreeCertList(ca, nullptr);
                     XFREE(pkey, nullptr, DYNAMIC_TYPE_PKCS);
@@ -479,6 +500,16 @@ public:
                     setup_error_ = setup_error_ ? setup_error_ : 1;
             }
         }
+
+#if !defined(NO_CHECK_PRIVATE_KEY)
+        if (cd.pkcs12_data.empty() &&
+            (!cd.certificate_chain.empty() || !cd.entity_certificate.empty()) &&
+            !cd.private_key.empty())
+        {
+            if (wolfSSL_CTX_check_private_key(ctx) != WOLFSSL_SUCCESS)
+                setup_error_ = setup_error_ ? setup_error_ : 1;
+        }
+#endif
 
         for (auto const& ca : cd.ca_certificates)
         {
@@ -596,6 +627,15 @@ public:
             apply_common_settings(client_ctx_, cd);
             apply_common_settings(server_ctx_, cd);
 
+            // WolfSSL's server session cache is process-global and matches
+            // by session ID without isolating sessions per WOLFSSL_CTX.
+            // Disable it so a session established on one tls_context
+            // cannot resume on another (which would bypass require_peer
+            // and cipher restrictions).
+            if (server_ctx_)
+                wolfSSL_CTX_set_session_cache_mode(
+                    server_ctx_, WOLFSSL_SESS_CACHE_OFF);
+
             // Encode the ALPN protocol list once (comma-separated); each
             // session installs it via wolfSSL_UseALPN in engine::init.
             for (auto const& p : cd.alpn_protocols)
@@ -690,13 +730,37 @@ engine::recv_callback(WOLFSSL*, char* buf, int sz, void* ctx)
 int
 engine::send_callback(WOLFSSL*, char* buf, int sz, void* ctx)
 {
-    auto* self = static_cast<engine*>(ctx);
+    auto* self   = static_cast<engine*>(ctx);
+    auto const n = static_cast<std::size_t>(sz);
 
-    std::size_t available = self->out_.size() - self->out_len_;
-    if (available == 0)
+    if (self->in_write_)
+    {
+        // Never return WANT_WRITE during a single-record wolfSSL_write:
+        // wolfSSL relies on its internal outputBuffer staying non-empty
+        // to resume an interrupted SendData, and a concurrent
+        // wolfSSL_read (e.g. a TLS 1.3 KeyUpdate response) flushes that
+        // buffer, causing a retry to re-encrypt already-sent plaintext.
+        if (self->out_len_ + n > self->out_.size())
+        {
+            try
+            {
+                self->out_.resize(self->out_len_ + n);
+            }
+            catch (...)
+            {
+                return WOLFSSL_CBIO_ERR_GENERAL;
+            }
+        }
+        std::memcpy(self->out_.data() + self->out_len_, buf, n);
+        self->out_len_ += n;
+        return sz;
+    }
+
+    if (self->out_len_ >= staging_size)
         return WOLFSSL_CBIO_ERR_WANT_WRITE;
 
-    std::size_t to_copy = (std::min)(available, static_cast<std::size_t>(sz));
+    std::size_t available = staging_size - self->out_len_;
+    std::size_t to_copy   = (std::min)(available, n);
     std::memcpy(self->out_.data() + self->out_len_, buf, to_copy);
     self->out_len_ += to_copy;
 
@@ -755,9 +819,9 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
     if (cd.verify_callback)
     {
 #if defined(WOLFSSL_ALWAYS_VERIFY_CB)
-        // Capable build: the trampoline and its context data are already
-        // installed on the WOLFSSL_CTX (see apply_common_settings); the
-        // session inherits them. Nothing to do per-session.
+        // Set per-session cert callback context so store->userCtx is
+        // populated on all wolfSSL versions even without HAVE_EX_DATA.
+        wolfSSL_SetCertCbCtx(ssl_, const_cast<tls_context_data*>(&cd));
 #else
         // This WolfSSL build invokes the verify callback only on failure,
         // never on success, so a callback that tightens verification
@@ -826,6 +890,15 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
     // Apply per-session config (SNI + hostname verification)
     if (role == tls_role::client && !hostname.empty())
     {
+        // Reject embedded NUL bytes before handing hostname to NUL-terminated
+        // WolfSSL C-string APIs so length-aware checks and verification agree.
+        if (hostname.find('\0') != std::string::npos)
+        {
+            wolfSSL_free(ssl_);
+            ssl_ = nullptr;
+            return std::make_error_code(std::errc::invalid_argument);
+        }
+
         if (is_ip_literal(hostname))
         {
             // RFC 6066 excludes IP literals from SNI; the literal
@@ -860,6 +933,12 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
         }
         else
         {
+            if (hostname.size() > 255)
+            {
+                wolfSSL_free(ssl_);
+                ssl_ = nullptr;
+                return std::make_error_code(std::errc::invalid_argument);
+            }
             // Set SNI extension so server knows which cert to present
             int ret = wolfSSL_UseSNI(
                 ssl_, WOLFSSL_SNI_HOST_NAME, hostname.data(),
@@ -928,8 +1007,24 @@ engine::perform(engine_op op, void* data, std::size_t len)
         ret = wolfSSL_read(ssl_, data, static_cast<int>(len));
         break;
     case engine_op::write:
-        ret = wolfSSL_write(ssl_, data, static_cast<int>(len));
+    {
+        // Flush before starting a new record when staging is already
+        // at or above staging_size so out_ remains bounded.
+        if (out_len_ >= staging_size)
+            return {engine_want::output_then_retry, {}, 0};
+
+        // Clamp to one TLS record and ensure out_ can absorb the whole
+        // encrypted record before entering wolfSSL's C frame, so
+        // wolfSSL_write never parks mid-record on WANT_WRITE.
+        std::size_t const chunk = (std::min)(len, max_record_plaintext);
+        if (out_.size() < out_len_ + staging_size)
+            out_.resize(out_len_ + staging_size);
+
+        in_write_ = true;
+        ret       = wolfSSL_write(ssl_, data, static_cast<int>(chunk));
+        in_write_ = false;
         break;
+    }
     case engine_op::shutdown:
     {
         // Both close_notifies already exchanged: the bidirectional close
@@ -1011,12 +1106,22 @@ engine::perform(engine_op op, void* data, std::size_t len)
                 {},
                 0};
 
-        // Once the peer's close_notify is latched the bidirectional
-        // close is complete, so never park for more input: some
-        // wolfSSL builds report SHUTDOWN_NOT_DONE or WANT_READ from a
-        // second shutdown on an already-closed session, which would
-        // otherwise read the transport for bytes that never come.
-        if (received_shutdown())
+        int const err = ret == WOLFSSL_SHUTDOWN_NOT_DONE
+            ? 0
+            : wolfSSL_get_error(ssl_, ret);
+
+        if (err == WOLFSSL_ERROR_WANT_WRITE)
+            return {engine_want::output_then_retry, {}, 0};
+
+        // Once both sides have exchanged close_notify, never park for
+        // more input: some wolfSSL builds report SHUTDOWN_NOT_DONE or
+        // WANT_READ from a second shutdown on an already-closed
+        // session, which would otherwise read the transport for bytes
+        // that never come.
+        if (received_shutdown() &&
+            (wolfSSL_get_shutdown(ssl_) & WOLFSSL_SENT_SHUTDOWN) != 0 &&
+            (ret == WOLFSSL_SHUTDOWN_NOT_DONE ||
+             err == WOLFSSL_ERROR_WANT_READ))
             return {
                 pending_output() > 0 ? engine_want::output_then_done
                                      : engine_want::done,
@@ -1032,16 +1137,11 @@ engine::perform(engine_op op, void* data, std::size_t len)
                 {},
                 0};
 
-        int const err = wolfSSL_get_error(ssl_, ret);
-
         // A shutdown queried with nothing staged reports WANT_READ
         // while it awaits the peer's close_notify; the retry protocol
         // reaches this state (it re-runs the shutdown after a flush,
         // before new input arrives), so route it to the same
         // flush-then-fill treatment as SHUTDOWN_NOT_DONE.
-        if (err == WOLFSSL_ERROR_WANT_WRITE)
-            return {engine_want::output_then_retry, {}, 0};
-
         if (err == WOLFSSL_ERROR_WANT_READ)
             return {
                 pending_output() > 0 ? engine_want::output_then_retry

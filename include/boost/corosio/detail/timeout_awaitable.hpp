@@ -195,15 +195,33 @@ struct timeout_awaitable
         // allocator, so it allocates from the process-wide recycling
         // resource instead; the chain's allocator is put back for the
         // inner operation.
-        auto* const rmr  = capy::get_recycling_memory_resource();
-        auto* const prev = capy::get_current_frame_allocator();
-        capy::set_current_frame_allocator(rmr);
-        // Launch fire-and-forget timeout (starts suspended)
-        auto timeout = make_timeout(*timer_, stop_src_);
-        timeout.h_.promise().set_env_owned(ex, stop_src_.get_token(), rmr);
-        // Runs synchronously until timer.wait() suspends
-        timeout.h_.resume();
-        capy::set_current_frame_allocator(prev);
+        auto* const rmr = capy::get_recycling_memory_resource();
+        {
+            struct allocator_scope
+            {
+                std::pmr::memory_resource* prev =
+                    capy::get_current_frame_allocator();
+
+                explicit allocator_scope(
+                    std::pmr::memory_resource* mr) noexcept
+                {
+                    capy::set_current_frame_allocator(mr);
+                }
+
+                allocator_scope(allocator_scope const&)            = delete;
+                allocator_scope& operator=(allocator_scope const&) = delete;
+
+                ~allocator_scope()
+                {
+                    capy::set_current_frame_allocator(prev);
+                }
+            } scope(rmr);
+            // Launch fire-and-forget timeout (starts suspended)
+            auto timeout = make_timeout(*timer_, stop_src_);
+            timeout.h_.promise().set_env_owned(ex, stop_src_.get_token(), rmr);
+            // Runs synchronously until timer.wait() suspends
+            timeout.h_.resume();
+        }
         // timeout goes out of scope; destructor is a no-op,
         // the coroutine self-destroys via suspend_never
 
@@ -214,7 +232,7 @@ struct timeout_awaitable
         // Start the inner op with our interposed stop_token
         inner_env_ = {
             env->executor, stop_src_.get_token(), env->frame_allocator,
-            env->owner};
+            env->chain};
         return inner_.await_suspend(h, &inner_env_);
     }
 
@@ -228,8 +246,12 @@ struct timeout_awaitable
         // its parent_token_ (aliasing our stop_src_), and would
         // otherwise make its read of "parent" look like a
         // cancellation that never happened.
-        bool const parent = parent_token_.stop_requested();
+        // Read fired before parent: stop_forwarder only signals
+        // stop_src_ after parent_token_.stop_requested() is already
+        // visible, so reading in this order prevents a concurrent
+        // parent stop from looking like a timeout.
         bool const fired  = stop_src_.stop_requested();
+        bool const parent = parent_token_.stop_requested();
 
         // If inner_.await_resume() throws below, request_stop() is
         // skipped; the still-armed timeout coroutine is then drained

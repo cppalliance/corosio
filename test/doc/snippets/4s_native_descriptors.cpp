@@ -39,7 +39,7 @@
 #include <boost/corosio/posix_stream_descriptor.hpp>
 #include <boost/corosio/wait_type.hpp>
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/read.hpp>
+#include <boost/capy/io/read.hpp>
 #include <boost/capy/task.hpp>
 
 #include <cerrno>

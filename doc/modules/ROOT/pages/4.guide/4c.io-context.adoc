@@ -192,9 +192,9 @@ include::example$snippets/4c_io_context.cpp[tag=executor,indent=0]
 include::example$snippets/4c_io_context.cpp[tag=executor_ops,indent=0]
 ----
 
-The dispatch operation `ex.dispatch(cont)` enables symmetric transfer when
-already running inside `run()`: it returns `cont.h` directly so the caller can
-resume it inline. Otherwise it posts the continuation for later execution and
+The dispatch operation `ex.dispatch(std::move(c1))` enables symmetric transfer when
+already running inside `run()`: it returns `c1.release_handle()` directly so the caller can
+resume it inline. Otherwise it posts the chain for later execution and
 returns `std::noop_coroutine()`. This is how child coroutines resume parents
 efficiently.
 

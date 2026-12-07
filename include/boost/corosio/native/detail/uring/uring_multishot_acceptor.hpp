@@ -44,10 +44,9 @@ namespace boost::corosio::detail {
 
 /** Check whether a descriptor is in the listening state.
 
-    Multishot accept fails immediately on a non-listening socket and
-    the re-arm path would spin on that failure, so an adopted fd is
-    only armed when the kernel reports a listener. A query the
-    platform refuses is treated as listening so adoption still works.
+    An arming refused with EINVAL on a listener is taken as the kernel
+    lacking multishot accept; on any other socket it is an accept
+    error. A query the platform refuses is treated as listening.
 
     @param fd The descriptor to probe.
     @return True unless the kernel positively reports a non-listener.
@@ -76,8 +75,6 @@ protected:
     struct ready_fd_node : intrusive_list<ready_fd_node>::node
     {
         int fd = -1;
-        sockaddr_storage peer{};
-        socklen_t peer_len = 0;
     };
 
     /** Pooled accept node: parked waiter and posted completion in one.
@@ -154,10 +151,10 @@ protected:
     /// allocate nothing.
     intrusive_list<accept_node> free_nodes_;
     intrusive_list<ready_fd_node> free_ready_;
-    /// Single parked readiness wait (guarded by `mutex_`). Multishot
-    /// accepting drains the kernel queue instantly, so a listener's
-    /// readiness lives in `ready_fds_`, not in `poll()`; the wait is
-    /// completed by the next delivery instead of a kernel poll.
+    /// Single parked readiness wait (guarded by `mutex_`). A live
+    /// arming drains the kernel queue as connections arrive, so a
+    /// listener's readiness lives in `ready_fds_`, not in `poll()`;
+    /// the wait arms if needed and completes on the next delivery.
     accept_node* read_wait_ = nullptr;
     /// Ended armings, kept for the next one (guarded by `mutex_`).
     /// Survives impl recycling like `free_nodes_`; entries hold no
@@ -168,12 +165,18 @@ protected:
     /// reference. Never set while `closing_` is.
     uring_multi_accept_op* armed_ = nullptr;
     bool closing_ = false;
-    /// Non-zero once an arming failed to reach the kernel (guarded by
-    /// `mutex_`). Nothing will ever deliver a connection through an
-    /// SQE the ring never took, so an accept reports this instead of
-    /// parking on a delivery that cannot come. Cleared by the next
-    /// arming that does reach the kernel.
-    int arm_err_ = 0;
+    /// Connections in `ready_fds_` (guarded by `mutex_`).
+    std::size_t ready_count_ = 0;
+    /// The live arming is being cancelled for reaching `max_ready`
+    /// (guarded by `mutex_`); its `ECANCELED` is not an accept error.
+    bool capped_ = false;
+    /// The kernel refused multishot accept (guarded by `mutex_`).
+    /// Survives impl recycling: the kernel does not change.
+    bool single_shot_ = false;
+
+    /// Connections taken ahead of any accept before the arming stops.
+    /// Each one holds a descriptor, which the backlog would not.
+    static constexpr std::size_t max_ready = 16;
 
 private:
     // CRTP ctor private + Derived friended so the base cannot be
@@ -213,14 +216,12 @@ protected:
         n->owner             = static_cast<Derived*>(this);
         n->queued            = false;
         n->peek              = false;
-        n->err               = 0;
-        n->accepted_fd       = -1;
-        n->peer_len          = 0;
-        n->ec_out            = nullptr;
-        n->impl_out          = nullptr;
-        n->peer_endpoint_out = nullptr;
-        n->peer_service      = nullptr;
-        n->adopt_fn          = nullptr;
+        n->err          = 0;
+        n->accepted_fd  = -1;
+        n->ec_out       = nullptr;
+        n->impl_out     = nullptr;
+        n->peer_service = nullptr;
+        n->adopt_fn     = nullptr;
         n->cancelled.store(false, std::memory_order_relaxed);
         n->object_ref_ = detail::object_ref(this);
         return n;
@@ -247,12 +248,64 @@ protected:
     {
         if (auto* r = free_ready_.pop_front())
         {
-            r->fd       = -1;
-            r->peer_len = 0;
+            r->fd = -1;
             return r;
         }
         // NOLINTNEXTLINE(bugprone-unhandled-exception-at-new) — CQE handler: noexcept, OOM => std::terminate is the intended behavior
         return new ready_fd_node{};
+    }
+
+    /// Queue a connection delivered with nobody to take it.
+    /// @pre `mutex_` is held.
+    void push_ready_locked(int fd) noexcept
+    {
+        auto* node = acquire_ready_locked();
+        node->fd   = fd;
+        ready_fds_.push_back(node);
+        ++ready_count_;
+    }
+
+    /// Pop the oldest queued connection, or null. @pre `mutex_` is held.
+    ready_fd_node* pop_ready_locked() noexcept
+    {
+        auto* r = ready_fds_.pop_front();
+        if (r)
+            --ready_count_;
+        return r;
+    }
+
+    /// Hand the oldest queued connection to @p w, if there is one.
+    /// @pre `mutex_` is held.
+    bool take_ready_locked(accept_node* w) noexcept
+    {
+        auto* r = pop_ready_locked();
+        if (!r)
+            return false;
+        w->peer_service = peer_service_;
+        w->adopt_fn     = &Derived::adopt_thunk;
+        w->accepted_fd  = r->fd;
+        free_ready_.push_front(r);
+        return true;
+    }
+
+    /// Hand the oldest queued connection to @p w, or report through
+    /// @p armed whether an arming is live and staying.
+    bool take_ready(accept_node* w, bool& armed) noexcept
+    {
+        std::lock_guard lk(mutex_);
+        if (take_ready_locked(w))
+            return true;
+        // A capped arming is ending and leaves the backlog alone.
+        armed = armed_ != nullptr && !capped_;
+        return false;
+    }
+
+    /// Move every queued connection to @p out. @pre `mutex_` is held.
+    void take_ready_locked(intrusive_list<ready_fd_node>& out) noexcept
+    {
+        while (auto* r = ready_fds_.pop_front())
+            out.push_back(r);
+        ready_count_ = 0;
     }
 
 public:
@@ -270,8 +323,7 @@ public:
         intrusive_list<ready_fd_node> drained;
         {
             std::lock_guard lk(mutex_);
-            while (auto* r = ready_fds_.pop_front())
-                drained.push_back(r);
+            take_ready_locked(drained);
         }
         discard_ready(drained);
     }
@@ -380,13 +432,17 @@ public:
     /** Stop accepting and flush every SQE naming the listener.
 
         Disowns the arming and cancels it with the readiness wait, so
-        the caller may then close or hand off the descriptor.
+        the caller may then close or hand off the descriptor. The
+        connections already taken from it are closed: they belong to
+        the descriptor going away, not to whatever the acceptor opens
+        next.
 
         @pre The descriptor is open.
     */
     void flush_listener() noexcept
     {
         auto* arming = drain_waiters_only();
+        drain_ready_fds();
         static_cast<Derived*>(this)->cancel_wait_op();
         sched_->flush_after_cancel(fd_, [&]() noexcept {
             if (arming)
@@ -439,11 +495,10 @@ public:
         `close()`/`release_socket()` already drove fd_, local_endpoint_,
         and the waiter/ready-fd queues to empty before the refcount
         reached zero, so those are asserted rather than re-cleared.
-        `closing_` and `arm_err_` are the two fields that are NOT reset
-        by that close path (closing_ is only ever cleared by a re-listen
-        on a still-live acceptor, not by close) and must be explicitly
-        reset here or the next session would see this impl as still
-        shutting down.
+        `closing_` is NOT reset by that close path (it is only ever
+        cleared by a re-listen on a still-live acceptor, not by close)
+        and must be explicitly reset here or the next session would see
+        this impl as still shutting down.
 
         @pre refs_ == 0, fd closed, no op or waiter in flight.
     */
@@ -456,7 +511,6 @@ public:
         BOOST_COROSIO_ASSERT(read_wait_ == nullptr);
         BOOST_COROSIO_ASSERT(armed_ == nullptr);
         closing_ = false;
-        arm_err_ = 0;
     }
 
     /** Disown the arming and drain queued waiters with
@@ -504,18 +558,19 @@ public:
     /** Park a readiness wait, or complete it if a connection is
         already queued.
 
-        Multishot accepting consumes the kernel queue as connections
-        arrive, so a poll on the listener never reports it readable;
-        readiness is the impl's ready queue plus future deliveries.
+        A live arming consumes the kernel queue as connections arrive,
+        so a poll on the listener would miss them; readiness is the
+        impl's ready queue plus future deliveries, and a parked wait
+        arms if no arming is live.
     */
     void park_read_wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token const& token,
         std::error_code* ec) noexcept
     {
         auto* w   = acquire_node();
-        w->cont   = &cont;
+        w->cont   = std::move(cont);
         w->ex     = ex;
         w->ec_out = ec;
         w->peek   = true;
@@ -547,8 +602,12 @@ public:
         // canceller takes `mutex_`).
         w->start(token);
 
+        // Once parked the node may complete and release the last
+        // reference the caller's frame relied on.
+        detail::object_ref keep(this);
         bool was_cancelled = false;
-        int arm_err        = 0;
+        bool parked        = false;
+        bool arm           = false;
         {
             std::lock_guard lk(mutex_);
             if (w->cancelled.load(std::memory_order_acquire) || closing_)
@@ -557,24 +616,25 @@ public:
             }
             else if (ready_fds_.empty())
             {
-                // Readiness here means a future delivery, which a failed
-                // arming has already ruled out: report it rather than
-                // wait on one.
-                arm_err = arm_err_;
-                if (arm_err == 0)
-                {
-                    w->queued = true;
-                    sched_->work_started();
-                    read_wait_ = w;
-                    return;
-                }
+                w->queued = true;
+                sched_->work_started();
+                read_wait_ = w;
+                parked     = true;
+                arm        = armed_ == nullptr;
             }
             // else: a connection arrived while the callback was armed;
             // complete as ready below.
         }
+        if (parked)
+        {
+            // Readiness here means a future delivery, so the wait
+            // needs an arming to bring one.
+            if (arm)
+                start_multishot();
+            return;
+        }
 
         w->stop_cb.reset();
-        w->err = arm_err;
         w->cancelled.store(was_cancelled, std::memory_order_release);
         sched_->post(w);
     }
@@ -610,57 +670,37 @@ public:
 
     /** Take over an already-listening descriptor.
 
-        Clears the shutdown latch a previous release left behind and
-        discards connections parked from the replaced descriptor:
-        those belong to the socket the caller is handing away.
+        Clears the shutdown latch a previous close or release left
+        behind.
 
-        @pre No arming is live (`drain_waiters_only` has run if the
-            acceptor had a descriptor).
+        @pre No arming is live and no connection is queued
+            (`flush_listener` has run if the acceptor had a descriptor).
 
         @param fd The adopted descriptor.
     */
     void adopt_listening_fd(int fd) noexcept
     {
-        intrusive_list<ready_fd_node> stale;
-        {
-            std::lock_guard lk(mutex_);
-            BOOST_COROSIO_ASSERT(armed_ == nullptr);
-            fd_      = fd;
-            closing_ = false;
-            while (auto* r = ready_fds_.pop_front())
-                stale.push_back(r);
-        }
-        discard_ready(stale);
+        std::lock_guard lk(mutex_);
+        BOOST_COROSIO_ASSERT(armed_ == nullptr);
+        BOOST_COROSIO_ASSERT(ready_fds_.empty());
+        fd_      = fd;
+        closing_ = false;
     }
 
-    /** Ready the acceptor for a listen-time arming.
-
-        Returns `false` when a live arming already covers the
-        descriptor: a re-listen only changes the backlog. Otherwise
-        clears the shutdown latch a released descriptor left behind and
-        discards the connections it delivered, which belong to the
-        socket the caller took away.
-    */
-    bool prepare_listen_arm() noexcept
+    /// Clear the shutdown latch a previous close or release left behind.
+    void prepare_listen() noexcept
     {
-        intrusive_list<ready_fd_node> stale;
-        {
-            std::lock_guard lk(mutex_);
-            if (armed_)
-                return false;
-            closing_ = false;
-            while (auto* r = ready_fds_.pop_front())
-                stale.push_back(r);
-        }
-        discard_ready(stale);
-        return true;
+        std::lock_guard lk(mutex_);
+        closing_ = false;
     }
 
-    /** Arm a multishot accept on the current descriptor.
+    /** Arm an accept on the current descriptor.
 
-        The op is handed to the kernel with a reference on this
-        acceptor; the caller must hold one. Refused when closing or
-        when an arming is already live.
+        Called when an accept or wait parks with no arming live, so the
+        kernel takes connections only while one is asked for. The op is
+        handed to the kernel with a reference on this acceptor; the
+        caller must hold one. Refused when closing or when an arming is
+        already live.
     */
     void start_multishot() noexcept
     {
@@ -691,10 +731,10 @@ public:
     /** Report an arming that never reached the kernel.
 
         No CQE can arrive for an SQE the ring never took, so an accept
-        parked on this acceptor would park for good. The error is
-        remembered for the accepts still to come and delivered now to
-        whoever is already parked, which is the same EAGAIN every other
-        op reports when the SQ stays full.
+        parked on this acceptor would park for good. The error goes to
+        whoever is parked, which is the same EAGAIN every other op
+        reports when the SQ stays full; the next accept to park arms
+        again.
 
         @param err The code to report to the accepts this arming can no
             longer serve.
@@ -704,7 +744,6 @@ public:
         intrusive_list<accept_node> claimed;
         {
             std::lock_guard lk(mutex_);
-            arm_err_ = err;
             // Claim each waiter the way a delivery does. One the
             // canceller already claimed belongs to it: cancel_waiter
             // is waiting on this mutex to unlink the node itself, so
@@ -745,39 +784,43 @@ public:
     /// Either case ends with the calling coroutine suspending; the
     /// caller returns `std::noop_coroutine()` unconditionally.
     void dispatch_or_queue(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token const& token,
         std::error_code* ec,
         io_object::implementation** impl_out)
     {
         auto* w     = acquire_node();
-        w->cont     = &cont;
+        w->cont     = std::move(cont);
         w->ex       = ex;
         w->ec_out   = ec;
         w->impl_out = impl_out;
 
-        // A live arming takes each connection as it lands, so a direct
-        // accept would only find the backlog empty.
+        // Connections already taken are older than any still in the
+        // backlog. While an arming is live a direct accept would only
+        // find the backlog empty.
         bool armed = false;
+        if (take_ready(w, armed))
         {
-            std::lock_guard lk(mutex_);
-            armed = armed_ != nullptr;
+            // Post outside the lock — acceptor mutex_ must never be
+            // held while dispatch_mutex_ is acquired by sched_->post().
+            sched_->post(w);
+            return;
         }
         if (!armed)
         {
-            sockaddr_storage peer_storage{};
-            socklen_t peer_len = sizeof(peer_storage);
-            int accepted_fd    = ::accept4(
-                fd_, reinterpret_cast<sockaddr*>(&peer_storage), &peer_len,
-                SOCK_NONBLOCK | SOCK_CLOEXEC);
+            int accepted_fd;
+            do
+            {
+                accepted_fd = ::accept4(
+                    fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            }
+            while (accepted_fd < 0 && errno == EINTR);
             if (accepted_fd >= 0)
             {
                 w->peer_service = peer_service_;
                 w->adopt_fn     = &Derived::adopt_thunk;
                 w->accepted_fd  = accepted_fd;
-                w->peer_storage = peer_storage;
-                w->peer_len     = peer_len;
                 sched_->post(w);
                 return;
             }
@@ -794,28 +837,6 @@ public:
             }
         }
 
-        bool have_ready = false;
-        {
-            std::lock_guard lk(mutex_);
-            if (auto* r = ready_fds_.pop_front())
-            {
-                w->peer_service = peer_service_;
-                w->adopt_fn     = &Derived::adopt_thunk;
-                w->accepted_fd  = r->fd;
-                w->peer_storage = r->peer;
-                w->peer_len     = r->peer_len;
-                free_ready_.push_front(r);
-                have_ready = true;
-            }
-        }
-        if (have_ready)
-        {
-            // Post outside the lock — acceptor mutex_ must never be
-            // held while dispatch_mutex_ is acquired by sched_->post().
-            sched_->post(w);
-            return;
-        }
-
         // Arm the stop callback before the node is visible in
         // `waiters_` and outside `mutex_`: an already-stopped token
         // invokes the canceller synchronously from emplace, and
@@ -824,39 +845,38 @@ public:
         // a node whose callback is not yet constructed.
         w->start(token);
 
+        // Once parked the node may complete and release the last
+        // reference the caller's frame relied on.
+        detail::object_ref keep(this);
         bool was_cancelled = false;
+        bool parked        = false;
+        bool arm           = false;
         {
             std::lock_guard lk(mutex_);
-            if (w->cancelled.load(std::memory_order_acquire))
+            if (w->cancelled.load(std::memory_order_acquire) || closing_)
             {
-                // Canceller already fired (pre-stopped token); it saw
-                // queued == false and left completion to us.
+                // Canceller already fired (pre-stopped token), or the
+                // acceptor began closing before we parked; complete
+                // here rather than stranding the waiter.
                 was_cancelled = true;
             }
-            else if (auto* r = ready_fds_.pop_front())
-            {
-                // A connection arrived while the callback was armed;
-                // prefer it over parking the waiter behind it.
-                w->peer_service = peer_service_;
-                w->adopt_fn     = &Derived::adopt_thunk;
-                w->accepted_fd  = r->fd;
-                w->peer_storage = r->peer;
-                w->peer_len     = r->peer_len;
-                free_ready_.push_front(r);
-            }
-            else if (arm_err_ != 0)
-            {
-                // No arming reached the kernel, so no CQE will deliver
-                // a connection: parking here would park for good.
-                w->err = arm_err_;
-            }
-            else
+            else if (!take_ready_locked(w))
             {
                 w->queued = true;
                 sched_->work_started();
                 waiters_.push_back(w);
-                return;
+                parked = true;
+                arm    = armed_ == nullptr;
             }
+            // else: a connection arrived while the callback was armed;
+            // it is preferred over parking the waiter behind it.
+        }
+        if (parked)
+        {
+            // Nothing delivers to a parked accept but an arming.
+            if (arm)
+                start_multishot();
+            return;
         }
 
         w->stop_cb.reset();
@@ -906,19 +926,18 @@ private:
     template<class Admit>
     void submit_arming(uring_multi_accept_op* op, Admit admit) noexcept
     {
-        op->peer_storage = sockaddr_storage{};
-        op->peer_len     = sizeof(sockaddr_storage);
-        op->res          = 0;
+        op->res = 0;
         // Deliberately no work_started(): the arming is an internal
         // mechanism; user-visible work is tracked per accept.
         // Once submitted, a re-arm's only reference to this acceptor
         // is the op's, which the kernel may already have ended, so
-        // the error is cleared while admission still holds the lock.
+        // the arming's state is set while admission holds the lock.
         auto r = uring_try_submit_op_if(*sched_, op, [&]() noexcept {
             std::lock_guard lk(mutex_);
             if (!admit())
                 return false;
-            arm_err_ = 0;
+            capped_       = false;
+            op->multishot = !single_shot_;
             return true;
         });
         if (r == uring_guarded_submit::submitted)
@@ -959,27 +978,28 @@ private:
     on_arming_end(void* self_ptr, uring_multi_accept_op* op, bool live) noexcept
     {
         auto* self = static_cast<Derived*>(self_ptr);
-        if (live)
-        {
-            bool rearm;
-            {
-                std::lock_guard lk(self->mutex_);
-                rearm = self->armed_ == op && !self->closing_;
-            }
-            if (rearm)
-            {
-                // The kernel ended a live arming on its own; keep
-                // accepting with the same op and reference.
-                self->submit_arming(op, [self, op]() noexcept {
-                    return self->armed_ == op && !self->closing_;
-                });
-                return;
-            }
-        }
+        bool rearm = false;
         {
             std::lock_guard lk(self->mutex_);
             if (self->armed_ == op)
-                self->armed_ = nullptr;
+            {
+                // Only an accept or wait still parked renews the
+                // arming; the next one to park arms otherwise. Each
+                // error that ends an arming is delivered to a parked
+                // accept, so a failure the kernel repeats at once
+                // cannot outlast them.
+                rearm = live && !self->closing_ &&
+                    (!self->waiters_.empty() || self->read_wait_);
+                if (!rearm)
+                    self->armed_ = nullptr;
+            }
+        }
+        if (rearm)
+        {
+            self->submit_arming(op, [self, op]() noexcept {
+                return self->armed_ == op && !self->closing_;
+            });
+            return;
         }
         self->recycle_arming(op);
     }
@@ -988,21 +1008,37 @@ protected:
     void on_accept_cqe_impl(
         uring_multi_accept_op* op, int new_fd, int err, bool more) noexcept
     {
+        // A kernel that predates multishot accept refuses the arming
+        // with EINVAL, which a listener cannot otherwise produce.
+        bool const refused = err == EINVAL && !more && op->multishot &&
+            fd_is_listening(op->listen_fd);
+
         accept_node* matched      = nullptr;
         accept_node* claimed_peek = nullptr;
         intrusive_list<accept_node> closing_waiters;
+        bool cap = false;
         {
             std::lock_guard lk(mutex_);
             // A disowned arming's deliveries belong to a descriptor
             // this acceptor no longer has.
             bool const stale = (op != armed_);
-            if (!stale && new_fd >= 0 && read_wait_ &&
+            if (!stale && (refused || (err == ECANCELED && capped_)))
+            {
+                // Neither is an accept failing: the arming ends, and a
+                // parked accept renews it.
+                if (refused)
+                    single_shot_ = true;
+                err = 0;
+            }
+            bool const event = new_fd >= 0 || err != 0;
+            if (!stale && event && read_wait_ &&
                 !read_wait_->cancelled.exchange(
                     true, std::memory_order_acq_rel))
             {
                 // A parked readiness wait observes the delivery
                 // without consuming it; the connection still flows
-                // to a waiter or the ready queue below.
+                // to a waiter or the ready queue below. An error
+                // completes it too: the next accept reports it.
                 claimed_peek = read_wait_;
                 read_wait_   = nullptr;
             }
@@ -1017,38 +1053,41 @@ protected:
                         closing_waiters.push_back(w);
                 }
             }
-            else if (!waiters_.empty())
+            else if (event && !waiters_.empty())
             {
-                // Claim the head waiter atomically. If the canceller
-                // already won the race (cancelled was already true),
-                // leave the waiter in the list for cancel_waiter to
-                // remove and dispatch with operation_aborted; park the
-                // new_fd so the next waiter consumes it.
-                auto* head_w = waiters_.front();
-                if (!head_w->cancelled.exchange(
-                        true, std::memory_order_acq_rel))
+                // Walk waiters_ to claim the first unclaimed waiter.
+                // Cancelled waiters remain in waiters_ until
+                // cancel_waiter removes and dispatches them.
+                waiters_.for_each([&](accept_node* w) {
+                    if (!matched &&
+                        !w->cancelled.exchange(
+                            true, std::memory_order_acq_rel))
+                    {
+                        matched = w;
+                    }
+                });
+                if (matched)
                 {
-                    waiters_.pop_front();
-                    matched = head_w;
+                    waiters_.remove(matched);
                 }
                 else if (new_fd >= 0)
                 {
-                    auto* node     = acquire_ready_locked();
-                    node->fd       = new_fd;
-                    node->peer     = op->peer_storage;
-                    node->peer_len = op->peer_len;
-                    ready_fds_.push_back(node);
+                    push_ready_locked(new_fd);
                 }
             }
             else if (new_fd >= 0)
             {
-                auto* node     = acquire_ready_locked();
-                node->fd       = new_fd;
-                node->peer     = op->peer_storage;
-                node->peer_len = op->peer_len;
-                ready_fds_.push_back(node);
+                push_ready_locked(new_fd);
+            }
+            if (!stale && more && !capped_ && ready_count_ >= max_ready)
+            {
+                capped_ = true;
+                cap     = true;
             }
         }
+
+        if (cap)
+            sched_->cancel_op_reaping_locked(op);
 
         // Each claim's exchange set `cancelled`; after reset() has
         // quiesced any in-flight canceller, restore the flag to the
@@ -1072,9 +1111,7 @@ protected:
             }
             else if (new_fd >= 0)
             {
-                matched->accepted_fd  = new_fd;
-                matched->peer_storage = op->peer_storage;
-                matched->peer_len     = op->peer_len;
+                matched->accepted_fd = new_fd;
             }
             matched->cancelled.store(false, std::memory_order_release);
             sched_->post(matched);

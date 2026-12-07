@@ -40,6 +40,16 @@
 
 namespace boost::corosio {
 
+namespace detail {
+
+void BOOST_CAPY_CORO_ABI
+do_internal_work_resume(capy::frame_cb* p)
+{
+    (*static_cast<scheduler_op*>(p))();
+}
+
+} // namespace detail
+
 #if BOOST_COROSIO_HAS_EPOLL
 detail::scheduler&
 epoll_t::construct(capy::execution_context& ctx, unsigned concurrency_hint)
@@ -152,6 +162,27 @@ create_thread_pool(
 
 // Map the locking tier to the scheduler's threading facilities. one_thread is
 // set only for the lockless tiers, where a single run thread is guaranteed.
+//
+// IOCP optimization notes (for future maintainers):
+// - win_mutex wraps SRWLOCK (8 bytes, SRWLOCK_INIT, zero init/destroy syscalls)
+//   rather than CRITICAL_SECTION (40 bytes, where passing 0x80000000 to
+//   InitializeCriticalSectionAndSpinCount sets the low 24-bit spin count to 0).
+// - win_scheduler isolates read-only iocp_/timers_/wait_reactor_ (cache line 1)
+//   from hot atomic work counters outstanding_work_/pending_io_ (cache line 2,
+//   alignas(64)) and control flags dispatch_required_/stopped_ (cache line 3,
+//   alignas(64)). In isolated 4-round ABBA Release+LTO benchmarks, this
+//   eliminated cross-core false sharing on io_context/multithreaded/8
+//   (1,112,044 -> 1,264,673 ops/s, +13.73%) and io_context/concurrent/4
+//   (1,381,012 -> 1,413,079 ops/s, +2.32%).
+// - In locking_mode::unsafe (scheduler_locking == false), cross-thread post() is
+//   disallowed by contract, so win_scheduler::post(capy::work_item&&) pushes to
+//   a userspace capy::work_queue (fast_ops_) instead of issuing a
+//   PostQueuedCompletionStatus + GetQueuedCompletionStatus syscall pair per
+//   work item. When pending_io_ > 0, do_one_wait() polls GQCS(..., 0) every 64
+//   fast_ops_ items so reposting coroutines cannot starve completed kernel I/O.
+// - In locking_mode::safe, post() and stop() continue to route through
+//   PostQueuedCompletionStatus so multi-threaded wakeups and fault-injection
+//   tests (test/unit/fault/iocp_faults.cpp) preserve exact kernel semantics.
 detail::scheduler::threading_config
 make_threading_config(io_context_options const& opts)
 {

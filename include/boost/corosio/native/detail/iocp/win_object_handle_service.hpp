@@ -92,7 +92,7 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token token,
         std::error_code* ec)
@@ -110,7 +110,7 @@ public:
             // symmetric transfer on the caller's own executor.
             if (ec)
                 *ec = std::make_error_code(std::errc::operation_in_progress);
-            return cont.h;
+            return cont.release_handle();
         }
 
         std::uint64_t const gen   = (cur >> 2) + 1;
@@ -121,7 +121,7 @@ public:
         // The op may complete and the object be destroyed on another
         // thread before wait() returns; this pin outlives both.
         auto const pin = op_.object_ref_;
-        op_.cont       = &cont;
+        op_.cont       = std::move(cont);
         op_.ex         = ex;
         op_.ec_out     = ec;
         op_.bytes_out  = nullptr;
@@ -259,12 +259,12 @@ private:
                         iocp_make_err(op->dwError, /*accept_path=*/false);
             }
 
-            capy::continuation* cont = op->cont;
-            capy::executor_ref ex    = op->ex;
+            auto cont             = std::move(op->cont);
+            capy::executor_ref ex = op->ex;
 
             // Last touch of op_: from here a new wait() may reset it.
             self->set_idle();
-            dispatch_coro(ex, *cont).resume();
+            dispatch_coro(ex, std::move(cont)).resume();
         }
     };
 
@@ -366,12 +366,12 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token token,
         std::error_code* ec) override
     {
-        return internal_.wait(cont, ex, std::move(token), ec);
+        return internal_.wait(std::move(cont), ex, std::move(token), ec);
     }
 
     native_handle_type native_handle() const noexcept override

@@ -14,11 +14,17 @@
 
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/signal_set.hpp>
+#include <boost/corosio/detail/timer.hpp>
+#include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/task.hpp>
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <optional>
 #include <system_error>
+#include <thread>
 
 #if BOOST_COROSIO_POSIX
 
@@ -159,6 +165,94 @@ struct signal_pipe_faults
     }
 #endif
 
+    void testDrainSignalPipeRetriesOnEintr()
+    {
+        io_context ioc(one_backend);
+        signal_set ss(ioc);
+        BOOST_TEST(!ss.add(SIGUSR2));
+
+        std::error_code wait_ec;
+        int got_sig = 0;
+        bool done   = false;
+        auto waiter = [&]() -> capy::task<> {
+            auto [ec, sig] = co_await ss.wait();
+            wait_ec        = ec;
+            got_sig        = sig;
+            done           = true;
+        };
+        capy::run_async(ioc.get_executor())(waiter());
+        // Park the wait before raising the signal.
+        std::ignore = ioc.poll();
+
+        BOOST_TEST_EQ(std::raise(SIGUSR2), 0);
+
+        {
+            fault_scope f(sys::read, EINTR);
+            std::ignore = ioc.run_for(std::chrono::milliseconds(100));
+            BOOST_TEST(f.fired());
+        }
+
+        if (!done)
+        {
+            ss.cancel();
+            ioc.restart();
+            ioc.run();
+        }
+
+        BOOST_TEST(done);
+        BOOST_TEST(!wait_ec);
+        BOOST_TEST_EQ(got_sig, SIGUSR2);
+        BOOST_TEST(!ss.clear());
+    }
+
+    template<class Backend>
+    void testInterruptReactorRetriesOnEintr(Backend backend)
+    {
+        io_context ioc(backend, 2);
+        auto ex = ioc.get_executor();
+
+        std::atomic<bool> runner_started{false};
+        std::atomic<bool> handler_ran{false};
+
+        // Keep outstanding work alive so runner blocks in the reactor.
+        detail::timer t(ioc);
+        t.expires_after(std::chrono::seconds(30));
+        auto waiter = [&]() -> capy::task<> {
+            std::ignore = co_await t.wait();
+        };
+        capy::run_async(ex)(waiter());
+        std::ignore = ioc.poll();
+
+        std::thread runner([&] {
+            runner_started.store(true, std::memory_order_release);
+            ioc.run();
+        });
+
+        while (!runner_started.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        {
+            fault_scope f(sys::write, EINTR);
+            capy::run_async(ex)([](std::atomic<bool>* flag) -> capy::task<> {
+                flag->store(true, std::memory_order_release);
+                co_return;
+            }(&handler_ran));
+            BOOST_TEST(f.fired());
+        }
+
+        auto const deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!handler_ran.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        bool const woke = handler_ran.load(std::memory_order_acquire);
+        ioc.stop();
+        runner.join();
+        BOOST_TEST(woke);
+    }
+
     void run()
     {
         if (skip_under_valgrind())
@@ -169,6 +263,13 @@ struct signal_pipe_faults
 #if BOOST_COROSIO_HAS_URING
         testUringReaderSubmitFails();
         testUringReaderSqFull();
+#endif
+        testDrainSignalPipeRetriesOnEintr();
+#if BOOST_COROSIO_HAS_EPOLL
+        testInterruptReactorRetriesOnEintr(epoll);
+#endif
+#if BOOST_COROSIO_HAS_SELECT
+        testInterruptReactorRetriesOnEintr(select);
 #endif
     }
 };

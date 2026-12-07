@@ -20,7 +20,7 @@
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/capy/results.hpp>
 #include <boost/capy/task.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 #include <atomic>
 #include <concepts>
@@ -272,6 +272,11 @@ class engine_driver
                 if (wn < n && wec)
                 {
                     ec = wec;
+                    break;
+                }
+                if (k == 0 && !wec)
+                {
+                    ec = make_error_code(std::errc::no_buffer_space);
                     break;
                 }
                 if (wn < n && orphaned())

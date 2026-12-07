@@ -18,7 +18,7 @@
 #include <boost/corosio/detail/native_handle.hpp>
 #include <boost/corosio/detail/op_base.hpp>
 #include <boost/corosio/io/io_object.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/results.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/ex/execution_context.hpp>
@@ -88,7 +88,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> wait(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             std::stop_token token,
             std::error_code* ec) = 0;
@@ -129,9 +129,9 @@ public:
         win_object_handle& o_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return o_.get().wait(cont, ex, token_, &ec_);
+            return o_.get().wait(std::move(cont), ex, token_, &ec_);
         }
     };
 

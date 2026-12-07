@@ -23,15 +23,14 @@
 #include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/except.hpp>
-#include <boost/corosio/detail/ready_queue.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
 #include <boost/corosio/detail/timer_service.hpp>
 #include <boost/corosio/native/detail/uring/uring_op.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
 #include <boost/corosio/native/detail/posix/posix_signal_service.hpp>
+#include <boost/capy/ex/work.hpp>
 #include <boost/capy/ex/execution_context.hpp>
-#include <boost/capy/ex/abandon.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -137,7 +136,7 @@ public:
 
     void post(std::coroutine_handle<>) const override;
     void post(scheduler_op*) const override;
-    void post(capy::continuation&) const override;
+    void post(capy::work_item&&) const override;
 
     bool running_in_this_thread() const noexcept override;
     void stop() override;
@@ -245,6 +244,14 @@ public:
         return submit_op_;
     }
 
+    /// Mark a scheduler_op as an internal scheduler housekeeping op.
+    /// `do_one` executes internal ops without counting them as user
+    /// handler completions.
+    static void mark_internal(scheduler_op& op) noexcept
+    {
+        op.resume = &do_internal_work_resume;
+    }
+
     /// Increment the io_uring in-flight counter. Callers prep an SQE
     /// whose CQE must be reaped. Excluded: the wakeup-eventfd poll,
     /// which stays armed for the ring's lifetime.
@@ -328,6 +335,19 @@ public:
         @param op The operation to cancel.
     */
     void cancel_op_locked(uring_op* op) noexcept;
+
+    /** Cancel @p op by its user_data from inside a completion handler.
+
+        Never flushes: a flush that the kernel answers with `EBUSY`
+        reaps completions, and doing that from inside the pass already
+        reaping them would handle each one twice. A cancel that finds
+        the queue full is deferred to the next submission.
+
+        @pre `ring_mutex()` is held, as it is for every CQE handler.
+
+        @param op The operation to cancel.
+    */
+    void cancel_op_reaping_locked(uring_op* op) noexcept;
 
     /** Cancel each of @p ops the kernel may hold.
 
@@ -479,7 +499,7 @@ private:
     mutable mutex_type dispatch_mutex_{true};
     mutable mutex_type ring_mutex_{true};
     mutable event_type cond_{true};
-    mutable ready_queue completed_ops_;
+    mutable capy::work_queue completed_ops_;
     // outstanding_work_ and uring_inflight_ are both atomic
     // counters updated at high frequency on different paths:
     //   - outstanding_work_ : every work_started / work_finished call,
@@ -496,6 +516,7 @@ private:
     // each non-F_MORE, non-eventfd CQE. shutdown() waits for it to drain.
     alignas(64) mutable std::atomic<std::int64_t> uring_inflight_{0};
     std::atomic<bool> stopped_{false};
+    bool shutting_down_ = false; // guarded by ring_mutex_
     // True while a thread holds task_op_ and runs a ring pass.
     // Protected by dispatch_mutex_.
     mutable bool task_running_       = false;
@@ -523,6 +544,12 @@ private:
     /// Queue a cancel of @p op by user_data; return false if the SQ
     /// stays full. @pre ring_mutex_ is held.
     bool queue_cancel_locked(uring_op* op) noexcept;
+
+    /// Fill @p sqe with a cancel of @p target. @pre ring_mutex_ is held.
+    void prep_cancel_locked(io_uring_sqe* sqe, uring_op* target) noexcept;
+
+    /// Remember @p op for the next submission. @pre ring_mutex_ is held.
+    void defer_cancel_locked(uring_op* op) noexcept;
 
     /// Queue the deferred cancels; return false if one still cannot
     /// be. @pre ring_mutex_ is held.
@@ -614,7 +641,11 @@ private:
     // from the constructor so configure_threading() and configure_sqpoll()
     // can take effect before io_uring_queue_init_params chooses flags.
     mutable std::once_flag ring_init_once_;
-    mutable bool ring_inited_ = false;
+    mutable std::atomic<bool> ring_inited_{false};
+    // Guarded by ring_mutex_. True while run_task() is in Phase 2
+    // (io_uring_wait_cqe_timeout without ring_mutex_), preventing
+    // follower submit_sqes_op from advancing ring_.cq.khead concurrently.
+    bool waiting_cqe_ = false;
 
     std::size_t do_one(long timeout_us);
 
@@ -639,6 +670,8 @@ inline uring_scheduler::uring_scheduler(
     // sched_ cannot be set in the member initialiser — `this` is not
     // available there.
     submit_op_.sched_ = this;
+    mark_internal(submit_op_);
+    mark_internal(signal_drain_op_);
     completed_ops_.push(&task_op_);
 
     // Ring init is deferred so the options the io_context applies
@@ -657,7 +690,7 @@ inline uring_scheduler::~uring_scheduler()
         lock_type lock(dispatch_mutex_);
         destroy_queued(lock);
     }
-    if (ring_inited_)
+    if (ring_inited_.load(std::memory_order_acquire))
     {
         // Ring teardown can still run a doomed pipe write as task
         // work; absorb the SIGPIPE it would raise.
@@ -777,7 +810,7 @@ uring_scheduler::lazy_init_ring_unlocked() const
             make_err(-submit_rc), "io_uring_submit (wakeup)");
     }
 
-    ring_inited_ = true;
+    ring_inited_.store(true, std::memory_order_release);
 }
 
 inline void
@@ -792,9 +825,14 @@ uring_scheduler::shutdown()
     // answers every cancel, so once it is submitted the wait ends; a
     // ring that will not take it leaves nothing that could end a wait.
     // A signal or a full completion queue only delays either step.
-    if (ring_inited_)
+    if (ring_inited_.load(std::memory_order_acquire))
     {
         lock_type ring_lock(ring_mutex_);
+        shutting_down_ = true;
+
+        if (has_deferred_cancels_.load(std::memory_order_acquire))
+            queue_deferred_cancels();
+
         io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
         if (!sqe)
         {
@@ -803,7 +841,8 @@ uring_scheduler::shutdown()
         }
         if (sqe)
         {
-            ::io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ANY);
+            ::io_uring_prep_cancel64(
+                sqe, 0, IORING_ASYNC_CANCEL_ANY | IORING_ASYNC_CANCEL_ALL);
             ::io_uring_sqe_set_data(sqe, &cancel_sentinel_);
             inflight_inc();
         }
@@ -815,6 +854,11 @@ uring_scheduler::shutdown()
             int const rc = ::io_uring_wait_cqe_timeout(&ring_, &cqe, nullptr);
             if (rc == -EINTR || rc == -EAGAIN || rc == -ETIME)
                 continue;
+            if (rc == -EBUSY)
+            {
+                process_completions();
+                continue;
+            }
             if (rc != 0)
                 break;
             process_completions();
@@ -838,24 +882,16 @@ uring_scheduler::shutdown()
 inline void
 uring_scheduler::destroy_queued(lock_type& lock) noexcept
 {
-    while (auto e = completed_ops_.pop())
+    while (auto item = completed_ops_.pop())
     {
-        if (ready_is_continuation(e))
+        if (item.target() == &task_op_)
         {
-            lock.unlock();
-            if (auto* c = ready_as_cont(e); c->h)
-                capy::abandon(*c);
-            lock.lock();
+            std::ignore = item.release();
+            continue;
         }
-        else
-        {
-            auto* op = ready_as_op(e);
-            if (op == &task_op_)
-                continue;
-            lock.unlock();
-            op->destroy();
-            lock.lock();
-        }
+        lock.unlock();
+        item.reset();
+        lock.lock();
     }
 }
 
@@ -873,7 +909,7 @@ uring_scheduler::stop()
     // forever in submit_and_wait_timeout (no further CQE will
     // arrive after stop()). With multishot poll on wakeup_eventfd_,
     // this write reliably produces a CQE.
-    if (ring_inited_)
+    if (ring_inited_.load(std::memory_order_acquire))
     {
         std::uint64_t v         = 1;
         [[maybe_unused]] auto r = ::write(wakeup_eventfd_, &v, sizeof(v));
@@ -910,7 +946,7 @@ uring_scheduler::interrupt_reactor() const noexcept
 {
     // Skip if the ring hasn't been initialised yet — there's no leader
     // to wake and no eventfd to write.
-    if (!ring_inited_)
+    if (!ring_inited_.load(std::memory_order_acquire))
         return;
 
     // Only the unsafe tier forbids cross-thread post(); there the caller
@@ -1052,13 +1088,13 @@ uring_scheduler::post(scheduler_op* op) const
 }
 
 inline void
-uring_scheduler::post(capy::continuation& c) const
+uring_scheduler::post(capy::work_item&& w) const
 {
     lazy_init_ring();
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
     {
         lock_type lock(dispatch_mutex_);
-        completed_ops_.push(c);
+        completed_ops_.push(std::move(w));
         wake_one_locked();
     }
 }
@@ -1268,10 +1304,11 @@ uring_scheduler::do_one(long timeout_us)
         if (stopped_.load(std::memory_order_acquire))
             return 0;
 
-        auto const e = completed_ops_.pop();
+        auto item = completed_ops_.pop();
 
-        if (e && !ready_is_continuation(e) && ready_as_op(e) == &task_op_)
+        if (item.target() == &task_op_)
         {
+            std::ignore             = item.release();
             bool const more_handlers = !completed_ops_.empty();
 
             if (!more_handlers &&
@@ -1310,8 +1347,9 @@ uring_scheduler::do_one(long timeout_us)
             completed_ops_.push(&task_op_);
 
             // A bounded call blocks at most once, then finishes as a poll
-            // does.
-            if (timeout_us > 0)
+            // does. When more_handlers was true, run_task only polled
+            // (passed 0), so preserve timeout_us for the real wait.
+            if (!more_handlers && timeout_us > 0)
                 timeout_us = 0;
             // A poll ends once a pass reaps nothing; a peer waiting
             // meanwhile is woken to take the sentinel.
@@ -1323,7 +1361,30 @@ uring_scheduler::do_one(long timeout_us)
             continue;
         }
 
-        if (e)
+        if (item && item.target()->resume == &do_internal_work_resume)
+        {
+            // Hand off any remaining queued work to a follower so we
+            // dispatch in parallel.
+            if (!completed_ops_.empty())
+                cond_.notify_one();
+            lock.unlock();
+            {
+                struct finish_on_exit
+                {
+                    uring_scheduler* self;
+                    ~finish_on_exit()
+                    {
+                        self->work_finished();
+                    }
+                } on_exit{this};
+                auto* op = static_cast<scheduler_op*>(item.release());
+                (*op)();
+            }
+            lock.lock();
+            continue;
+        }
+
+        if (item)
         {
             // Hand off any remaining queued work to a follower so we
             // dispatch in parallel.
@@ -1341,10 +1402,7 @@ uring_scheduler::do_one(long timeout_us)
                     self->work_finished();
                 }
             } on_exit{this};
-            if (ready_is_continuation(e))
-                ready_as_cont(e)->h.resume();
-            else
-                (*ready_as_op(e))();
+            item.resume();
             return 1;
         }
 
@@ -1415,6 +1473,8 @@ uring_scheduler::run_task(long timeout_us)
                                .count();
             if (timeout_us > 0 && timeout_us < delta_ns / 1000)
                 delta_ns = static_cast<decltype(delta_ns)>(timeout_us) * 1000;
+            else if (timeout_us < 0 && delta_ns > 1'000'000'000)
+                delta_ns = 1'000'000'000;
             ts.tv_sec  = delta_ns / 1'000'000'000;
             ts.tv_nsec = delta_ns % 1'000'000'000;
             ts_ptr     = &ts;
@@ -1454,6 +1514,9 @@ uring_scheduler::run_task(long timeout_us)
             if (has_deferred_cancels_.load(std::memory_order_acquire))
                 queue_deferred_cancels();
             ::io_uring_submit(&ring_);
+            if (stopped_.load(std::memory_order_acquire))
+                return;
+            waiting_cqe_ = true;
         }
 
         // Phase 2 — wait for at least one CQE without holding the
@@ -1470,6 +1533,7 @@ uring_scheduler::run_task(long timeout_us)
         bool const transient = rc == -ETIME || rc == -EINTR || rc == -EBUSY;
         {
             lock_type ring_lock(ring_mutex_);
+            waiting_cqe_ = false;
             if (rc == 0 || transient)
                 process_completions();
         }
@@ -1492,9 +1556,11 @@ uring_scheduler::process_completions()
 
     // Collect completed I/O ops locally; splice into completed_ops_
     // after the loop so do_one dispatches them one at a time.
-    ready_queue local_ops;
+    capy::work_queue local_ops;
 
     std::int64_t inflight_dec = 0;
+    bool rearm_wakeup         = false;
+    bool rearm_signal         = false;
     io_uring_for_each_cqe(&ring_, head, cqe)
     {
         void* ud = io_uring_cqe_get_data(cqe);
@@ -1503,15 +1569,17 @@ uring_scheduler::process_completions()
             // Wakeup eventfd CQE: drain the eventfd byte. Not counted
             // by uring_inflight_; we never incremented for the
             // wakeup multishot SQE (its progress doesn't depend on
-            // userspace getevents).
-            drain_wakeup_eventfd();
-            // If multishot terminated (kernel dropped under memory
-            // pressure or similar), re-arm. Each CQE except the last
-            // sets IORING_CQE_F_MORE.
-            // Best-effort: nothing here has a caller to report to, and
-            // prep_multishot_poll already flushed once to make room.
-            if ((cqe->flags & IORING_CQE_F_MORE) == 0)
-                std::ignore = prep_multishot_poll(wakeup_eventfd_, nullptr);
+            // userspace getevents). During shutdown or on cancel, do
+            // not re-arm.
+            if (!shutting_down_ && cqe->res != -ECANCELED)
+            {
+                drain_wakeup_eventfd();
+                // If multishot terminated (kernel dropped under memory
+                // pressure or similar), defer re-arm until after
+                // io_uring_cq_advance.
+                if ((cqe->flags & IORING_CQE_F_MORE) == 0)
+                    rearm_wakeup = true;
+            }
         }
         else if (ud == &cancel_sentinel_)
         {
@@ -1522,22 +1590,26 @@ uring_scheduler::process_completions()
         }
         else if (ud == &signal_pipe_sentinel_)
         {
-            // Signal self-pipe readiness. Re-arm the multishot poll if it
-            // terminated (F_MORE cleared), then enqueue signal_drain_op_ to
-            // drain + deliver in dispatch context. Not counted in
-            // uring_inflight_ (like the wakeup eventfd poll): it stays
-            // armed for the ring's lifetime.
-            if ((cqe->flags & IORING_CQE_F_MORE) == 0)
-                std::ignore = prep_multishot_poll(
-                    signal_pipe_read_fd_, &signal_pipe_sentinel_);
-            bool expected = false;
-            if (signal_drain_op_.queued_.compare_exchange_strong(
-                    expected, true, std::memory_order_acq_rel,
-                    std::memory_order_relaxed))
+            // Signal self-pipe readiness. Defer multishot poll re-arm
+            // until after io_uring_cq_advance if it terminated (F_MORE
+            // cleared), then enqueue signal_drain_op_ to drain + deliver
+            // in dispatch context. Not counted in uring_inflight_ (like
+            // the wakeup eventfd poll): it stays armed for the ring's
+            // lifetime. During shutdown or on cancel, do not re-arm or
+            // enqueue drain work.
+            if (!shutting_down_ && cqe->res != -ECANCELED)
             {
-                // Balance the work_finished() do_one runs after dispatching.
-                work_started();
-                local_ops.push(&signal_drain_op_);
+                if ((cqe->flags & IORING_CQE_F_MORE) == 0)
+                    rearm_signal = true;
+                bool expected = false;
+                if (signal_drain_op_.queued_.compare_exchange_strong(
+                        expected, true, std::memory_order_acq_rel,
+                        std::memory_order_relaxed))
+                {
+                    // Balance the work_finished() do_one runs after dispatching.
+                    work_started();
+                    local_ops.push(&signal_drain_op_);
+                }
             }
         }
         else
@@ -1560,6 +1632,24 @@ uring_scheduler::process_completions()
 
     if (consumed)
         io_uring_cq_advance(&ring_, consumed);
+
+    if (rearm_wakeup && !shutting_down_)
+    {
+        if (!prep_multishot_poll(wakeup_eventfd_, nullptr))
+        {
+            submit_issued();
+            std::ignore = prep_multishot_poll(wakeup_eventfd_, nullptr);
+        }
+    }
+    if (rearm_signal && !shutting_down_)
+    {
+        if (!prep_multishot_poll(signal_pipe_read_fd_, &signal_pipe_sentinel_))
+        {
+            submit_issued();
+            std::ignore = prep_multishot_poll(
+                signal_pipe_read_fd_, &signal_pipe_sentinel_);
+        }
+    }
 
     // Caller holds ring_mutex_. Take dispatch_mutex_ briefly to
     // splice locally-collected ops onto the global queue (lock order
@@ -1590,7 +1680,8 @@ uring_scheduler::submit_sqes_op::do_handler(
     uring_scheduler::lock_type ring_lock(sched->ring_mutex_);
     sched->submit_op_posted_.store(false, std::memory_order_relaxed);
     ::io_uring_submit_and_get_events(&sched->ring_);
-    sched->process_completions();
+    if (!sched->waiting_cqe_)
+        sched->process_completions();
 }
 
 inline void
@@ -1619,10 +1710,24 @@ uring_scheduler::queue_cancel_locked(uring_op* target) noexcept
     if (!sqe)
         return false;
 
+    prep_cancel_locked(sqe, target);
+    return true;
+}
+
+inline void
+uring_scheduler::prep_cancel_locked(
+    io_uring_sqe* sqe, uring_op* target) noexcept
+{
     io_uring_prep_cancel(sqe, target, 0);
     io_uring_sqe_set_data(sqe, &cancel_sentinel_);
     inflight_inc();
-    return true;
+}
+
+inline void
+uring_scheduler::defer_cancel_locked(uring_op* op) noexcept
+{
+    deferred_cancels_.push_back(op);
+    has_deferred_cancels_.store(true, std::memory_order_release);
 }
 
 inline void
@@ -1632,8 +1737,18 @@ uring_scheduler::cancel_op_locked(uring_op* op) noexcept
         return;
     if (queue_cancel_locked(op))
         return;
-    deferred_cancels_.push_back(op);
-    has_deferred_cancels_.store(true, std::memory_order_release);
+    defer_cancel_locked(op);
+}
+
+inline void
+uring_scheduler::cancel_op_reaping_locked(uring_op* op) noexcept
+{
+    if (!op->sqe_set.load(std::memory_order_acquire))
+        return;
+    if (auto* sqe = io_uring_get_sqe(&ring_))
+        prep_cancel_locked(sqe, op);
+    else
+        defer_cancel_locked(op);
 }
 
 inline void
@@ -1710,13 +1825,22 @@ uring_scheduler::submit_issued() noexcept
 inline bool
 uring_scheduler::queue_deferred_cancels() noexcept
 {
+    // A flush the kernel answers with EBUSY reaps completions, and a
+    // handler there can defer another cancel; it lands in the member,
+    // not in the batch being walked.
+    std::vector<uring_op*> batch;
+    batch.swap(deferred_cancels_);
     std::size_t kept = 0;
-    for (auto* op : deferred_cancels_)
+    for (auto* op : batch)
         if (!queue_cancel_locked(op))
-            deferred_cancels_[kept++] = op;
-    deferred_cancels_.resize(kept);
-    has_deferred_cancels_.store(kept != 0, std::memory_order_release);
-    return kept == 0;
+            batch[kept++] = op;
+    batch.resize(kept);
+    batch.insert(
+        batch.end(), deferred_cancels_.begin(), deferred_cancels_.end());
+    deferred_cancels_.swap(batch);
+    bool const empty = deferred_cancels_.empty();
+    has_deferred_cancels_.store(!empty, std::memory_order_release);
+    return empty;
 }
 
 inline ::io_uring_sqe*
@@ -1746,7 +1870,7 @@ uring_scheduler::neutralize_pending_locked(int fd) noexcept
     unsigned const from =
         sqpoll ? sq.sqe_head : __atomic_load_n(sq.khead, __ATOMIC_ACQUIRE);
 
-    ready_queue local_ops;
+    capy::work_queue local_ops;
     for (unsigned i = from; i != sq.sqe_tail; ++i)
     {
         auto* sqe = &sq.sqes[i & sq.ring_mask];

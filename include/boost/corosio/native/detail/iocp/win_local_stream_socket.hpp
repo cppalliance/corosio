@@ -18,13 +18,15 @@
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
 #include <boost/corosio/wait_type.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 
 #include <coroutine>
+#include <mutex>
 
 #include <mswsock.h>
 
@@ -54,9 +56,6 @@ struct local_stream_connect_op : overlapped_op
 struct local_stream_read_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
-    DWORD flags        = 0;
     win_local_stream_socket& internal;
 
     static void do_complete(
@@ -73,8 +72,6 @@ struct local_stream_read_op : overlapped_op
 struct local_stream_write_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
     win_local_stream_socket& internal;
 
     static void do_complete(
@@ -90,8 +87,6 @@ struct local_stream_write_op : overlapped_op
 /** Readiness-wait operation state for local stream sockets. */
 struct local_stream_wait_op : overlapped_op
 {
-    WSABUF wsabuf{};
-    DWORD flags = 0;
     wait_type w = wait_type::read;
     win_local_stream_socket& internal;
 
@@ -129,7 +124,9 @@ class win_local_stream_socket final
     local_stream_read_op rd_;
     local_stream_write_op wr_;
     local_stream_wait_op wt_;
-    SOCKET socket_ = INVALID_SOCKET;
+    mutable win_mutex socket_mutex_;
+    std::atomic<SOCKET> socket_{INVALID_SOCKET};
+    bool bound_    = false;
     corosio::local_endpoint local_endpoint_;
     corosio::local_endpoint remote_endpoint_;
 
@@ -152,14 +149,14 @@ public:
     void reuse() noexcept;
 
     std::coroutine_handle<> connect(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         corosio::local_endpoint ep,
         std::stop_token token,
         std::error_code* ec) override;
 
     std::coroutine_handle<> read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         buffer_param buf,
         std::stop_token token,
@@ -167,7 +164,7 @@ public:
         std::size_t* bytes) override;
 
     std::coroutine_handle<> write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         buffer_param buf,
         std::stop_token token,
@@ -175,7 +172,7 @@ public:
         std::size_t* bytes) override;
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         wait_type w,
         std::stop_token token,

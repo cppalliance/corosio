@@ -947,6 +947,149 @@ struct local_datagram_socket_test
         BOOST_TEST(!wec);
     }
 
+    void testZeroByteDatagram()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        // Unconnected: 0-byte send_to is transmitted, and 0-byte recv_from
+        // dequeues the datagram and captures the sender's endpoint.
+        {
+            test::temp_socket_dir p1, p2;
+            auto ep1      = test::must(make_local_endpoint(p1.path()));
+            auto ep2      = test::must(make_local_endpoint(p2.path()));
+            auto sentinel = test::must(make_local_endpoint("/tmp/corosio_sentinel"));
+
+            local_datagram_socket sender(ioc), receiver(ioc);
+            BOOST_TEST(!sender.open());
+            BOOST_TEST(!receiver.open());
+            BOOST_TEST(!sender.bind(ep1));
+            BOOST_TEST(!receiver.bind(ep2));
+
+            std::error_code s1_ec, s2_ec, r1_ec, r2_ec, r3_ec, r4_ec;
+            std::size_t s1_n = 99, s2_n = 99, r1_n = 99, r2_n = 99, r3_n = 99,
+                        r4_n = 99;
+            local_endpoint r1_src = sentinel;
+            local_endpoint r2_src = sentinel;
+            local_endpoint r3_src = sentinel;
+            local_endpoint r4_src = sentinel;
+            char buf1[8]          = {};
+            char buf2[8]          = {};
+
+            auto task = [&]() -> capy::task<> {
+                auto [e1, n1] =
+                    co_await sender.send_to(capy::const_buffer(nullptr, 0), ep2);
+                s1_ec = e1;
+                s1_n  = n1;
+                auto [e2, n2] =
+                    co_await sender.send_to(capy::const_buffer("ok", 2), ep2);
+                s2_ec = e2;
+                s2_n  = n2;
+
+                auto [re1, rn1] = co_await receiver.recv_from(
+                    capy::mutable_buffer(buf1, sizeof(buf1)), r1_src);
+                r1_ec = re1;
+                r1_n  = rn1;
+                if (re1 || rn1 != 0)
+                    co_return;
+                auto [re2, rn2] = co_await receiver.recv_from(
+                    capy::mutable_buffer(buf1, sizeof(buf1)), r2_src);
+                r2_ec = re2;
+                r2_n  = rn2;
+
+                std::ignore =
+                    co_await sender.send_to(capy::const_buffer(nullptr, 0), ep2);
+                std::ignore =
+                    co_await sender.send_to(capy::const_buffer("hi", 2), ep2);
+
+                auto [re3, rn3] = co_await receiver.recv_from(
+                    capy::mutable_buffer(nullptr, 0), r3_src);
+                r3_ec = re3;
+                r3_n  = rn3;
+                auto [re4, rn4] = co_await receiver.recv_from(
+                    capy::mutable_buffer(buf2, sizeof(buf2)), r4_src);
+                r4_ec = re4;
+                r4_n  = rn4;
+            };
+
+            capy::run_async(ex)(task());
+            ioc.run();
+            ioc.restart();
+
+            BOOST_TEST(!s1_ec);
+            BOOST_TEST_EQ(s1_n, 0u);
+            BOOST_TEST(!s2_ec);
+            BOOST_TEST_EQ(s2_n, 2u);
+            BOOST_TEST(!r1_ec);
+            BOOST_TEST_EQ(r1_n, 0u);
+            BOOST_TEST_EQ(r1_src, ep1);
+            BOOST_TEST(!r2_ec);
+            BOOST_TEST_EQ(r2_n, 2u);
+            BOOST_TEST_EQ(r2_src, ep1);
+            BOOST_TEST(std::memcmp(buf1, "ok", 2) == 0);
+            BOOST_TEST(!r3_ec);
+            BOOST_TEST_EQ(r3_n, 0u);
+            BOOST_TEST_EQ(r3_src, ep1);
+            BOOST_TEST(!r4_ec);
+            BOOST_TEST_EQ(r4_n, 2u);
+            BOOST_TEST_EQ(r4_src, ep1);
+            BOOST_TEST(std::memcmp(buf2, "hi", 2) == 0);
+        }
+
+        // Connected: 0-byte send is transmitted, and 0-byte recv dequeues it.
+        {
+            local_datagram_socket s1(ioc), s2(ioc);
+            if (auto ec = connect_pair(s1, s2))
+                throw std::system_error(ec, "connect_pair");
+
+            std::error_code r1_ec, r2_ec, r3_ec, r4_ec;
+            std::size_t r1_n = 99, r2_n = 99, r3_n = 99, r4_n = 99;
+            char buf1[8] = {};
+            char buf2[8] = {};
+
+            auto task = [&]() -> capy::task<> {
+                std::ignore = co_await s1.send(capy::const_buffer(nullptr, 0));
+                std::ignore = co_await s1.send(capy::const_buffer("ab", 2));
+
+                auto [e1, n1] =
+                    co_await s2.recv(capy::mutable_buffer(buf1, sizeof(buf1)));
+                r1_ec = e1;
+                r1_n  = n1;
+                if (e1 || n1 != 0)
+                    co_return;
+                auto [e2, n2] =
+                    co_await s2.recv(capy::mutable_buffer(buf1, sizeof(buf1)));
+                r2_ec = e2;
+                r2_n  = n2;
+
+                std::ignore = co_await s1.send(capy::const_buffer(nullptr, 0));
+                std::ignore = co_await s1.send(capy::const_buffer("cd", 2));
+
+                auto [e3, n3] = co_await s2.recv(capy::mutable_buffer(nullptr, 0));
+                r3_ec         = e3;
+                r3_n          = n3;
+                auto [e4, n4] =
+                    co_await s2.recv(capy::mutable_buffer(buf2, sizeof(buf2)));
+                r4_ec = e4;
+                r4_n  = n4;
+            };
+
+            capy::run_async(ex)(task());
+            ioc.run();
+
+            BOOST_TEST(!r1_ec);
+            BOOST_TEST_EQ(r1_n, 0u);
+            BOOST_TEST(!r2_ec);
+            BOOST_TEST_EQ(r2_n, 2u);
+            BOOST_TEST(std::memcmp(buf1, "ab", 2) == 0);
+            BOOST_TEST(!r3_ec);
+            BOOST_TEST_EQ(r3_n, 0u);
+            BOOST_TEST(!r4_ec);
+            BOOST_TEST_EQ(r4_n, 2u);
+            BOOST_TEST(std::memcmp(buf2, "cd", 2) == 0);
+        }
+    }
+
     void testAssignOnOpenIsAlreadyOpen()
     {
         io_context ioc(Backend);
@@ -992,6 +1135,7 @@ struct local_datagram_socket_test
         testSendRecvConnected();
         testExplicitBind();
         testSendToRecvFrom();
+        testZeroByteDatagram();
         testBindFailure();
         testDatagramBoundary();
         testRecvPeek();

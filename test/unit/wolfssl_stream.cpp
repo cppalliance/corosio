@@ -206,6 +206,7 @@ struct wolfssl_stream_test
         // when absent, an IP-literal hostname fails closed.
         test::testHostnameIpLiteral(
             make_stream, wolfssl_supports_ip_alt_name());
+        test::testHostnameEmbeddedNul(make_stream);
         test::testAlpnAccessorEmpty(make_stream);
         // Whether the linked WolfSSL can honor a verify callback on success
         // (WOLFSSL_ALWAYS_VERIFY_CB) is a build-time property, queried here

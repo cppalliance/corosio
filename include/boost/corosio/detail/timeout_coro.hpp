@@ -53,6 +53,7 @@ struct timeout_coro
     struct promise_type : capy::context_awaitable_promise_base<promise_type>
     {
         io_context::executor_type owned_ex_;
+        capy::chain_state chain_;
         capy::await_context env_storage_;
 
         /** Store an owned copy of the environment.
@@ -71,8 +72,10 @@ struct timeout_coro
             std::stop_token token,
             std::pmr::memory_resource* alloc)
         {
-            owned_ex_    = ex;
-            env_storage_ = {owned_ex_, std::move(token), alloc};
+            owned_ex_ = ex;
+            chain_.bind_root(
+                std::coroutine_handle<promise_type>::from_promise(*this));
+            env_storage_ = {owned_ex_, std::move(token), alloc, &chain_};
             set_environment(&env_storage_);
         }
 

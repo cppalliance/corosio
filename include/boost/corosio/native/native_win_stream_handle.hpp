@@ -73,10 +73,11 @@ class native_win_stream_handle : public win_stream_handle
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().read_some(
-                cont, ex, buffers_, this->token_, &this->ec_, &this->bytes_);
+                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                &this->bytes_);
         }
     };
 
@@ -96,10 +97,11 @@ class native_win_stream_handle : public win_stream_handle
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return self_.get_impl().write_some(
-                cont, ex, buffers_, this->token_, &this->ec_, &this->bytes_);
+                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                &this->bytes_);
         }
     };
 

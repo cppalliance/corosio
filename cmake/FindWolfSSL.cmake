@@ -28,9 +28,10 @@ find_package_handle_standard_args(WolfSSL
         WolfSSL_LIBRARY
 )
 
-if(WolfSSL_FOUND)
+if(WolfSSL_FOUND AND NOT TARGET WolfSSL::WolfSSL)
     add_library(WolfSSL::WolfSSL UNKNOWN IMPORTED)
     set_target_properties(WolfSSL::WolfSSL PROPERTIES
+        IMPORTED_GLOBAL TRUE
         IMPORTED_LOCATION ${WolfSSL_LIBRARY}
         INTERFACE_INCLUDE_DIRECTORIES ${WolfSSL_INCLUDE_DIR})
 endif()

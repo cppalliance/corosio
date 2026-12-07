@@ -29,7 +29,7 @@
 #include <boost/corosio/native/detail/posix/large_file.hpp>
 #include <boost/corosio/native/detail/posix/posix_fd_gate.hpp>
 #include <boost/corosio/native/detail/validate_fd.hpp>
-#include <boost/capy/ex/abandon.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/error.hpp>
 #include <boost/capy/buffers.hpp>
@@ -165,7 +165,7 @@ public:
 
     std::coroutine_handle<> read_some_at(
         std::uint64_t offset,
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token,
@@ -174,7 +174,7 @@ public:
 
     std::coroutine_handle<> write_some_at(
         std::uint64_t offset,
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token,
@@ -271,6 +271,8 @@ posix_random_access_file::open_file(
     if ((mode & file_base::sync_all_on_write) != file_base::flags(0))
         oflags |= O_SYNC;
     // Note: no O_APPEND for random access files
+
+    oflags |= O_CLOEXEC;
 
     int fd = ::open(path.c_str(), oflags | large_file_open_flag, 0666);
     if (fd < 0)
@@ -370,7 +372,7 @@ posix_random_access_file::raf_op::operator()()
     // keepalive drops after the push so a final release never runs
     // under ops_mutex_.
     auto keep = std::move(object_ref_);
-    auto* c   = cont;
+    auto c    = std::move(cont);
     auto exec = ex;
     auto& svc = file_->svc_;
     {
@@ -380,7 +382,7 @@ posix_random_access_file::raf_op::operator()()
     }
     keep.reset();
     release_work(svc);
-    dispatch_coro(exec, *c).resume();
+    dispatch_coro(exec, std::move(c)).resume();
 }
 
 // -- raf_op shutdown cleanup --
@@ -399,12 +401,11 @@ posix_random_access_file::raf_op::destroy()
     stop_cb.reset();
     auto keep = std::move(object_ref_);
     auto& svc = file_->svc_;
-    auto* c   = std::exchange(cont, nullptr);
+    auto c    = std::move(cont);
     recycle();
     // The frame may own the file, so it goes while the keepalive
     // still holds the implementation the op was recycled into.
-    if (c && c->h)
-        capy::abandon(*c);
+    c.reset();
     keep.reset();
     release_work(svc);
 }

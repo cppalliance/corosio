@@ -212,13 +212,13 @@ public:
     }
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token token,
         std::error_code* ec) override
     {
-        return do_wait(cont, ex, w, token, ec);
+        return do_wait(std::move(cont), ex, w, token, ec);
     }
 
     /** Wait for readiness on the listen socket.
@@ -233,7 +233,7 @@ public:
         listening socket.
     */
     std::coroutine_handle<> do_wait(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         wait_type,
         std::stop_token const&,
@@ -391,7 +391,7 @@ reactor_acceptor<
     Endpoint>::do_bind(Endpoint const& ep)
 {
     sockaddr_storage storage{};
-    socklen_t addrlen = to_sockaddr(ep, storage);
+    socklen_t addrlen = to_sockaddr(ep, socket_family(fd_), storage);
     if (::bind(fd_, reinterpret_cast<sockaddr*>(&storage), addrlen) < 0)
         return make_err(errno);
 
@@ -456,12 +456,32 @@ reactor_acceptor<
     ImplBase,
     Endpoint>::
     do_wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         wait_type w,
         std::stop_token const& token,
         std::error_code* ec)
 {
+    if (this->fd_ < 0)
+    {
+        auto& op = (w == wait_type::write) ? wait_wr_
+                 : (w == wait_type::read)  ? wait_rd_
+                                           : wait_er_;
+        op.reset();
+        op.wait_event = (w == wait_type::write) ? reactor_event_write
+                      : (w == wait_type::read)  ? reactor_event_read
+                                                : reactor_event_error;
+        op.cont        = std::move(cont);
+        op.ex          = ex;
+        op.ec_out      = ec;
+        op.fd          = this->fd_;
+        op.start(token, static_cast<Derived*>(this));
+        op.object_ref_ = detail::object_ref(this);
+        op.complete(EBADF, 0);
+        svc_.post(&op);
+        return std::noop_coroutine();
+    }
+
     // Writability carries no meaning for a listening socket; some
     // backends could only lie about it and others could never report
     // it, so the wait fails the same way everywhere instead.
@@ -470,7 +490,7 @@ reactor_acceptor<
         auto& op = wait_wr_;
         op.reset();
         op.wait_event = reactor_event_write;
-        op.cont       = &cont;
+        op.cont       = std::move(cont);
         op.ex         = ex;
         op.ec_out     = ec;
         op.fd         = this->fd_;
@@ -501,7 +521,7 @@ reactor_acceptor<
     auto& op = *op_ptr;
     op.reset();
     op.wait_event = event;
-    op.cont       = &cont;
+    op.cont       = std::move(cont);
     op.ex         = ex;
     op.ec_out     = ec;
     op.fd         = this->fd_;

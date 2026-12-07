@@ -21,13 +21,16 @@
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/wait_type.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 
+#include <atomic>
 #include <coroutine>
+#include <mutex>
 
 #include <mswsock.h>
 
@@ -52,13 +55,10 @@ struct connect_op : overlapped_op
     explicit connect_op(win_tcp_socket& internal_) noexcept;
 };
 
-/** Read operation state with buffer descriptors. */
+/** Read operation state. */
 struct read_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
-    DWORD flags        = 0;
     win_tcp_socket& internal;
 
     static void do_complete(
@@ -71,12 +71,10 @@ struct read_op : overlapped_op
     explicit read_op(win_tcp_socket& internal_) noexcept;
 };
 
-/** Write operation state with buffer descriptors. */
+/** Write operation state. */
 struct write_op : overlapped_op
 {
     static constexpr std::size_t max_buffers = 16;
-    WSABUF wsabufs[max_buffers];
-    DWORD wsabuf_count = 0;
     win_tcp_socket& internal;
 
     static void do_complete(
@@ -100,8 +98,6 @@ struct write_op : overlapped_op
 */
 struct wait_op : overlapped_op
 {
-    WSABUF wsabuf{};
-    DWORD flags = 0;
     wait_type w = wait_type::read;
     win_tcp_socket& internal;
 
@@ -142,8 +138,10 @@ class win_tcp_socket final
     read_op rd_;
     write_op wr_;
     wait_op wt_;
-    SOCKET socket_ = INVALID_SOCKET;
+    mutable win_mutex socket_mutex_;
+    std::atomic<SOCKET> socket_{INVALID_SOCKET};
     int family_    = AF_UNSPEC;
+    bool bound_    = false;
     endpoint local_endpoint_;
     endpoint remote_endpoint_;
 
@@ -169,14 +167,14 @@ public:
     void reuse() noexcept;
 
     std::coroutine_handle<> connect(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         endpoint ep,
         std::stop_token token,
         std::error_code* ec) override;
 
     std::coroutine_handle<> read_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         buffer_param buf,
         std::stop_token token,
@@ -184,7 +182,7 @@ public:
         std::size_t* bytes) override;
 
     std::coroutine_handle<> write_some(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         buffer_param buf,
         std::stop_token token,
@@ -192,7 +190,7 @@ public:
         std::size_t* bytes) override;
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         wait_type w,
         std::stop_token token,
@@ -225,7 +223,7 @@ public:
     void cancel() noexcept override;
 
     /// Used by the acceptor's `accept_op` to finish setting up the peer.
-    void set_socket(SOCKET s) noexcept;
+    void set_socket(SOCKET s, int family = AF_UNSPEC) noexcept;
     void set_endpoints(endpoint local, endpoint remote) noexcept;
 
     void close_socket() noexcept;

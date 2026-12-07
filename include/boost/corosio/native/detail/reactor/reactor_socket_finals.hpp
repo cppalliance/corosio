@@ -225,7 +225,7 @@ public:
     }
 
     std::coroutine_handle<> accept(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         std::stop_token,
         std::error_code*,

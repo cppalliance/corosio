@@ -43,6 +43,11 @@ tls_method_compat() noexcept
 inline bool
 apply_hostname_verification(SSL* ssl, std::string const& hostname)
 {
+    // Reject embedded NUL bytes before handing hostname to NUL-terminated
+    // OpenSSL C-string APIs so length-aware checks and verification agree.
+    if (hostname.find('\0') != std::string::npos)
+        return false;
+
     // SSL_clear retains a previously applied name; an empty hostname
     // must clear SNI and the verify-param host or a reset stream
     // would leak the old peer's name into the next handshake
@@ -152,7 +157,13 @@ openssl_category() noexcept
 
 namespace detail {
 
-static int sni_ctx_data_index = -1;
+static int
+sni_ctx_data_index() noexcept
+{
+    static int const idx =
+        SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    return idx;
+}
 
 static int
 password_callback(char* buf, int size, int rwflag, void* userdata)
@@ -191,7 +202,7 @@ verify_callback_trampoline(int preverified, X509_STORE_CTX* store_ctx)
         return preverified; // LCOV_EXCL_LINE ex-data set before verify runs
 
     auto* cd = static_cast<tls_context_data const*>(
-        SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sni_ctx_data_index));
+        SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sni_ctx_data_index()));
     if (!cd)                // LCOV_EXCL_LINE set at context build
         return preverified; // LCOV_EXCL_LINE set at context build
 
@@ -289,7 +300,7 @@ sni_callback(SSL* ssl, int* /* alert */, void* /* arg */)
 
     SSL_CTX* ctx = SSL_get_SSL_CTX(ssl);
     auto* cd     = static_cast<tls_context_data const*>(
-        SSL_CTX_get_ex_data(ctx, sni_ctx_data_index));
+        SSL_CTX_get_ex_data(ctx, sni_ctx_data_index()));
 
     if (cd && cd->servername_callback)
     {
@@ -330,12 +341,8 @@ public:
         if (!ctx_)
             return;
 
-        if (sni_ctx_data_index < 0)
-            sni_ctx_data_index =
-                SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
-
         SSL_CTX_set_ex_data(
-            ctx_, sni_ctx_data_index, const_cast<tls_context_data*>(&cd));
+            ctx_, sni_ctx_data_index(), const_cast<tls_context_data*>(&cd));
 
         if (cd.servername_callback)
             SSL_CTX_set_tlsext_servername_callback(ctx_, sni_callback);
@@ -411,10 +418,12 @@ public:
                             p12, cd.pkcs12_password.c_str(), &pkey, &cert,
                             &chain))
                     {
-                        if (cert)
-                            SSL_CTX_use_certificate(ctx_, cert);
-                        if (pkey)
-                            SSL_CTX_use_PrivateKey(ctx_, pkey);
+                        if (cert && !SSL_CTX_use_certificate(ctx_, cert))
+                            setup_failed_ = true;
+                        if (pkey && !SSL_CTX_use_PrivateKey(ctx_, pkey))
+                            setup_failed_ = true;
+                        if (cert && pkey && !SSL_CTX_check_private_key(ctx_))
+                            setup_failed_ = true;
                         if (chain)
                             for (int i = 0; i < sk_X509_num(chain); ++i)
                             {
@@ -461,13 +470,15 @@ public:
                     cert = d2i_X509_bio(bio, nullptr);
                 if (cert)
                 {
-                    SSL_CTX_use_certificate(ctx_, cert);
+                    if (!SSL_CTX_use_certificate(ctx_, cert))
+                        setup_failed_ = true;
                     X509_free(cert);
                 }
                 else
                 {
                     setup_failed_ = true;
                 }
+                ERR_clear_error();
                 BIO_free(bio);
             }
             else
@@ -487,18 +498,38 @@ public:
                     PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
                 if (entity)
                 {
-                    SSL_CTX_use_certificate(ctx_, entity);
+                    if (!SSL_CTX_use_certificate(ctx_, entity))
+                        setup_failed_ = true;
                     X509_free(entity);
-                }
 
-                X509* cert;
-                while ((cert = PEM_read_bio_X509(
-                            bio, nullptr, nullptr, nullptr)) != nullptr)
+                    X509* cert;
+                    while ((cert = PEM_read_bio_X509(
+                                bio, nullptr, nullptr, nullptr)) != nullptr)
+                    {
+                        // SSL_CTX_add_extra_chain_cert takes ownership
+                        // only on success.
+                        if (!SSL_CTX_add_extra_chain_cert(ctx_, cert))
+                        {
+                            X509_free(cert);
+                            setup_failed_ = true;
+                        }
+                    }
+                    unsigned long const err = ERR_peek_last_error();
+                    if (err != 0 &&
+                        (ERR_GET_LIB(err) != ERR_LIB_PEM ||
+                         ERR_GET_REASON(err) != PEM_R_NO_START_LINE))
+                        setup_failed_ = true;
+                }
+                else
                 {
-                    SSL_CTX_add_extra_chain_cert(ctx_, cert);
+                    setup_failed_ = true;
                 }
                 ERR_clear_error();
                 BIO_free(bio);
+            }
+            else
+            {
+                setup_failed_ = true;
             }
         }
 
@@ -526,7 +557,8 @@ public:
                 // inexplicable handshake error.
                 if (pkey)
                 {
-                    SSL_CTX_use_PrivateKey(ctx_, pkey);
+                    if (!SSL_CTX_use_PrivateKey(ctx_, pkey))
+                        setup_failed_ = true;
                     EVP_PKEY_free(pkey);
                 }
                 else
@@ -540,6 +572,15 @@ public:
             {
                 setup_failed_ = true;
             }
+        }
+
+        if (cd.pkcs12_data.empty() &&
+            (!cd.entity_certificate.empty() || !cd.certificate_chain.empty()) &&
+            !cd.private_key.empty())
+        {
+            if (!SSL_CTX_check_private_key(ctx_))
+                setup_failed_ = true;
+            ERR_clear_error();
         }
 
         X509_STORE* store = SSL_CTX_get_cert_store(ctx_);
@@ -615,7 +656,10 @@ public:
                 }
                 if (crl)
                 {
-                    X509_STORE_add_crl(store, crl);
+                    if (X509_STORE_add_crl(store, crl) != 1 &&
+                        ERR_GET_REASON(ERR_peek_last_error()) !=
+                            X509_R_CERT_ALREADY_IN_HASH_TABLE)
+                        setup_failed_ = true;
                     X509_CRL_free(crl);
                 }
                 else
@@ -625,6 +669,7 @@ public:
                     // fails closed rather than weakening revocation.
                     setup_failed_ = true;
                 }
+                ERR_clear_error();
                 BIO_free(bio);
             }
             X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK);
@@ -647,6 +692,10 @@ public:
         if (!cd.ciphersuites_tls13.empty() &&
             !SSL_CTX_set_ciphersuites(ctx_, cd.ciphersuites_tls13.c_str()))
             setup_failed_ = true;
+
+        // Clear any errors pushed onto the thread-local queue during
+        // context configuration so callers do not observe stale errors.
+        ERR_clear_error();
     }
 
     ~openssl_native_context() override
@@ -694,11 +743,13 @@ engine::init(tls_context const& ctx)
         return std::make_error_code(std::errc::not_enough_memory);
     }
 
+    ERR_clear_error();
     ssl_ = SSL_new(nc_->ctx_);
     if (!ssl_)
     {
         unsigned long err = ERR_get_error();
-        return make_openssl_error(err);
+        return err ? make_openssl_error(err)
+                   : std::make_error_code(std::errc::not_enough_memory);
     }
 
     BIO* int_bio = nullptr;
@@ -707,7 +758,8 @@ engine::init(tls_context const& ctx)
         unsigned long err = ERR_get_error();
         SSL_free(ssl_);
         ssl_ = nullptr;
-        return make_openssl_error(err);
+        return err ? make_openssl_error(err)
+                   : std::make_error_code(std::errc::not_enough_memory);
     }
 
     SSL_set_bio(ssl_, int_bio, int_bio);
@@ -735,15 +787,13 @@ engine::reset()
     if (SSL_set_session(ssl_, nullptr) != 1)
         clear_failed_ = true;
 
-    // Drain stale data from the external BIO. Mirrors the driver's
-    // flush guard: a read failure here would otherwise spin the loop
-    // forever since the pending count never advances.
-    char drain[1024];
-    while (BIO_ctrl_pending(ext_bio_) > 0)
-    {
-        if (BIO_read(ext_bio_, drain, sizeof(drain)) <= 0)
-            break;
-    }
+    // Reset both halves of the BIO pair so neither unconsumed inbound
+    // wire bytes (ext_bio_ -> int_bio) nor unsent outbound ciphertext
+    // (int_bio -> ext_bio_) leak into the next session.
+    if (ext_bio_)
+        BIO_reset(ext_bio_);
+    if (BIO* int_bio = SSL_get_rbio(ssl_))
+        BIO_reset(int_bio);
 }
 
 bool
@@ -939,7 +989,8 @@ engine::perform(engine_op op, void* data, std::size_t len)
         }
         else
         {
-            ec = make_openssl_error(ssl_err);
+            ec = ssl_err ? make_openssl_error(ssl_err)
+                         : make_error_code(capy::error::stream_truncated);
         }
     }
     else

@@ -745,6 +745,156 @@ struct tcp_acceptor_test
         acc.close();
     }
 
+    // Custom socket option that delegates to TCP_NODELAY while recording
+    // the address family tcp_socket::get_option/set_option passes to it.
+    struct family_probe_option
+    {
+        mutable family seen = family::v4;
+        socket_option::no_delay inner;
+
+        int level(family f) const noexcept
+        {
+            seen = f;
+            return inner.level(f);
+        }
+        int name(family f) const noexcept
+        {
+            return inner.name(f);
+        }
+        void* data(family f) noexcept
+        {
+            return inner.data(f);
+        }
+        void const* data(family f) const noexcept
+        {
+            return inner.data(f);
+        }
+        std::size_t size(family f) const noexcept
+        {
+            return inner.size(f);
+        }
+        void resize(family f, std::size_t n) noexcept
+        {
+            inner.resize(f, n);
+        }
+    };
+
+    void testAcceptedV6Family()
+    {
+        io_context ioc(Backend);
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(family::v6));
+        test::must_ok(acc.set_option(socket_option::reuse_address(true)));
+        BOOST_TEST(!acc.bind(endpoint(ipv6_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+        auto port = acc.local_endpoint().port();
+
+        tcp_socket peer(ioc);
+        tcp_socket client(ioc);
+
+        std::error_code accept_ec, connect_ec;
+        auto ex = ioc.get_executor();
+        capy::run_async(ex)(
+            [](tcp_acceptor& a, tcp_socket& s,
+               std::error_code& ec_out) -> capy::task<> {
+                auto [ec] = co_await a.accept(s);
+                ec_out    = ec;
+            }(acc, peer, accept_ec));
+        capy::run_async(ex)(
+            [](tcp_socket& s, endpoint ep,
+               std::error_code& ec_out) -> capy::task<> {
+                auto [ec] = co_await s.connect(ep);
+                ec_out    = ec;
+            }(client, endpoint(ipv6_address::loopback(), port), connect_ec));
+
+        ioc.run();
+        BOOST_TEST(!accept_ec);
+        BOOST_TEST(!connect_ec);
+
+        auto [get_ec, probed] = peer.get_option<family_probe_option>();
+        BOOST_TEST(!get_ec);
+        BOOST_TEST(probed.seen == family::v6);
+
+        family_probe_option set_probe{};
+        BOOST_TEST(!peer.set_option(set_probe));
+        BOOST_TEST(set_probe.seen == family::v6);
+
+        peer.close();
+        client.close();
+        acc.close();
+    }
+
+    void testAcceptV6WithoutCachedLocalEndpoint()
+    {
+        io_context ioc(Backend);
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(family::v6));
+        test::must_ok(acc.set_option(socket_option::reuse_address(true)));
+
+        // Bind the native handle directly so acc.local_endpoint() remains
+        // the default IPv4 endpoint while the acceptor's family is IPv6.
+        sockaddr_storage storage{};
+        auto len = fill_loopback(storage, 0, /*v6=*/true);
+#if BOOST_COROSIO_HAS_IOCP
+        auto s = static_cast<SOCKET>(acc.native_handle());
+        BOOST_TEST_EQ(
+            ::bind(
+                s, reinterpret_cast<sockaddr const*>(&storage),
+                static_cast<int>(len)),
+            0);
+        int name_len = static_cast<int>(sizeof(storage));
+#else
+        auto s = static_cast<int>(acc.native_handle());
+        BOOST_TEST_EQ(
+            ::bind(
+                s, reinterpret_cast<sockaddr const*>(&storage),
+                static_cast<socklen_t>(len)),
+            0);
+        socklen_t name_len = static_cast<socklen_t>(sizeof(storage));
+#endif
+        BOOST_TEST_EQ(
+            ::getsockname(
+                s, reinterpret_cast<sockaddr*>(&storage), &name_len),
+            0);
+        auto port = ntohs(
+            reinterpret_cast<sockaddr_in6 const*>(&storage)->sin6_port);
+        BOOST_TEST(port != 0);
+
+        BOOST_TEST(!acc.listen());
+
+        tcp_socket peer(ioc);
+        tcp_socket client(ioc);
+
+        std::error_code accept_ec, connect_ec;
+        auto ex = ioc.get_executor();
+        capy::run_async(ex)(
+            [](tcp_acceptor& a, tcp_socket& s,
+               std::error_code& ec_out) -> capy::task<> {
+                auto [ec] = co_await a.accept(s);
+                ec_out    = ec;
+            }(acc, peer, accept_ec));
+        capy::run_async(ex)(
+            [](tcp_socket& s, endpoint ep,
+               std::error_code& ec_out) -> capy::task<> {
+                auto [ec] = co_await s.connect(ep);
+                ec_out    = ec;
+            }(client, endpoint(ipv6_address::loopback(), port), connect_ec));
+
+        ioc.run();
+        BOOST_TEST(!accept_ec);
+        BOOST_TEST(!connect_ec);
+        BOOST_TEST(peer.local_endpoint().is_v6());
+        BOOST_TEST(peer.remote_endpoint().is_v6());
+
+        auto [get_ec, probed] = peer.get_option<family_probe_option>();
+        BOOST_TEST(!get_ec);
+        BOOST_TEST(probed.seen == family::v6);
+
+        peer.close();
+        client.close();
+        acc.close();
+    }
+
     void testAcceptReturning()
     {
         // Returning overload: accept() yields the peer socket directly,
@@ -2314,6 +2464,8 @@ struct tcp_acceptor_test
         // IPv6
         testListenV6();
         testAcceptV6();
+        testAcceptedV6Family();
+        testAcceptV6WithoutCachedLocalEndpoint();
         testAcceptReturning();
 
         // Dual-stack
@@ -2365,6 +2517,55 @@ struct tcp_acceptor_test
         testRelease();
         testReleaseClosedFails();
         testAssignV6Listener();
+        testMoveAcceptDirectAdopt();
+    }
+
+    void testMoveAcceptDirectAdopt()
+    {
+        io_context ioc(Backend);
+        tcp_acceptor acc(ioc, endpoint(ipv4_address::loopback(), 0));
+        auto const ep = acc.local_endpoint();
+
+        tcp_socket client(ioc);
+        bool accepted = false;
+        bool echoed   = false;
+
+        auto server_task = [&]() -> capy::task<> {
+            auto [ec, peer] = co_await acc.accept();
+            BOOST_TEST(!ec);
+            BOOST_TEST(peer.is_open());
+            accepted = !ec && peer.is_open();
+            if (accepted)
+            {
+                char buf[8]{};
+                auto [rec, rn] = co_await peer.read_some(
+                    capy::mutable_buffer(buf, sizeof(buf)));
+                BOOST_TEST(!rec);
+                BOOST_TEST_EQ(std::string_view(buf, rn), "ping");
+                echoed = !rec && std::string_view(buf, rn) == "ping";
+            }
+            peer.close();
+            acc.close();
+        };
+        auto client_task = [&]() -> capy::task<> {
+            auto [ec] = co_await client.connect(ep);
+            BOOST_TEST(!ec);
+            if (!ec)
+            {
+                auto [wec, wn] =
+                    co_await client.write_some(capy::const_buffer("ping", 4));
+                BOOST_TEST(!wec);
+                BOOST_TEST_EQ(wn, 4u);
+            }
+            client.close();
+        };
+
+        capy::run_async(ioc.get_executor())(server_task());
+        capy::run_async(ioc.get_executor())(client_task());
+        ioc.run();
+
+        BOOST_TEST(accepted);
+        BOOST_TEST(echoed);
     }
 };
 

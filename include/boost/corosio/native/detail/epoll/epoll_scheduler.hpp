@@ -310,7 +310,13 @@ epoll_scheduler::interrupt_reactor() const
             std::memory_order_relaxed))
     {
         std::uint64_t val = 1;
-        if (::write(event_fd_, &val, sizeof(val)) < 0)
+        ssize_t n;
+        do
+        {
+            n = ::write(event_fd_, &val, sizeof(val));
+        }
+        while (n < 0 && errno == EINTR);
+        if (n < 0)
         {
             // The flag is what coalesces later interrupts into a byte
             // already in the eventfd; a write that failed put no byte
@@ -397,7 +403,11 @@ epoll_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     else if (timeout_us < 0)
         timeout_ms = -1;
     else
-        timeout_ms = static_cast<int>((timeout_us + 999) / 1000);
+    {
+        long ms = timeout_us / 1000 + (timeout_us % 1000 != 0 ? 1 : 0);
+        timeout_ms = static_cast<int>(
+            (std::min)(ms, static_cast<long>((std::numeric_limits<int>::max)())));
+    }
 
     if (lock.owns_lock())
         lock.unlock();
@@ -432,7 +442,7 @@ epoll_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         check_timers       = nearest != (timer_service::time_point::max)() &&
             nearest <= std::chrono::steady_clock::now();
     }
-    ready_queue local_ops;
+    capy::work_queue local_ops;
 
     for (int i = 0; i < nfds; ++i)
     {

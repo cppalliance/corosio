@@ -18,7 +18,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_pool.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/native/detail/iocp/win_dissociate.hpp>
@@ -181,6 +181,12 @@ public:
         return accept_ex_;
     }
 
+    /** Return the GetAcceptExSockaddrs function pointer. */
+    LPFN_GETACCEPTEXSOCKADDRS get_accept_ex_sockaddrs() const noexcept
+    {
+        return get_accept_ex_sockaddrs_;
+    }
+
     /** Post an overlapped operation for completion. */
     void post(overlapped_op* op);
 
@@ -207,8 +213,9 @@ private:
 
     win_scheduler& sched_;
     void* iocp_;
-    LPFN_CONNECTEX connect_ex_ = nullptr;
-    LPFN_ACCEPTEX accept_ex_   = nullptr;
+    LPFN_CONNECTEX connect_ex_                           = nullptr;
+    LPFN_ACCEPTEX accept_ex_                             = nullptr;
+    LPFN_GETACCEPTEXSOCKADDRS get_accept_ex_sockaddrs_ = nullptr;
     BOOST_COROSIO_MSVC_WARNING_PUSH
     BOOST_COROSIO_MSVC_WARNING_DISABLE(4251) // detail:: members, dll-interface
     object_pool<win_tcp_socket> pool_;
@@ -252,9 +259,10 @@ inline void
 connect_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<connect_op*>(base);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -263,9 +271,10 @@ read_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<read_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -274,9 +283,10 @@ write_op::do_cancel_impl(overlapped_op* base) noexcept
 {
     auto* op = static_cast<write_op*>(base);
     op->cancelled.store(true, std::memory_order_release);
+    std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
     if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
 }
 
@@ -288,9 +298,12 @@ wait_op::do_cancel_impl(overlapped_op* base) noexcept
     // Best-effort cancel of any pending zero-byte WSARecv issued for
     // wait_type::read. ERROR_NOT_FOUND when nothing overlapped is
     // pending is harmless.
-    if (op->internal.socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_), op);
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
+        }
     }
     // wait_type::error parks the op in the auxiliary select reactor;
     // wake it so the reactor can post a cancelled completion. A cancel
@@ -315,27 +328,35 @@ connect_op::do_complete(
         return;
     }
 
-    bool success =
-        (op->dwError == 0 && !op->cancelled.load(std::memory_order_acquire));
-    if (success && op->internal.socket_ != INVALID_SOCKET)
-    {
-        // Required after ConnectEx to enable shutdown(), getsockname(), etc.
-        ::setsockopt(
-            op->internal.socket_, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
-            nullptr, 0);
+    op->stop_cb.reset();
 
-        endpoint local_ep;
-        sockaddr_storage local_storage{};
-        int local_len = sizeof(local_storage);
-        if (::getsockname(
-                op->internal.socket_,
-                reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-            local_ep = from_sockaddr(local_storage);
-        op->internal.set_endpoints(local_ep, op->target_endpoint);
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+    bool const success      = (op->dwError == 0 && !is_cancelled);
+    if (success)
+    {
+        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
+        if (op->internal.socket_ != INVALID_SOCKET)
+        {
+            // Required after ConnectEx to enable shutdown(), getsockname(), etc.
+            ::setsockopt(
+                op->internal.socket_, SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT,
+                nullptr, 0);
+
+            endpoint local_ep;
+            sockaddr_storage local_storage{};
+            int local_len = sizeof(local_storage);
+            if (::getsockname(
+                    op->internal.socket_,
+                    reinterpret_cast<sockaddr*>(&local_storage),
+                    &local_len) == 0)
+                local_ep = from_sockaddr(local_storage);
+            op->internal.local_endpoint_  = local_ep;
+            op->internal.remote_endpoint_ = op->target_endpoint;
+        }
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->invoke_handler(is_cancelled);
 }
 
 // read_op completion handler
@@ -415,6 +436,7 @@ inline win_tcp_socket::win_tcp_socket(win_tcp_service& svc) noexcept
     , wr_(*this)
     , wt_(*this)
 {
+    socket_mutex_.set_enabled(svc_.scheduler().io_locking_enabled());
 }
 
 inline void
@@ -428,6 +450,7 @@ win_tcp_socket::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
     BOOST_COROSIO_ASSERT(family_ == AF_UNSPEC);
+    BOOST_COROSIO_ASSERT(!bound_);
     // A connect completing on another thread while the socket closed
     // can still have written these.
     local_endpoint_  = endpoint{};
@@ -439,9 +462,11 @@ win_tcp_socket::reuse() noexcept
 }
 
 inline void
-win_tcp_socket::set_socket(SOCKET s) noexcept
+win_tcp_socket::set_socket(SOCKET s, int family) noexcept
 {
     socket_ = s;
+    family_ = family;
+    bound_  = (s != INVALID_SOCKET);
 }
 
 inline void
@@ -453,7 +478,7 @@ win_tcp_socket::set_endpoints(endpoint local, endpoint remote) noexcept
 
 inline std::coroutine_handle<>
 win_tcp_socket::connect(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     endpoint ep,
     std::stop_token token,
@@ -464,7 +489,7 @@ win_tcp_socket::connect(
 
     auto& op = conn_;
     op.reset();
-    op.cont            = &cont;
+    op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
     op.target_endpoint = ep;
@@ -473,8 +498,8 @@ win_tcp_socket::connect(
     svc_.work_started();
 
     // ConnectEx requires the socket to be bound. Skip if already bound
-    // (e.g. the caller used tcp_socket::bind() before connect).
-    if (local_endpoint_ == endpoint{})
+    // (e.g. via bind() or an earlier ConnectEx attempt).
+    if (!bound_)
     {
         sockaddr_storage bind_storage{};
         socklen_t bind_len;
@@ -504,6 +529,7 @@ win_tcp_socket::connect(
             svc_.on_completion(&op, ::WSAGetLastError(), 0);
             return std::noop_coroutine();
         }
+        bound_ = true;
     }
 
     auto connect_ex = svc_.connect_ex();
@@ -534,7 +560,7 @@ win_tcp_socket::connect(
     // precede on_pending: once it runs another thread may complete the
     // op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
     return std::noop_coroutine();
@@ -542,7 +568,7 @@ win_tcp_socket::connect(
 
 inline std::coroutine_handle<>
 win_tcp_socket::read_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     std::stop_token token,
@@ -555,7 +581,7 @@ win_tcp_socket::read_some(
     auto& op = rd_;
     op.reset();
     op.is_read   = true;
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -571,30 +597,32 @@ win_tcp_socket::read_some(
         return std::noop_coroutine();
     }
 
-    // Prepare buffers
+    // Prepare buffers on the stack: WSARecv consumes LPWSABUF and lpFlags
+    // synchronously during the call, not at I/O completion.
     capy::mutable_buffer bufs[read_op::max_buffers];
-    op.wsabuf_count =
+    DWORD const wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, read_op::max_buffers));
 
     // Handle empty buffer: complete with 0 bytes
-    if (op.wsabuf_count == 0)
+    if (wsabuf_count == 0)
     {
         op.empty_buffer = true;
         svc_.on_completion(&op, 0, 0);
         return std::noop_coroutine();
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[read_op::max_buffers];
+    for (DWORD i = 0; i < wsabuf_count; ++i)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(
+        wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+        wsabufs[i].len = static_cast<ULONG>(
             (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
     }
 
-    op.flags = 0;
+    DWORD flags = 0;
 
     int result = ::WSARecv(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, &op.flags, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, &flags, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -609,7 +637,7 @@ win_tcp_socket::read_some(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -618,7 +646,7 @@ win_tcp_socket::read_some(
 
 inline std::coroutine_handle<>
 win_tcp_socket::write_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     buffer_param param,
     std::stop_token token,
@@ -630,7 +658,7 @@ win_tcp_socket::write_some(
 
     auto& op = wr_;
     op.reset();
-    op.cont      = &cont;
+    op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
     op.bytes_out = bytes_out;
@@ -646,27 +674,29 @@ win_tcp_socket::write_some(
         return std::noop_coroutine();
     }
 
-    // Prepare buffers
+    // Prepare buffers on the stack: WSASend consumes LPWSABUF
+    // synchronously during the call, not at I/O completion.
     capy::mutable_buffer bufs[write_op::max_buffers];
-    op.wsabuf_count =
+    DWORD const wsabuf_count =
         static_cast<DWORD>(param.copy_to(bufs, write_op::max_buffers));
 
     // Handle empty buffer: complete immediately with 0 bytes
-    if (op.wsabuf_count == 0)
+    if (wsabuf_count == 0)
     {
         svc_.on_completion(&op, 0, 0);
         return std::noop_coroutine();
     }
 
-    for (DWORD i = 0; i < op.wsabuf_count; ++i)
+    WSABUF wsabufs[write_op::max_buffers];
+    for (DWORD i = 0; i < wsabuf_count; ++i)
     {
-        op.wsabufs[i].buf = static_cast<char*>(bufs[i].data());
-        op.wsabufs[i].len = static_cast<ULONG>(
+        wsabufs[i].buf = static_cast<char*>(bufs[i].data());
+        wsabufs[i].len = static_cast<ULONG>(
             (std::min)(bufs[i].size(), std::size_t(0x7fffffff)));
     }
 
     int result = ::WSASend(
-        socket_, op.wsabufs, op.wsabuf_count, nullptr, 0, &op, nullptr);
+        socket_, wsabufs, wsabuf_count, nullptr, 0, &op, nullptr);
 
     if (result == SOCKET_ERROR)
     {
@@ -681,7 +711,7 @@ win_tcp_socket::write_some(
     // Must precede on_pending: once it runs another thread may
     // complete the op and recycle this impl.
     if (op.cancelled.load(std::memory_order_acquire))
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
     svc_.on_pending(&op);
 
@@ -690,7 +720,7 @@ win_tcp_socket::write_some(
 
 inline std::coroutine_handle<>
 win_tcp_socket::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     wait_type w,
     std::stop_token token,
@@ -700,7 +730,7 @@ win_tcp_socket::wait(
 
     auto& op = wt_;
     op.reset();
-    op.cont         = &cont;
+    op.cont         = std::move(cont);
     op.ex           = d;
     op.ec_out       = ec;
     op.bytes_out    = nullptr;
@@ -724,11 +754,11 @@ win_tcp_socket::wait(
         // available without consuming any bytes from the stream. This
         // is the documented Winsock pattern for "is the socket
         // readable" notifications.
-        op.wsabuf = WSABUF{0, nullptr};
-        op.flags  = 0;
+        WSABUF wsabuf{0, nullptr};
+        DWORD flags = 0;
 
         int result =
-            ::WSARecv(socket_, &op.wsabuf, 1, nullptr, &op.flags, &op, nullptr);
+            ::WSARecv(socket_, &wsabuf, 1, nullptr, &flags, &op, nullptr);
 
         if (result == SOCKET_ERROR)
         {
@@ -743,7 +773,7 @@ win_tcp_socket::wait(
         // Must precede on_pending: once it runs another thread may
         // complete the op and recycle this impl.
         if (op.cancelled.load(std::memory_order_acquire))
-            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), &op);
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
 
         svc_.on_pending(&op);
 
@@ -761,9 +791,12 @@ win_tcp_socket::wait(
 inline void
 win_tcp_socket::cancel() noexcept
 {
-    if (socket_ != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        if (socket_ != INVALID_SOCKET)
+        {
+            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), nullptr);
+        }
     }
 
     conn_.request_cancel();
@@ -779,6 +812,10 @@ win_tcp_socket::cancel() noexcept
 inline void
 win_tcp_socket::close_socket() noexcept
 {
+    if (socket_.load(std::memory_order_relaxed) == INVALID_SOCKET &&
+        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+        return;
+
     // Flag every op cancelled before tearing down the handle. closesocket()
     // can complete a pending overlapped op with ERROR_NETNAME_DELETED (not the
     // MSDN-documented ERROR_OPERATION_ABORTED), which iocp_make_err now maps to
@@ -793,16 +830,20 @@ win_tcp_socket::close_socket() noexcept
     // otherwise the reactor would keep polling a dangling fd (and on a Winsock
     // SOCKET-id reuse the wrong fd could be polled briefly).
     wt_.request_cancel();
-    svc_.scheduler().cancel_wait(&wt_);
+    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
 
-    if (socket_ != INVALID_SOCKET)
+    std::lock_guard<win_mutex> lock(socket_mutex_);
+    SOCKET const s = socket_.load(std::memory_order_relaxed);
+    if (s != INVALID_SOCKET)
     {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
-        ::closesocket(socket_);
-        socket_ = INVALID_SOCKET;
+        ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+        ::closesocket(s);
+        socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
     }
 
     family_ = AF_UNSPEC;
+    bound_  = false;
 
     // Clear cached endpoints
     local_endpoint_  = endpoint{};
@@ -835,25 +876,38 @@ win_tcp_socket::shutdown(tcp_socket::shutdown_type what) noexcept
 inline native_handle_type
 win_tcp_socket::native_handle() const noexcept
 {
-    return static_cast<native_handle_type>(socket_);
+    return static_cast<native_handle_type>(
+        socket_.load(std::memory_order_relaxed));
 }
 
 inline native_handle_type
 win_tcp_socket::release_socket() noexcept
 {
-    SOCKET s = socket_;
-    if (s != INVALID_SOCKET)
+    SOCKET s = INVALID_SOCKET;
     {
-        cancel();
-        // Sever the port association so the descriptor can be
-        // adopted again; best-effort, the caller keeps a working
-        // socket either way.
-        dissociate_from_iocp(s);
-        socket_          = INVALID_SOCKET;
-        family_          = AF_UNSPEC;
-        local_endpoint_  = endpoint{};
-        remote_endpoint_ = endpoint{};
+        std::lock_guard<win_mutex> lock(socket_mutex_);
+        s = socket_.load(std::memory_order_relaxed);
+        if (s != INVALID_SOCKET)
+        {
+            conn_.request_cancel();
+            rd_.request_cancel();
+            wr_.request_cancel();
+            wt_.request_cancel();
+            ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
+            // Sever the port association so the descriptor can be
+            // adopted again; best-effort, the caller keeps a working
+            // socket either way.
+            dissociate_from_iocp(s);
+            socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
+            family_          = AF_UNSPEC;
+            bound_           = false;
+            local_endpoint_  = endpoint{};
+            remote_endpoint_ = endpoint{};
+        }
     }
+    if (s != INVALID_SOCKET &&
+        wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
+        svc_.scheduler().cancel_wait(&wt_);
     return static_cast<native_handle_type>(s);
 }
 
@@ -883,12 +937,14 @@ win_tcp_socket::get_option(
 inline endpoint
 win_tcp_socket::local_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return local_endpoint_;
 }
 
 inline endpoint
 win_tcp_socket::remote_endpoint() const noexcept
 {
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     return remote_endpoint_;
 }
 
@@ -1011,7 +1067,10 @@ win_tcp_service::assign_socket(win_tcp_socket& impl, native_handle_type fd)
     int local_len = sizeof(local_storage);
     if (::getsockname(
             sock, reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
-        local_ep = detail::from_sockaddr(local_storage);
+    {
+        local_ep    = detail::from_sockaddr(local_storage);
+        impl.bound_ = true;
+    }
     sockaddr_storage remote_storage{};
     int remote_len = sizeof(remote_storage);
     if (::getpeername(
@@ -1034,6 +1093,8 @@ win_tcp_service::bind_socket(win_tcp_socket& impl, endpoint ep)
             sock, reinterpret_cast<sockaddr*>(&storage),
             static_cast<int>(addrlen)) == SOCKET_ERROR)
         return make_err(::WSAGetLastError());
+
+    impl.bound_ = true;
 
     // Cache local endpoint (resolves ephemeral port)
     sockaddr_storage local_storage{};
@@ -1103,6 +1164,13 @@ win_tcp_service::load_extension_functions()
     ::WSAIoctl(
         sock, SIO_GET_EXTENSION_FUNCTION_POINTER, &accept_ex_guid,
         sizeof(accept_ex_guid), &accept_ex_, sizeof(accept_ex_), &bytes,
+        nullptr, nullptr);
+
+    GUID get_accept_ex_sockaddrs_guid = WSAID_GETACCEPTEXSOCKADDRS;
+    ::WSAIoctl(
+        sock, SIO_GET_EXTENSION_FUNCTION_POINTER,
+        &get_accept_ex_sockaddrs_guid, sizeof(get_accept_ex_sockaddrs_guid),
+        &get_accept_ex_sockaddrs_, sizeof(get_accept_ex_sockaddrs_), &bytes,
         nullptr, nullptr);
 
     ::closesocket(sock);

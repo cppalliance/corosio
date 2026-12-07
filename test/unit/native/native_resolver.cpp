@@ -15,13 +15,18 @@
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
+#include <cstddef>
 #include <stop_token>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #if BOOST_COROSIO_POSIX
+#include <boost/capy/ex/coro_chain.hpp>
+#include <cerrno>
+#include <coroutine>
 #include <netdb.h>
 #endif
 
@@ -44,6 +49,24 @@ struct native_resolver_test
                 std::declval<std::string_view>()))>,
         "native_resolver::resolve(host, service) must shadow "
         "resolver::resolve");
+    // resolve(host) - host-only resolution
+    static_assert(
+        !std::is_same_v<
+            decltype(std::declval<native_resolver<Backend>&>().resolve(
+                std::declval<std::string_view>())),
+            decltype(std::declval<resolver&>().resolve(
+                std::declval<std::string_view>()))>,
+        "native_resolver::resolve(host) must shadow resolver::resolve");
+    // resolve(host, flags) - host-only resolution with flags
+    static_assert(
+        !std::is_same_v<
+            decltype(std::declval<native_resolver<Backend>&>().resolve(
+                std::declval<std::string_view>(),
+                std::declval<resolve_flags>())),
+            decltype(std::declval<resolver&>().resolve(
+                std::declval<std::string_view>(),
+                std::declval<resolve_flags>()))>,
+        "native_resolver::resolve(host, flags) must shadow resolver::resolve");
     // resolve(endpoint) - reverse resolution
     static_assert(
         !std::is_same_v<
@@ -79,6 +102,108 @@ struct native_resolver_test
         ctx.run();
         BOOST_TEST(done);
         BOOST_TEST(!result_ec);
+    }
+
+    void testResolverResolveHostOnly()
+    {
+        native_io_context<Backend> ctx;
+        native_resolver<Backend> r(ctx);
+
+        bool done = false;
+        std::error_code result_ec;
+        std::vector<ip_address> addrs;
+
+        auto task = [](native_resolver<Backend>& r_ref, std::error_code& ec_out,
+                       std::vector<ip_address>& out,
+                       bool& done_out) -> capy::task<> {
+            auto [ec, res] = co_await r_ref.resolve("localhost");
+            static_assert(
+                std::is_same_v<decltype(res), std::vector<ip_address>>);
+            ec_out   = ec;
+            out      = std::move(res);
+            done_out = true;
+        };
+        capy::run_async(ctx.get_executor())(task(r, result_ec, addrs, done));
+
+        ctx.run();
+        BOOST_TEST(done);
+        BOOST_TEST(!result_ec);
+        BOOST_TEST(!addrs.empty());
+        for (auto const& a : addrs)
+            BOOST_TEST(a.is_loopback());
+        for (std::size_t i = 0; i < addrs.size(); ++i)
+            for (std::size_t j = i + 1; j < addrs.size(); ++j)
+                BOOST_TEST(addrs[i] != addrs[j]);
+    }
+
+    void testResolverResolveHostOnlyFlags()
+    {
+        native_io_context<Backend> ctx;
+        native_resolver<Backend> r(ctx);
+
+        bool done = false;
+        std::error_code num_ec;
+        std::vector<ip_address> num_addrs;
+        std::error_code bad_ec;
+        std::vector<ip_address> bad_addrs;
+
+        auto task = [](native_resolver<Backend>& r_ref,
+                       std::error_code& num_ec_out,
+                       std::vector<ip_address>& num_out,
+                       std::error_code& bad_ec_out,
+                       std::vector<ip_address>& bad_out,
+                       bool& done_out) -> capy::task<> {
+            auto [ec1, res1] = co_await r_ref.resolve(
+                "127.0.0.1", resolve_flags::numeric_host);
+            static_assert(
+                std::is_same_v<decltype(res1), std::vector<ip_address>>);
+            num_ec_out = ec1;
+            num_out    = std::move(res1);
+
+            auto [ec2, res2] = co_await r_ref.resolve(
+                "localhost", resolve_flags::numeric_host);
+            bad_ec_out = ec2;
+            bad_out    = std::move(res2);
+            done_out   = true;
+        };
+        capy::run_async(ctx.get_executor())(
+            task(r, num_ec, num_addrs, bad_ec, bad_addrs, done));
+
+        ctx.run();
+        BOOST_TEST(done);
+        BOOST_TEST(!num_ec);
+        BOOST_TEST_EQ(num_addrs.size(), 1u);
+        BOOST_TEST(num_addrs.at(0) == ip_address(ipv4_address::loopback()));
+        BOOST_TEST(bad_ec);
+        BOOST_TEST(bad_addrs.empty());
+    }
+
+    void testResolverResolveHostOnlyStopToken()
+    {
+        native_io_context<Backend> ctx;
+        native_resolver<Backend> r(ctx);
+
+        std::stop_source ss;
+        ss.request_stop();
+        bool done = false;
+        std::error_code result_ec;
+        std::vector<ip_address> addrs;
+
+        auto task = [](native_resolver<Backend>& r_ref, std::error_code& ec_out,
+                       std::vector<ip_address>& out,
+                       bool& done_out) -> capy::task<> {
+            auto [ec, res] = co_await r_ref.resolve("localhost");
+            ec_out         = ec;
+            out            = std::move(res);
+            done_out       = true;
+        };
+        capy::run_async(ctx.get_executor(), ss.get_token())(
+            task(r, result_ec, addrs, done));
+        ctx.run();
+
+        BOOST_TEST(done);
+        BOOST_TEST(result_ec == capy::cond::canceled);
+        BOOST_TEST(addrs.empty());
     }
 
     void testResolverStopToken()
@@ -121,6 +246,9 @@ struct native_resolver_test
     {
         testResolverConstruct();
         testResolverResolve();
+        testResolverResolveHostOnly();
+        testResolverResolveHostOnlyFlags();
+        testResolverResolveHostOnlyStopToken();
         testResolverStopToken();
         testResolverPolymorphicSlice();
     }
@@ -148,18 +276,141 @@ struct posix_resolver_gai_error_test
         check_mapped(EAI_SERVICE, std::errc::invalid_argument);
         check_mapped(EAI_SOCKTYPE, std::errc::not_supported);
 
-        // EAI_SYSTEM reads errno; force a known value first.
-        errno       = EINVAL;
-        auto sys_ec = detail::posix_resolver_detail::make_gai_error(EAI_SYSTEM);
+        // EAI_SYSTEM uses the saved errno passed from the worker thread,
+        // ignoring the calling thread's errno.
+        errno       = EAGAIN;
+        auto sys_ec = detail::posix_resolver_detail::make_gai_error(
+            EAI_SYSTEM, EINVAL);
         BOOST_TEST(sys_ec == std::errc::invalid_argument);
+
+        // EAI_SYSTEM with saved errno == 0 falls back to io_error rather
+        // than returning a falsy success error_code or reading errno.
+        errno          = EAGAIN;
+        auto zero_ec   = detail::posix_resolver_detail::make_gai_error(
+            EAI_SYSTEM, 0);
+        BOOST_TEST(zero_ec == std::errc::io_error);
 
         // Default arm: unknown gai value falls through to io_error.
         check_mapped(9999, std::errc::io_error);
     }
 
+    struct noop_executor
+    {
+        io_context* ctx_;
+
+        bool operator==(noop_executor const& o) const noexcept
+        {
+            return ctx_ == o.ctx_;
+        }
+
+        io_context& context() const noexcept
+        {
+            return *ctx_;
+        }
+
+        void on_work_started() const noexcept {}
+        void on_work_finished() const noexcept {}
+
+        std::coroutine_handle<> dispatch(capy::coro_chain&&) const noexcept
+        {
+            return std::noop_coroutine();
+        }
+
+        void post(capy::work_item&&) const noexcept {}
+    };
+
+    void testEaiSystemDoesNotReadSchedulerErrno()
+    {
+        // Reproduces #451: when resolve_op or reverse_resolve_op completes
+        // with EAI_SYSTEM on the scheduler thread while scheduler errno is 0,
+        // reading thread-local errno produces a falsy (success) error_code.
+        io_context ctx;
+        auto& svc = ctx.use_service<detail::posix_resolver_service>();
+        noop_executor ex{&ctx};
+
+        // Forward resolve_op: uses worker-captured sys_errno, ignoring
+        // scheduler thread's errno (both non-zero unrelated errno and 0).
+        {
+            auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
+            std::error_code ec;
+            raw->op_.reset();
+            raw->op_.ec_out      = &ec;
+            raw->op_.svc         = &svc;
+            raw->op_.ex          = ex;
+            raw->op_.cont        = capy::coro_chain{};
+            raw->op_.gai_error   = EAI_SYSTEM;
+            raw->op_.sys_errno   = ENOMEM;
+            raw->op_.object_ref_ = detail::object_ref(raw);
+            svc.work_started();
+
+            errno = EAGAIN;
+            raw->op_();
+            svc.destroy(raw);
+            BOOST_TEST(ec == std::errc::not_enough_memory);
+        }
+        {
+            auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
+            std::error_code ec;
+            raw->op_.reset();
+            raw->op_.ec_out      = &ec;
+            raw->op_.svc         = &svc;
+            raw->op_.ex          = ex;
+            raw->op_.cont        = capy::coro_chain{};
+            raw->op_.gai_error   = EAI_SYSTEM;
+            raw->op_.sys_errno   = 0;
+            raw->op_.object_ref_ = detail::object_ref(raw);
+            svc.work_started();
+
+            errno = 0;
+            raw->op_();
+            svc.destroy(raw);
+            BOOST_TEST(ec == std::errc::io_error);
+        }
+
+        // Reverse resolve_op: uses worker-captured sys_errno, ignoring
+        // scheduler thread's errno (both non-zero unrelated errno and 0).
+        {
+            auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
+            std::error_code ec;
+            raw->reverse_op_.reset();
+            raw->reverse_op_.ec_out      = &ec;
+            raw->reverse_op_.svc         = &svc;
+            raw->reverse_op_.ex          = ex;
+            raw->reverse_op_.cont        = capy::coro_chain{};
+            raw->reverse_op_.gai_error   = EAI_SYSTEM;
+            raw->reverse_op_.sys_errno   = ENOMEM;
+            raw->reverse_op_.object_ref_ = detail::object_ref(raw);
+            svc.work_started();
+
+            errno = EAGAIN;
+            raw->reverse_op_();
+            svc.destroy(raw);
+            BOOST_TEST(ec == std::errc::not_enough_memory);
+        }
+        {
+            auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
+            std::error_code ec;
+            raw->reverse_op_.reset();
+            raw->reverse_op_.ec_out      = &ec;
+            raw->reverse_op_.svc         = &svc;
+            raw->reverse_op_.ex          = ex;
+            raw->reverse_op_.cont        = capy::coro_chain{};
+            raw->reverse_op_.gai_error   = EAI_SYSTEM;
+            raw->reverse_op_.sys_errno   = 0;
+            raw->reverse_op_.object_ref_ = detail::object_ref(raw);
+            svc.work_started();
+
+            errno = 0;
+            raw->reverse_op_();
+            svc.destroy(raw);
+            BOOST_TEST(ec == std::errc::io_error);
+        }
+    }
+
     void run()
     {
         testEachArm();
+        testEaiSystemDoesNotReadSchedulerErrno();
     }
 };
 

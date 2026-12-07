@@ -13,6 +13,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/capy/ex/work.hpp>
 
 #include <cstdint>
 #include <utility>
@@ -48,8 +49,20 @@ namespace boost::corosio::detail {
 
     @see scheduler_op_queue
 */
-class scheduler_op : public intrusive_queue<scheduler_op>::node
+class scheduler_op
+    : public capy::work_node
+    , public intrusive_queue<scheduler_op>::node
 {
+    static void BOOST_CAPY_CORO_ABI do_work_resume(capy::frame_cb* p)
+    {
+        (*static_cast<scheduler_op*>(p))();
+    }
+
+    static void BOOST_CAPY_CORO_ABI do_work_destroy(capy::frame_cb* p) noexcept
+    {
+        static_cast<scheduler_op*>(p)->destroy();
+    }
+
 public:
     /** Function pointer type for completion handling.
 
@@ -101,7 +114,11 @@ protected:
 
         Used by epoll/select backends that override operator() and destroy().
     */
-    scheduler_op() noexcept : func_(nullptr) {}
+    scheduler_op() noexcept
+        : capy::work_node{{&do_work_resume, &do_work_destroy}, nullptr}
+        , func_(nullptr)
+    {
+    }
 
     /** Construct with completion function for function pointer dispatch.
 
@@ -109,72 +126,23 @@ protected:
 
         @param func The static function to call for completion/destruction.
     */
-    explicit scheduler_op(func_type func) noexcept : func_(func) {}
+    explicit scheduler_op(func_type func) noexcept
+        : capy::work_node{{&do_work_resume, &do_work_destroy}, nullptr}
+        , func_(func)
+    {
+    }
 
     func_type func_;
-
-public:
-    // Tagged next-link for ready_queue (low bit selects node kind). Reuses
-    // the former 8-byte padding word, so size/alignment are unchanged. Used
-    // only while this op is in the ready queue; node.next_ is used while it
-    // is pending in an op_queue. An op is in one or the other, never both.
-    void* q_next_ = nullptr;
 };
+
+/** Exported resume trampoline tagging internal scheduler ops
+    so `uring_scheduler::do_one` recognizes them across DSO
+    boundaries even with hidden inline visibility.
+*/
+BOOST_COROSIO_DECL void BOOST_CAPY_CORO_ABI
+do_internal_work_resume(capy::frame_cb* p);
 
 using op_queue = intrusive_queue<scheduler_op>;
-
-/** An intrusive FIFO queue of scheduler_ops.
-
-    This queue stores scheduler_ops using an intrusive linked list,
-    avoiding additional allocations for queue nodes. Scheduler_ops
-    are popped in the order they were pushed (first-in, first-out).
-
-    The destructor calls `destroy()` on any remaining scheduler_ops.
-
-    @note This is not thread-safe. External synchronization is
-    required for concurrent access.
-
-    @see scheduler_op
-*/
-class scheduler_op_queue
-{
-    op_queue q_;
-
-public:
-    scheduler_op_queue() = default;
-
-    scheduler_op_queue(scheduler_op_queue&& other) noexcept
-        : q_(std::move(other.q_))
-    {
-    }
-
-    scheduler_op_queue(scheduler_op_queue const&)            = delete;
-    scheduler_op_queue& operator=(scheduler_op_queue const&) = delete;
-    scheduler_op_queue& operator=(scheduler_op_queue&&)      = delete;
-
-    ~scheduler_op_queue()
-    {
-        while (auto* h = q_.pop())
-            h->destroy();
-    }
-
-    bool empty() const noexcept
-    {
-        return q_.empty();
-    }
-    void push(scheduler_op* h) noexcept
-    {
-        q_.push(h);
-    }
-    void push(scheduler_op_queue& other) noexcept
-    {
-        q_.splice(other.q_);
-    }
-    scheduler_op* pop() noexcept
-    {
-        return q_.pop();
-    }
-};
 
 } // namespace boost::corosio::detail
 

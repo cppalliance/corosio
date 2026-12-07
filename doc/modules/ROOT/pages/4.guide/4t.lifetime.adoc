@@ -106,20 +106,20 @@ Code that suspends a coroutine and resumes it later, such as a custom
 operation, awaitable, service or type-erased wrapper, takes part in teardown.
 Check each of these:
 
-. *Carry the owner.* The `capy::continuation` handed to whatever resumes the
-  coroutine carries the chain's owner from the environment:
-  `continuation{h, nullptr, env->owner}`. Without it, abandoning the
-  continuation destroys one frame and leaves the frames above it suspended.
-. *Give up, never destroy.* A holder that is shutting down, and so can no
-  longer resume a continuation, passes it to `capy::abandon`. It never calls
-  `destroy()` on the handle.
+. *Park through the environment.* The `capy::coro_chain` handed to whatever
+  resumes the coroutine is obtained from the environment via `env->park(h)`.
+  Destroying or resetting an unresumed `coro_chain` unwinds the entire chain
+  from its root rather than destroying the leaf frame alone.
+. *Reset, never destroy raw handles.* A holder that is shutting down, and so
+  can no longer resume a `coro_chain`, calls `c.reset()` (or lets `~coro_chain()`
+  run). It never calls `destroy()` on the leaf handle.
 . *A service gives up its work in `shutdown()`.* Its destructor posts nothing.
   Work posted once every service has shut down is destroyed while the
   services are being destroyed, and its destructors may reach one already
   gone.
-. *One owner of a continuation.* Each continuation is resumed, abandoned, or
-  still held by the caller after a `post` that threw. Never two of these, and
-  never none.
+. *Unique ownership of a `coro_chain`.* Each `coro_chain` is move-only: it is
+  resumed, reset, or still held by the caller after a `post` that threw. Never
+  two of these, and never none.
 . *The environment outlives the work it is lent to.* An inner task or
   awaitable may use an `await_context`, stop source or stop token held in another
   member. Declare that member first, so it is destroyed after the work.

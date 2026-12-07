@@ -12,6 +12,7 @@
 
 #include "fault.hpp"
 #include "test_suite.hpp"
+#include "valgrind.hpp"
 
 #include <boost/corosio/backend.hpp>
 #include <boost/corosio/detail/platform.hpp>
@@ -298,33 +299,6 @@ stop_guard(io_context& ioc, bool& expired)
 }
 
 #endif
-
-// Return true if the process runs under Valgrind. Valgrind always maps
-// its preload library, so scanning the map is enough and does not need
-// valgrind.h on the include path.
-inline bool
-running_under_valgrind() noexcept
-{
-#if defined(_WIN32)
-    return false;
-#else
-    std::FILE* f = std::fopen("/proc/self/maps", "re");
-    if (!f)
-        return false;
-    bool found = false;
-    char line[4096];
-    while (std::fgets(line, sizeof(line), f))
-    {
-        if (std::strstr(line, "vgpreload"))
-        {
-            found = true;
-            break;
-        }
-    }
-    std::fclose(f);
-    return found;
-#endif
-}
 
 // Loud-skip a whole fault suite under Valgrind. Valgrind redirects the
 // same libc entry points the shadows interpose, so the arms cannot fire

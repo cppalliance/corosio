@@ -43,6 +43,8 @@ namespace boost::corosio {
 extern std::atomic<bool> alloc_armed;
 /// Running count of operator new calls while alloc_armed is set.
 extern std::atomic<long long> alloc_count;
+/// True while global operator new on the calling thread should fail.
+extern thread_local bool alloc_fail;
 
 /** Check that the counting interposer actually runs, loud-skipping if not.
 

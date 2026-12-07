@@ -28,7 +28,7 @@
 #include "temp_path.hpp"
 #include <boost/corosio/udp_socket.hpp>
 #include <boost/corosio/wait_type.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/await_context.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
@@ -60,13 +60,11 @@ loopback()
     return endpoint(ipv4_address::loopback(), 0);
 }
 
-// Reach win_scheduler::post(continuation&) without a heap allocation,
+// Reach win_scheduler::post(work_item&&) without a heap allocation,
 // which is the overload whose PostQueuedCompletionStatus failure has a
 // fallback of its own.
 struct post_awaitable
 {
-    capy::continuation* cont;
-
     bool await_ready() const noexcept
     {
         return false;
@@ -75,8 +73,7 @@ struct post_awaitable
     void
     await_suspend(std::coroutine_handle<> h, capy::await_context const* env) noexcept
     {
-        cont->h = h;
-        env->executor.post(*cont);
+        env->executor.post(env->park(h));
     }
 
     void await_resume() const noexcept {}
@@ -346,7 +343,6 @@ struct iocp_faults
     void testPostFallbackRuns()
     {
         io_context ioc(iocp);
-        capy::continuation cont{};
         bool ran   = false;
         bool fired = false;
         auto body  = [&]() -> capy::task<> {
@@ -355,7 +351,7 @@ struct iocp_faults
                 // path, so the work still runs.
                 fault_scope f(
                     sys::PostQueuedCompletionStatus, ERROR_NO_SYSTEM_RESOURCES);
-                co_await post_awaitable{&cont};
+                co_await post_awaitable{};
                 fired = f.fired();
             }
             ran = true;
@@ -1588,7 +1584,6 @@ struct iocp_faults
     void testPostDeferredFallbackRuns()
     {
         io_context ioc(iocp);
-        capy::continuation cont{};
         bool ran     = false;
         bool fired   = false;
         bool expired = false;
@@ -1606,7 +1601,7 @@ struct iocp_faults
                 fault_scope f3(
                     sys::PostQueuedCompletionStatus, ERROR_NO_SYSTEM_RESOURCES,
                     3);
-                co_await post_awaitable{&cont};
+                co_await post_awaitable{};
                 fired = f1.fired() && f2.fired() && f3.fired();
             }
             ran = true;

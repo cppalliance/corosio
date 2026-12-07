@@ -328,26 +328,38 @@ struct native_tcp_acceptor_test
         BOOST_TEST(done);
     }
 
-    // A closed acceptor's wait completes with bad_file_descriptor,
-    // matching the base-class contract.
+    // A closed or moved-from acceptor's wait completes with
+    // bad_file_descriptor for both read and write, matching the
+    // base-class contract.
     void testWaitOnClosedAcceptor()
     {
         native_io_context<Backend> ioc;
         native_tcp_acceptor<Backend> acc(ioc);
+        native_tcp_acceptor<Backend> moved_from(ioc);
+        native_tcp_acceptor<Backend> moved_to(std::move(moved_from));
+        std::ignore = moved_to;
 
-        std::error_code wait_ec;
-        bool wait_done = false;
+        std::error_code closed_rd_ec;
+        std::error_code closed_wr_ec;
+        std::error_code moved_rd_ec;
+        std::error_code moved_wr_ec;
+        bool done = false;
 
         auto waiter = [&]() -> capy::task<> {
-            auto [ec] = co_await acc.wait(wait_type::read);
-            wait_ec   = ec;
-            wait_done = true;
+            std::tie(closed_rd_ec) = co_await acc.wait(wait_type::read);
+            std::tie(closed_wr_ec) = co_await acc.wait(wait_type::write);
+            std::tie(moved_rd_ec)  = co_await moved_from.wait(wait_type::read);
+            std::tie(moved_wr_ec)  = co_await moved_from.wait(wait_type::write);
+            done                   = true;
         };
         capy::run_async(ioc.get_executor())(waiter());
         ioc.run();
 
-        BOOST_TEST(wait_done);
-        BOOST_TEST(wait_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(done);
+        BOOST_TEST(closed_rd_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(closed_wr_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(moved_rd_ec == std::errc::bad_file_descriptor);
+        BOOST_TEST(moved_wr_ec == std::errc::bad_file_descriptor);
     }
 
     void run()

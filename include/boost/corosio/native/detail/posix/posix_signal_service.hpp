@@ -20,8 +20,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_pool.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
-#include <boost/capy/continuation.hpp>
-#include <boost/capy/ex/abandon.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
@@ -399,10 +398,17 @@ drain_signal_pipe()
 {
     signal_state* state = get_signal_state();
     int signal_number;
-    while (::read(state->read_fd, &signal_number, sizeof(int)) ==
-           static_cast<ssize_t>(sizeof(int)))
+    for (;;)
     {
-        posix_signal_service::deliver_signal(signal_number);
+        ssize_t n = ::read(state->read_fd, &signal_number, sizeof(int));
+        if (n == static_cast<ssize_t>(sizeof(int)))
+        {
+            posix_signal_service::deliver_signal(signal_number);
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        break;
     }
 }
 
@@ -422,13 +428,16 @@ signal_op::operator()() noexcept
     // the set, which the release may recycle.
     auto* service = svc;
     svc           = nullptr;
-    auto* c       = cont;
+    auto c        = std::move(cont);
     auto ex       = d;
     auto k        = std::move(keep);
 
+    if (k)
+        static_cast<posix_signal*>(k.get())->disarm_stop();
+
     // A throw terminates: the wait is no longer parked, so nothing else
     // could resume or abandon the coroutine.
-    ex.post(*c);
+    ex.post(std::move(c));
 
     // Balance the work_started() from start_wait
     if (service)
@@ -438,12 +447,16 @@ signal_op::operator()() noexcept
 inline void
 signal_op::destroy()
 {
-    // Embedded in posix_signal: the queued reference keeps it alive
-    // while the awaiting coroutine, which may own the set, is destroyed.
-    auto* c = std::exchange(cont, nullptr);
-    auto k  = std::move(keep);
-    if (c && c->h)
-        capy::abandon(*c);
+    // Embedded in posix_signal: copy out before releasing keep or
+    // unwinding the coroutine (which may own the set).
+    auto* service = std::exchange(svc, nullptr);
+    auto c        = std::move(cont);
+    auto k        = std::move(keep);
+    if (k)
+        static_cast<posix_signal*>(k.get())->disarm_stop();
+    c.reset();
+    if (service)
+        service->work_finished();
 }
 
 // posix_signal implementation
@@ -455,13 +468,13 @@ inline posix_signal::posix_signal(posix_signal_service& svc) noexcept
 
 inline std::coroutine_handle<>
 posix_signal::wait(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref d,
     std::stop_token token,
     std::error_code* ec,
     int* signal_out)
 {
-    pending_op_.cont          = &cont;
+    pending_op_.cont          = std::move(cont);
     pending_op_.d             = d;
     pending_op_.ec_out        = ec;
     pending_op_.signal_out    = signal_out;
@@ -473,7 +486,7 @@ posix_signal::wait(
     // Outside start_wait's lock on purpose: ~stop_callback blocks until a
     // concurrently running callback returns, and that callback takes
     // posix_signal_service::mutex_.
-    stop_cb_.reset();
+    disarm_stop();
 
     if (token.stop_requested())
     {
@@ -481,7 +494,7 @@ posix_signal::wait(
             *ec = make_error_code(capy::error::canceled);
         if (signal_out)
             *signal_out = 0;
-        d.post(*pending_op_.cont);
+        d.post(std::move(pending_op_.cont));
         // completion is always posted to scheduler queue, never inline.
         return std::noop_coroutine();
     }
@@ -491,7 +504,7 @@ posix_signal::wait(
     // above.
     svc_.reset_token_cancel(*this);
     if (token.stop_possible())
-        stop_cb_.emplace(token, token_canceller{this});
+        arm_stop(token);
 
     svc_.start_wait(*this, &pending_op_);
     // completion is always posted to scheduler queue, never inline.
@@ -551,7 +564,8 @@ posix_signal_service::shutdown()
     // ~posix_signal destroys an armed stop_cb_ whose ~stop_callback
     // waits on a token_canceller that takes mutex_.
     std::vector<posix_signal*> doomed;
-    std::vector<capy::continuation> parked;
+    capy::work_queue parked;
+    std::size_t parked_work = 0;
 
     {
         posix_signal_detail::signal_state* state =
@@ -571,11 +585,9 @@ posix_signal_service::shutdown()
             // drop: destroying it can destroy the set, which takes them.
             if (std::exchange(impl->waiting_, false))
             {
-                if (auto* c = std::exchange(impl->pending_op_.cont, nullptr))
-                {
-                    if (c->h)
-                        parked.push_back(*c);
-                }
+                impl->pending_op_.svc = nullptr;
+                parked.push(std::move(impl->pending_op_.cont));
+                ++parked_work;
             }
 
             while (auto* reg = impl->signals_)
@@ -615,8 +627,13 @@ posix_signal_service::shutdown()
             registrations_[i] = nullptr;
     }
 
-    for (auto& c : parked)
-        capy::abandon(c);
+    for (auto* impl : doomed)
+        impl->disarm_stop();
+
+    parked.clear();
+
+    for (std::size_t i = 0; i < parked_work; ++i)
+        sched_->work_finished();
 
     for (auto* impl : doomed)
         release(impl);
@@ -690,8 +707,24 @@ posix_signal_service::add_signal(
     // (same signal_set adding same signal twice with different flags)
     if (reg && reg->signal_number == signal_number)
     {
-        if (!posix_signal_detail::flags_compatible(reg->flags, flags))
+        if (!posix_signal_detail::flags_compatible(reg->flags, flags) ||
+            !posix_signal_detail::flags_compatible(
+                state->registered_flags[signal_number], flags))
             return make_error_code(std::errc::invalid_argument);
+        if ((state->registered_flags[signal_number] & signal_set::dont_care) &&
+            !(flags & signal_set::dont_care))
+        {
+            struct sigaction sa = {};
+            sa.sa_handler       = posix_signal_detail::corosio_posix_signal_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = posix_signal_detail::to_sigaction_flags(flags);
+            if (::sigaction(signal_number, &sa, nullptr) < 0)
+                return make_error_code(std::errc::invalid_argument);
+            state->registered_flags[signal_number] = flags;
+        }
+        if ((reg->flags & signal_set::dont_care) &&
+            !(flags & signal_set::dont_care))
+            reg->flags = flags;
         return {};
     }
 
@@ -710,8 +743,13 @@ posix_signal_service::add_signal(
     new_reg->owner         = &impl;
     new_reg->undelivered   = 0;
 
-    // Install signal handler on first global registration
-    if (state->registration_count[signal_number] == 0)
+    // Install signal handler on first global registration, or upgrade
+    // from dont_care when concrete flags are requested.
+    bool const install_handler =
+        state->registration_count[signal_number] == 0 ||
+        ((state->registered_flags[signal_number] & signal_set::dont_care) &&
+         !(flags & signal_set::dont_care));
+    if (install_handler)
     {
         struct sigaction sa = {};
         sa.sa_handler       = posix_signal_detail::corosio_posix_signal_handler;
@@ -724,7 +762,7 @@ posix_signal_service::add_signal(
             return make_error_code(std::errc::invalid_argument);
         }
 
-        // Store the flags used for first registration
+        // Store the concrete (or initial dont_care) flags.
         state->registered_flags[signal_number] = flags;
     }
 
@@ -864,11 +902,12 @@ posix_signal_service::cancel_wait(posix_signal& impl) noexcept
 
     if (was_waiting)
     {
+        impl.disarm_stop();
         if (op->ec_out)
             *op->ec_out = make_error_code(capy::error::canceled);
         if (op->signal_out)
             *op->signal_out = 0;
-        op->d.post(*op->cont);
+        op->d.post(std::move(op->cont));
         sched_->work_finished();
         sched_->cancel_posting_end();
     }
@@ -901,7 +940,7 @@ posix_signal_service::cancel_wait_token(posix_signal& impl) noexcept
             *op->ec_out = make_error_code(capy::error::canceled);
         if (op->signal_out)
             *op->signal_out = 0;
-        op->d.post(*op->cont);
+        op->d.post(std::move(op->cont));
         sched_->work_finished();
         sched_->cancel_posting_end();
     }
@@ -916,6 +955,9 @@ posix_signal::token_canceller::operator()() const noexcept
 inline void
 posix_signal_service::start_wait(posix_signal& impl, signal_op* op)
 {
+    bool was_cancelled = false;
+    bool post_op       = false;
+
     {
         std::lock_guard lock(mutex_);
 
@@ -923,50 +965,63 @@ posix_signal_service::start_wait(posix_signal& impl, signal_op* op)
         if (impl.cancelled_)
         {
             impl.cancelled_ = false;
+            was_cancelled   = true;
             if (op->ec_out)
                 *op->ec_out = make_error_code(capy::error::canceled);
             if (op->signal_out)
                 *op->signal_out = 0;
-            op->d.post(*op->cont);
-            return;
         }
-
-        // A stop request that arrived between wait() arming the callback
-        // and this lock: complete now rather than parking forever.
-        if (impl.token_cancelled_)
+        else if (impl.token_cancelled_)
         {
+            // A stop request that arrived between wait() arming the callback
+            // and this lock: complete now rather than parking forever.
             impl.token_cancelled_ = false;
+            was_cancelled         = true;
             if (op->ec_out)
                 *op->ec_out = make_error_code(capy::error::canceled);
             if (op->signal_out)
                 *op->signal_out = 0;
-            op->d.post(*op->cont);
-            return;
         }
-
-        // Check for queued signals first (signal arrived before wait started)
-        signal_registration* reg = impl.signals_;
-        while (reg)
+        else
         {
-            if (reg->undelivered > 0)
+            // Check for queued signals first (signal arrived before wait started)
+            signal_registration* reg = impl.signals_;
+            while (reg)
             {
-                --reg->undelivered;
-                op->signal_number = reg->signal_number;
-                // svc=nullptr: no work_finished needed since we never called work_started
-                op->svc = nullptr;
-                // The caller's wait() holds the handle's reference.
-                op->keep = detail::object_ref(&impl);
-                sched_->post(op);
-                return;
+                if (reg->undelivered > 0)
+                {
+                    --reg->undelivered;
+                    op->signal_number = reg->signal_number;
+                    // svc=nullptr: no work_finished needed since we never called work_started
+                    op->svc = nullptr;
+                    // The caller's wait() holds the handle's reference.
+                    op->keep = detail::object_ref(&impl);
+                    post_op  = true;
+                    break;
+                }
+                reg = reg->next_in_set;
             }
-            reg = reg->next_in_set;
-        }
 
-        // No queued signals - wait for delivery
-        impl.waiting_ = true;
-        // svc=this: signal_op::operator() will call work_finished() to balance this
-        op->svc = this;
-        sched_->work_started();
+            if (!post_op)
+            {
+                // No queued signals - wait for delivery
+                impl.waiting_ = true;
+                // svc=this: signal_op::operator() will call work_finished() to balance this
+                op->svc = this;
+                sched_->work_started();
+            }
+        }
+    }
+
+    if (was_cancelled)
+    {
+        impl.disarm_stop();
+        op->d.post(std::move(op->cont));
+    }
+    else if (post_op)
+    {
+        impl.disarm_stop();
+        sched_->post(op);
     }
 }
 

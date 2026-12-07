@@ -114,7 +114,7 @@ public:
     // -- io_stream::implementation --
 
     std::coroutine_handle<> read_some(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token,
@@ -122,7 +122,7 @@ public:
         std::size_t*) override;
 
     std::coroutine_handle<> write_some(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         buffer_param,
         std::stop_token,
@@ -202,11 +202,15 @@ public:
     capy::results<std::uint64_t>
     seek(std::int64_t offset, file_base::seek_basis origin) noexcept override
     {
-        int whence = SEEK_SET;
-        if (origin == file_base::seek_cur)
+        int whence;
+        if (origin == file_base::seek_set)
+            whence = SEEK_SET;
+        else if (origin == file_base::seek_cur)
             whence = SEEK_CUR;
         else if (origin == file_base::seek_end)
             whence = SEEK_END;
+        else
+            return {make_err(EINVAL), 0};
 
         file_off_t r = file_lseek(fd_, static_cast<file_off_t>(offset), whence);
         if (r == static_cast<file_off_t>(-1))
@@ -277,7 +281,7 @@ public:
 
 inline std::coroutine_handle<>
 uring_stream_file::read_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     buffer_param buffers,
     std::stop_token token,
@@ -285,7 +289,7 @@ uring_stream_file::read_some(
     std::size_t* bytes)
 {
     rd_.prepare(
-        cont, ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
+        std::move(cont), ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
         detail::object_ref(this), buffers, token);
     sched_->work_started();
 
@@ -312,7 +316,7 @@ uring_stream_file::read_some(
 
 inline std::coroutine_handle<>
 uring_stream_file::write_some(
-    capy::continuation& cont,
+    capy::coro_chain&& cont,
     capy::executor_ref ex,
     buffer_param buffers,
     std::stop_token token,
@@ -320,7 +324,7 @@ uring_stream_file::write_some(
     std::size_t* bytes)
 {
     wr_.prepare(
-        cont, ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
+        std::move(cont), ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
         detail::object_ref(this), buffers, token);
     sched_->work_started();
 

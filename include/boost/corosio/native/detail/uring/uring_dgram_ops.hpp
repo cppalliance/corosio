@@ -63,7 +63,7 @@ struct uring_dgram_send_op : uring_op
         `dest_addr_storage` with the destination address.
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         std::size_t* bytes,
@@ -77,7 +77,7 @@ struct uring_dgram_send_op : uring_op
         int flags,
         std::stop_token const& token) noexcept
     {
-        cont        = &awaiting;
+        cont        = std::move(awaiting);
         ex          = executor;
         ec_out      = ec;
         bytes_out   = bytes;
@@ -116,7 +116,7 @@ struct uring_dgram_send_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_dgram_send_op*>(base);
         self->res       = res;
@@ -195,13 +195,12 @@ struct uring_dgram_recv_op : uring_op
         the user's endpoint output. Connected-mode receivers should
         pass `source_fn = nullptr`.
 
-        A zero-iovec `buffers` argument yields `iovec_count == 0`;
-        the caller should push the slot onto `completed_ops_`
-        directly (bypassing the kernel) since `recvmsg` would
-        otherwise block forever.
+        A zero-iovec `buffers` argument yields `iovec_count == 0`
+        and still submits `recvmsg` so a 0-byte datagram is waited
+        for, dequeued, and has its source address captured.
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         std::size_t* bytes,
@@ -215,7 +214,7 @@ struct uring_dgram_recv_op : uring_op
         int flags,
         std::stop_token const& token) noexcept
     {
-        cont        = &awaiting;
+        cont        = std::move(awaiting);
         ex          = executor;
         ec_out      = ec;
         bytes_out   = bytes;
@@ -229,31 +228,20 @@ struct uring_dgram_recv_op : uring_op
 
         iovec_count = copy_to_iovec(buffers, iovecs);
 
-        msg = {};
-        // For the zero-iovec bypass path the caller pushes the slot
-        // straight onto completed_ops_; source_writer must NOT run in
-        // that case (no recvmsg ever happens, source_storage is empty
-        // and would clobber the user's endpoint). Arm the writer only
-        // when there's a real buffer AND the caller asked for it.
-        if (iovec_count > 0 && source_fn)
+        msg            = {};
+        msg.msg_iov    = iovecs;
+        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(iovec_count);
+        if (source_fn)
         {
-            msg.msg_iov    = iovecs;
-            msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(iovec_count);
-            source_storage = {};
-            source_len     = sizeof(source_storage);
-            msg.msg_name   = &source_storage;
+            source_storage    = {};
+            source_len        = sizeof(source_storage);
+            msg.msg_name      = &source_storage;
             msg.msg_namelen   = source_len;
             source_writer_ctx = source_ctx;
             source_writer     = source_fn;
         }
         else
         {
-            if (iovec_count > 0)
-            {
-                msg.msg_iov = iovecs;
-                msg.msg_iovlen =
-                    static_cast<decltype(msg.msg_iovlen)>(iovec_count);
-            }
             source_len        = 0;
             source_writer_ctx = nullptr;
             source_writer     = nullptr;
@@ -268,7 +256,7 @@ struct uring_dgram_recv_op : uring_op
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_dgram_recv_op*>(base);
         self->res       = res;
@@ -309,7 +297,8 @@ struct uring_dgram_recv_op : uring_op
 
         // Translate source storage into user's endpoint output (only on
         // success and only when the concrete socket type asked for it).
-        if (self->source_writer && self->res >= 0)
+        if (self->source_writer && self->res >= 0 &&
+            (self->res > 0 || !self->cancelled.load(std::memory_order_acquire)))
             self->source_writer(
                 self->source_writer_ctx, self->source_storage,
                 self->source_len);

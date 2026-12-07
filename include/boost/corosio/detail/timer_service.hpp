@@ -20,7 +20,6 @@
 #include <boost/corosio/detail/thread_local_ptr.hpp>
 #include <boost/capy/error.hpp>
 #include <boost/capy/ex/execution_context.hpp>
-#include <boost/capy/ex/abandon.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <system_error>
 
@@ -407,11 +406,10 @@ timer_service::shutdown()
     for (auto* w : waiters)
     {
         w->reset_stop_cb();
-        auto c = std::exchange(w->cont_, {});
+        auto c = std::move(w->cont_);
         sched_->work_finished();
         // Unwinding the frame also ends the node's storage
-        if (c.h)
-            capy::abandon(c);
+        c.reset();
     }
 
     for (auto* impl : impls)

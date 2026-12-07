@@ -141,18 +141,16 @@ A wait engages its stop callback before it is published as armed.
 
 ### 5.4 Executor queues
 
-A continuation handed to an executor is held by reference until the
-executor dequeues it. It must live in storage that outlives that
-window. The awaiting coroutine's frame does; an op's embedded storage
-does not, because the op is consumed when its completion is.
+A `capy::coro_chain` handed to an executor owns a pointer to the
+root `capy::chain_state` stored in the segment's root promise, which
+outlives every frame in the segment and every queue it sits in.
 
-So every awaitable owns its continuation and passes it to the
-implementation; ops only point at it. The continuation carries the
-owner of the awaiting coroutine's chain (`env->owner`), so a holder
-that gives it up at teardown passes it to `capy::abandon`, which
-unwinds the chain from its owner. An op embedded in an
-implementation that is queued in the scheduler (rather than handed to
-the kernel) still holds a reference, like any other in-flight op.
+Awaitables obtain an owning `coro_chain` via `env->park(h)` and move
+it into the operation (`coro_op::cont`). When a holder gives up a
+`coro_chain` at teardown, `c.reset()` (or `~coro_chain()`) unwinds the
+chain from its root. An op embedded in an implementation that is
+queued in the scheduler (rather than handed to the kernel) still holds
+a reference, like any other in-flight op.
 
 ### 5.5 Descriptor numbers
 
@@ -257,6 +255,6 @@ How the code meets each rule:
 | §5.2 multishot | Conforms. The fault harness still fakes terminal completions, so it swallows the real one that follows. |
 | §5.3 IOCP | Conforms: socket and acceptor initiators re-check cancellation before `on_pending`, as the handle initiators do. IOCP is checked only by Windows CI. |
 | §5.5 descriptor numbers | Conforms: posix file gate, uring flush before close or release, cancelled waits skip the probe on uring and the IOCP wait reactor. |
-| §5.4 executor queues | Conforms: every awaitable owns its continuation; no op embeds one. |
+| §5.4 executor queues | Conforms: every op owns a move-only `capy::coro_chain` backed by the root `capy::chain_state`. |
 | §6 teardown | Conforms on all backends. Implemented per backend with no shared statement. Every service gives up its work in `shutdown()` and posts nothing from its destructor, so every frame is destroyed before any service (`testShutdownDestroysFramesBeforeServices` in `teardown_destroy.cpp`). |
 | §7 recycling | Mixed. Some `reuse()` methods assert fields others reset. |

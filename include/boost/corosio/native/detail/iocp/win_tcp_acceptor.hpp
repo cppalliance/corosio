@@ -18,7 +18,7 @@
 
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/wait_type.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
@@ -41,6 +41,7 @@ class win_tcp_acceptor;
 struct accept_op : overlapped_op
 {
     SOCKET accepted_socket       = INVALID_SOCKET;
+    int accepted_family          = AF_UNSPEC;
     win_tcp_socket* peer_wrapper = nullptr;
     win_tcp_acceptor& acceptor;
     SOCKET listen_socket                 = INVALID_SOCKET;
@@ -123,14 +124,14 @@ public:
     win_tcp_service& socket_service() noexcept;
 
     std::coroutine_handle<> accept(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         std::stop_token token,
         std::error_code* ec,
         io_object::implementation** impl_out) override;
 
     std::coroutine_handle<> wait(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref d,
         wait_type w,
         std::stop_token token,

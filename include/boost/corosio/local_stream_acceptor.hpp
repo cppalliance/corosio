@@ -29,7 +29,7 @@
 
 #include <cassert>
 #include <concepts>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 #include <coroutine>
 #include <cstddef>
@@ -88,9 +88,9 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         wait_type w_;
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            return acc_.get().wait(cont, ex, w_, token_, &ec_);
+            return acc_.get().wait(std::move(cont), ex, w_, token_, &ec_);
         }
     };
 
@@ -110,10 +110,10 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return acc_.get().accept(
-                cont, ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
         }
 
     public:
@@ -128,12 +128,7 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         [[nodiscard]] capy::results<local_stream_socket>
         await_resume() const noexcept
         {
-            if (this->ec_ || !peer_impl_)
-                return {this->ec_, local_stream_socket()};
-
-            local_stream_socket peer(acc_.ctx_);
-            reset_peer_impl(peer, std::exchange(peer_impl_, nullptr));
-            return {this->ec_, std::move(peer)};
+            return take_peer(acc_, this->ec_, peer_impl_);
         }
     };
 
@@ -156,10 +151,10 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return acc_.get().accept(
-                cont, ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
         }
 
     public:
@@ -576,7 +571,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> accept(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             std::stop_token token,
             std::error_code* ec,
@@ -587,8 +582,7 @@ public:
             Completes when the listen socket becomes ready for
             the specified direction. No connection is consumed.
 
-            @param cont Continuation to resume on completion; it lives in
-                the awaiting frame until then.
+            @param cont Coroutine chain to resume on completion.
             @param ex Executor for dispatching the completion.
             @param w The direction to wait on.
             @param token Stop token for cancellation.
@@ -597,7 +591,7 @@ public:
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> wait(
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             wait_type w,
             std::stop_token token,
@@ -717,6 +711,12 @@ protected:
         if (impl)
             peer.h_.reset(impl);
     }
+
+    /// Take ownership of an accepted peer without constructing a throwaway socket.
+    static capy::results<local_stream_socket> take_peer(
+        local_stream_acceptor& acc,
+        std::error_code ec,
+        io_object::implementation*& impl) noexcept;
 
     /// Close and release a non-null accepted peer no socket took over.
     static void discard_peer(

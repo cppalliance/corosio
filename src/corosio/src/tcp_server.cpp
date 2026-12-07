@@ -180,20 +180,41 @@ tcp_server::start()
 
     // The completion runs once the loop's frame is done with its
     // listener, so a close from here cannot race the loop.
-    for (std::size_t i = 0; i < im.ports.size(); ++i)
-        capy::run_async(st_->ex, token, [st = state_ref(st_), i]() {
-            auto& im   = *st->impl_;
-            bool close = false;
-            {
-                std::lock_guard lock(im.join_mutex);
-                im.loop_running[i] = false;
-                close              = im.discarded;
-                if (--st->active_accepts == 0)
-                    im.join_cv.notify_all();
-            }
-            if (close)
-                im.ports[i].close();
-        })(do_accept(state_ref(st_), im.ports[i]));
+    std::size_t launched = 0;
+    try
+    {
+        for (; launched < im.ports.size(); ++launched)
+        {
+            auto const i = launched;
+            capy::run_async(st_->ex, token, [st = state_ref(st_), i]() {
+                auto& im   = *st->impl_;
+                bool close = false;
+                {
+                    std::lock_guard lock(im.join_mutex);
+                    im.loop_running[i] = false;
+                    close              = im.discarded;
+                    if (--st->active_accepts == 0)
+                        im.join_cv.notify_all();
+                }
+                if (close)
+                    im.ports[i].close();
+            })(do_accept(state_ref(st_), im.ports[i]));
+        }
+    }
+    catch (...)
+    {
+        {
+            std::lock_guard lock(im.join_mutex);
+            for (std::size_t j = launched; j < im.ports.size(); ++j)
+                im.loop_running[j] = false;
+            st_->active_accepts -= im.ports.size() - launched;
+            if (st_->active_accepts == 0)
+                im.join_cv.notify_all();
+        }
+        if (launched == 0)
+            st_->running = false;
+        throw;
+    }
 }
 
 void
@@ -215,6 +236,8 @@ tcp_server::stop()
 void
 tcp_server::join()
 {
+    if (!st_)
+        return;
     auto& im = *st_->impl_;
     std::unique_lock lock(im.join_mutex);
     im.join_cv.wait(lock, [this] { return st_->active_accepts == 0; });

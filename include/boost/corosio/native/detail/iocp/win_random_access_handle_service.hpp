@@ -60,7 +60,7 @@ public:
 
     std::coroutine_handle<> read_some_at(
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         std::stop_token token,
@@ -68,12 +68,12 @@ public:
         std::size_t* bytes) override
     {
         return internal_.read_some_at(
-            offset, cont, ex, buf, std::move(token), ec, bytes);
+            offset, std::move(cont), ex, buf, std::move(token), ec, bytes);
     }
 
     std::coroutine_handle<> write_some_at(
         std::uint64_t offset,
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param buf,
         std::stop_token token,
@@ -81,7 +81,7 @@ public:
         std::size_t* bytes) override
     {
         return internal_.write_some_at(
-            offset, cont, ex, buf, std::move(token), ec, bytes);
+            offset, std::move(cont), ex, buf, std::move(token), ec, bytes);
     }
 
     native_handle_type native_handle() const noexcept override

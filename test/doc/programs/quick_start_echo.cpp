@@ -16,7 +16,7 @@
 #include <boost/corosio/tcp_server.hpp>
 #include <boost/capy/task.hpp>
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/write.hpp>
+#include <boost/capy/io/write.hpp>
 
 namespace corosio = boost::corosio;
 namespace capy    = boost::capy;

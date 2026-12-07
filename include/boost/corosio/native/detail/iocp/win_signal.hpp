@@ -22,12 +22,14 @@
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
 #include <boost/corosio/io/io_object.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/corosio/native/detail/iocp/win_mutex.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <system_error>
@@ -47,8 +49,8 @@ enum
 /** Signal wait operation state. */
 struct signal_op : scheduler_op
 {
-    /// The awaitable's continuation; see coro_op::cont.
-    capy::continuation* cont = nullptr;
+    /// The awaitable's coroutine chain; see coro_op::cont.
+    capy::coro_chain cont;
     capy::executor_ref d;
     /// Holds the owning set while this op sits in the scheduler queue.
     detail::object_ref keep;
@@ -111,10 +113,14 @@ class win_signal final
 
     /** Armed for the duration of one wait; see wait().
 
-        Never reset while the service's mutex is held: ~stop_callback
-        blocks until a concurrently running callback returns, and that
-        callback takes the same mutex.
+        Guarded by `stop_mutex_` so completion/cancellation paths can
+        disarm concurrently with `destroy()`. Never acquire `stop_mutex_`
+        while holding the service's mutex or `signal_state::mutex`, and
+        never acquire it inside `token_canceller`: ~stop_callback blocks
+        until a concurrently running callback returns, and that callback
+        takes the service mutex.
     */
+    mutable win_mutex stop_mutex_;
     std::optional<std::stop_callback<token_canceller>> stop_cb_;
 
     /** Set when a stop request arrives for the current wait.
@@ -140,7 +146,7 @@ public:
     void reuse() noexcept;
 
     std::coroutine_handle<> wait(
-        capy::continuation&,
+        capy::coro_chain&&,
         capy::executor_ref,
         std::stop_token,
         std::error_code*,
@@ -151,10 +157,25 @@ public:
     std::error_code clear() override;
     void cancel() noexcept override;
 
-    /// Disarm the wait's stop callback. Called before teardown.
+    /// Arm the wait's stop callback. Must not be called under service locks.
+    void arm_stop(std::stop_token const& token)
+    {
+        std::lock_guard<win_mutex> lock(stop_mutex_);
+        stop_cb_.emplace(token, token_canceller{this});
+    }
+
+    /// Disarm the wait's stop callback. Must not be called under service locks.
     void disarm_stop() noexcept
     {
+        std::lock_guard<win_mutex> lock(stop_mutex_);
         stop_cb_.reset();
+    }
+
+    /// Return true if a stop callback is currently armed.
+    bool stop_armed() const noexcept
+    {
+        std::lock_guard<win_mutex> lock(stop_mutex_);
+        return stop_cb_.has_value();
     }
 };
 

@@ -19,7 +19,7 @@
 #include <boost/corosio/native/detail/uring/uring_socket_ops.hpp>
 #include <boost/corosio/native/detail/coro_op_complete.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
-#include <boost/capy/ex/abandon.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 
 #include <cstdint>
 #include <utility>
@@ -66,7 +66,7 @@ public:
         offset for random-access files.
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         std::size_t* bytes,
@@ -77,7 +77,7 @@ public:
         buffer_param buffers,
         std::stop_token const& token) noexcept
     {
-        cont         = &awaiting;
+        cont         = std::move(awaiting);
         ex           = executor;
         ec_out       = ec;
         bytes_out    = bytes;
@@ -101,7 +101,11 @@ public:
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(
+        uring_op* base,
+        int res,
+        unsigned flags,
+        capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_file_read_op_base*>(base);
         self->res       = res;
@@ -169,18 +173,17 @@ struct uring_random_access_read_op : uring_file_read_op_base
         if (owner == nullptr)
         {
             auto keep = std::move(self->object_ref_);
-            auto* c   = std::exchange(self->cont, nullptr);
+            auto c    = std::move(self->cont);
             delete self;
-            if (c && c->h)
-                capy::abandon(*c);
+            c.reset();
             return;
         }
 
         finish(self);
-        auto* c = self->cont;
+        auto c  = std::move(self->cont);
         auto ex = self->ex;
         delete self;
-        dispatch_coro(ex, *c).resume();
+        dispatch_coro(ex, std::move(c)).resume();
     }
 };
 
@@ -214,7 +217,7 @@ public:
         See uring_file_read_op_base::prepare for the offset convention.
     */
     void prepare(
-        capy::continuation& awaiting,
+        capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
         std::size_t* bytes,
@@ -225,7 +228,7 @@ public:
         buffer_param buffers,
         std::stop_token const& token) noexcept
     {
-        cont         = &awaiting;
+        cont         = std::move(awaiting);
         ex           = executor;
         ec_out       = ec;
         bytes_out    = bytes;
@@ -249,7 +252,11 @@ public:
     }
 
     static void
-    do_cqe(uring_op* base, int res, unsigned flags, ready_queue& local) noexcept
+    do_cqe(
+        uring_op* base,
+        int res,
+        unsigned flags,
+        capy::work_queue& local) noexcept
     {
         auto* self      = static_cast<uring_file_write_op_base*>(base);
         self->res       = res;
@@ -313,18 +320,17 @@ struct uring_random_access_write_op : uring_file_write_op_base
         if (owner == nullptr)
         {
             auto keep = std::move(self->object_ref_);
-            auto* c   = std::exchange(self->cont, nullptr);
+            auto c    = std::move(self->cont);
             delete self;
-            if (c && c->h)
-                capy::abandon(*c);
+            c.reset();
             return;
         }
 
         finish(self);
-        auto* c = self->cont;
+        auto c  = std::move(self->cont);
         auto ex = self->ex;
         delete self;
-        dispatch_coro(ex, *c).resume();
+        dispatch_coro(ex, std::move(c)).resume();
     }
 };
 

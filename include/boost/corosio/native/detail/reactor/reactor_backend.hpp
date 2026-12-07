@@ -47,7 +47,7 @@ reactor_acceptor_impl<
     AccImplBase,
     Endpoint>::
     accept(
-        capy::continuation& cont,
+        capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token token,
         std::error_code* ec,
@@ -55,7 +55,7 @@ reactor_acceptor_impl<
 {
     auto& op = this->acc_;
     op.reset();
-    op.cont     = &cont;
+    op.cont     = std::move(cont);
     op.ex       = ex;
     op.ec_out   = ec;
     op.impl_out = impl_out;
@@ -125,7 +125,7 @@ reactor_acceptor_impl<
             }
             // Completed without parking: nothing left for a stop to cancel.
             op.stop_cb.reset();
-            return dispatch_coro(ex, cont);
+            return dispatch_coro(ex, std::move(op.cont));
         }
 
         op.accepted_fd  = accepted;

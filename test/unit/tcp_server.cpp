@@ -17,7 +17,7 @@
 #include <boost/corosio/test/socket_pair.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/buffers.hpp>
-#include <boost/capy/ex/abandon.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
@@ -535,6 +535,160 @@ struct tcp_server_test
 
         b = std::move(a);
         BOOST_TEST_EQ(b.local_endpoint().port(), port_a);
+    }
+
+    void testJoinMovedFrom()
+    {
+        io_context ioc(Backend);
+        test_server src(ioc);
+        test_server dst(std::move(src));
+        src.join();
+        BOOST_TEST_PASS();
+    }
+
+    // Executor that forwards to io_context's executor, throwing on
+    // a designated dispatch call.
+    struct throwing_dispatch_executor
+    {
+        io_context::executor_type inner_;
+        int* dispatches_;
+        int* throw_on_;
+
+        bool operator==(throwing_dispatch_executor const& o) const noexcept
+        {
+            return inner_ == o.inner_ && dispatches_ == o.dispatches_;
+        }
+
+        io_context& context() const noexcept
+        {
+            return inner_.context();
+        }
+
+        void on_work_started() const noexcept
+        {
+            inner_.on_work_started();
+        }
+
+        void on_work_finished() const noexcept
+        {
+            inner_.on_work_finished();
+        }
+
+        std::coroutine_handle<> dispatch(capy::coro_chain&& c) const
+        {
+            if (++(*dispatches_) == *throw_on_)
+                throw std::runtime_error("dispatch");
+            return inner_.dispatch(std::move(c));
+        }
+
+        void post(capy::work_item&& w) const
+        {
+            inner_.post(std::move(w));
+        }
+    };
+
+    void testStartThrowsRollsBackActiveAccepts()
+    {
+        // Case 1: first accept loop launch throws (0 launched).
+        {
+            io_context ioc(Backend);
+            int dispatches = 0;
+            int throw_on   = 1;
+
+            class srv_t : public tcp_server
+            {
+            public:
+                srv_t(io_context& ctx, throwing_dispatch_executor ex)
+                    : tcp_server(ctx, ex)
+                {
+                    set_workers(make_test_workers(ctx, 1));
+                }
+            };
+
+            srv_t srv(
+                ioc,
+                throwing_dispatch_executor{
+                    ioc.get_executor(), &dispatches, &throw_on});
+            BOOST_TEST(!srv.bind(endpoint(ipv4_address::loopback(), 0)));
+
+            BOOST_TEST_THROWS(srv.start(), std::runtime_error);
+            BOOST_TEST_EQ(dispatches, 1);
+
+            // Server should be back in stopped state with active_accepts == 0
+            // so a subsequent start() launches normally.
+            throw_on = 0;
+            bool restarted = false;
+            try
+            {
+                srv.start();
+                restarted = true;
+            }
+            catch (...)
+            {
+            }
+            BOOST_TEST(restarted);
+            BOOST_TEST_EQ(dispatches, 2);
+            if (restarted && dispatches == 2)
+            {
+                srv.stop();
+                ioc.restart();
+                ioc.run();
+                srv.join();
+            }
+        }
+
+        // Case 2: second of two accept loop launches throws (1 launched).
+        {
+            io_context ioc(Backend);
+            int dispatches = 0;
+            int throw_on   = 2;
+
+            class srv_t : public tcp_server
+            {
+            public:
+                srv_t(io_context& ctx, throwing_dispatch_executor ex)
+                    : tcp_server(ctx, ex)
+                {
+                    set_workers(make_test_workers(ctx, 2));
+                }
+            };
+
+            srv_t srv(
+                ioc,
+                throwing_dispatch_executor{
+                    ioc.get_executor(), &dispatches, &throw_on});
+            BOOST_TEST(!srv.bind(endpoint(ipv4_address::loopback(), 0)));
+            BOOST_TEST(!srv.bind(endpoint(ipv4_address::loopback(), 0)));
+
+            BOOST_TEST_THROWS(srv.start(), std::runtime_error);
+            BOOST_TEST_EQ(dispatches, 2);
+
+            // Stop and drain the 1 launched accept loop.
+            throw_on = 0;
+            srv.stop();
+            ioc.restart();
+            ioc.run();
+
+            // active_accepts must be 0 now, so start() succeeds without
+            // throwing "previous session not joined" and join() does not hang.
+            bool restarted = false;
+            try
+            {
+                srv.start();
+                restarted = true;
+            }
+            catch (...)
+            {
+            }
+            BOOST_TEST(restarted);
+            if (restarted)
+            {
+                srv.stop();
+                ioc.restart();
+                ioc.run();
+                srv.join();
+            }
+        }
     }
 
     void testLauncherDtorReturnsWorker()
@@ -1479,7 +1633,7 @@ struct tcp_server_test
     struct held_executor
     {
         io_context* ctx_;
-        std::deque<capy::continuation>* q_;
+        std::deque<capy::work_item>* q_;
 
         bool operator==(held_executor const& o) const noexcept
         {
@@ -1494,15 +1648,15 @@ struct tcp_server_test
         void on_work_started() const noexcept {}
         void on_work_finished() const noexcept {}
 
-        std::coroutine_handle<> dispatch(capy::continuation& c) const
+        std::coroutine_handle<> dispatch(capy::coro_chain&& c) const
         {
-            q_->push_back(c);
+            q_->push_back(std::move(c));
             return std::noop_coroutine();
         }
 
-        void post(capy::continuation& c) const
+        void post(capy::work_item&& w) const
         {
-            q_->push_back(c);
+            q_->push_back(std::move(w));
         }
     };
 
@@ -1532,12 +1686,12 @@ struct tcp_server_test
             --*work_;
         }
 
-        std::coroutine_handle<> dispatch(capy::continuation&) const
+        std::coroutine_handle<> dispatch(capy::coro_chain&&) const
         {
             throw std::runtime_error("dispatch");
         }
 
-        void post(capy::continuation&) const
+        void post(capy::work_item&&) const
         {
             throw std::runtime_error("post");
         }
@@ -1655,7 +1809,7 @@ struct tcp_server_test
     void testQueuedAcceptLoopHopGivenUp()
     {
         io_context ioc(Backend);
-        std::deque<capy::continuation> q;
+        std::deque<capy::work_item> q;
         bool launched = false;
 
         class server : public tcp_server
@@ -1674,9 +1828,9 @@ struct tcp_server_test
         {
             while (n-- != 0 && !q.empty())
             {
-                auto c = q.front();
+                auto c = std::move(q.front());
                 q.pop_front();
-                c.h.resume();
+                c.resume();
             }
         };
 
@@ -1690,9 +1844,9 @@ struct tcp_server_test
             run_queued(q.size()); // the loop hops back, and stays queued
             while (!q.empty())
             {
-                auto c = q.front();
+                auto c = std::move(q.front());
                 q.pop_front();
-                capy::abandon(c);
+                c.reset();
             }
         }
         BOOST_TEST(!launched);
@@ -2191,6 +2345,8 @@ struct tcp_server_test
         testRelistenAfterClose();
         testMoveConstruct();
         testMoveAssign();
+        testStartThrowsRollsBackActiveAccepts();
+        testJoinMovedFrom();
         testLocalEndpointOutOfRange();
         testWaitersWakeOnWorkerReturn();
         testLauncherDoubleInvokeThrows();

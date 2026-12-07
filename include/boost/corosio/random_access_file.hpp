@@ -18,7 +18,7 @@
 #include <boost/corosio/error.hpp>
 #include <boost/corosio/file_base.hpp>
 #include <boost/corosio/io/io_object.hpp>
-#include <boost/capy/continuation.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/results.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/ex/execution_context.hpp>
@@ -85,7 +85,7 @@ public:
         */
         virtual std::coroutine_handle<> read_some_at(
             std::uint64_t offset,
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             detail::buffer_param buf,
             std::stop_token token,
@@ -95,8 +95,7 @@ public:
         /** Initiate a write at the given offset.
 
             @param offset Byte offset into the file.
-            @param cont The awaiting coroutine's continuation. It must
-                stay valid until `cont.h` is resumed through @p ex.
+            @param cont The awaiting coroutine's chain handle.
             @param ex Executor for dispatching the completion.
             @param buf The buffer to write from.
             @param token Stop token for cancellation.
@@ -106,7 +105,7 @@ public:
         */
         virtual std::coroutine_handle<> write_some_at(
             std::uint64_t offset,
-            capy::continuation& cont,
+            capy::coro_chain&& cont,
             capy::executor_ref ex,
             detail::buffer_param buf,
             std::stop_token token,
@@ -183,14 +182,11 @@ public:
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
-            // The continuation lives in the awaiting frame, which stays
-            // put until resumption -- unlike the per-call op, which is
-            // freed before the coroutine runs.
             return f_.get().read_some_at(
-                offset_, cont, ex, buffers_, this->token_, &this->ec_,
-                &this->bytes_);
+                offset_, std::move(cont), ex, buffers_, this->token_,
+                &this->ec_, &this->bytes_);
         }
     };
 
@@ -222,11 +218,11 @@ public:
         }
 
         std::coroutine_handle<>
-        dispatch(capy::continuation& cont, capy::executor_ref ex) const
+        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
         {
             return f_.get().write_some_at(
-                offset_, cont, ex, buffers_, this->token_, &this->ec_,
-                &this->bytes_);
+                offset_, std::move(cont), ex, buffers_, this->token_,
+                &this->ec_, &this->bytes_);
         }
     };
 
