@@ -15,6 +15,7 @@
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/delay.hpp>
+#include <boost/corosio/timeout.hpp>
 
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/concept/context_awaitable.hpp>
@@ -808,7 +809,9 @@ struct awaitable_op_state
 
             if(!ec)
                 ex::set_value(std::move(rcvr_));
-            else if(ec == std::errc::operation_canceled)
+            else if(
+                ec == capy::cond::canceled ||
+                ec == std::errc::operation_canceled)
                 ex::set_stopped(std::move(rcvr_));
             else
                 ex::set_error(std::move(rcvr_), ec);
@@ -1112,6 +1115,14 @@ struct results_awaitable_sender
         return detail::awaitable_op_state<CtxAw, Receiver, true>(
             std::move(aw_), std::move(rcvr));
     }
+
+    template<class Receiver>
+    auto connect(Receiver rcvr) const&
+        -> detail::awaitable_op_state<CtxAw, Receiver, true>
+    {
+        return detail::awaitable_op_state<CtxAw, Receiver, true>(
+            aw_, std::move(rcvr));
+    }
 };
 
 template<class CtxAw>
@@ -1190,9 +1201,30 @@ inline auto async_resolve(
         std::move(aw), out);
 }
 
+template<class Socket, capy::MutableBufferSequence MB, class Rep, class Period>
+auto async_read_some_for(
+    Socket& sock,
+    MB const& buf,
+    std::size_t* bytes_out,
+    std::chrono::duration<Rep, Period> dur)
+{
+    auto aw = corosio::timeout(sock.read_some(buf), dur);
+    return out_awaitable<decltype(aw), std::size_t*>(
+        std::move(aw), bytes_out);
+}
+
 inline auto async_connect(corosio::tcp_socket& sock, corosio::endpoint ep)
 {
     return as_sender(sock.connect(ep));
+}
+
+template<class Rep, class Period>
+auto async_connect_for(
+    corosio::tcp_socket& sock,
+    corosio::endpoint ep,
+    std::chrono::duration<Rep, Period> dur)
+{
+    return as_sender(corosio::timeout(sock.connect(ep), dur));
 }
 
 inline auto async_accept(
@@ -1298,7 +1330,9 @@ struct split_ec_sender
         {
             if(!ec)
                 ex::set_value(std::move(rcvr_));
-            else if(ec == std::errc::operation_canceled)
+            else if(
+                ec == capy::cond::canceled ||
+                ec == std::errc::operation_canceled)
                 ex::set_stopped(std::move(rcvr_));
             else
                 ex::set_error(std::move(rcvr_), ec);
@@ -1637,6 +1671,124 @@ template<class Sender>
 auto await_sender(Sender&& sndr)
 {
     return sender_awaitable<std::decay_t<Sender>>(std::forward<Sender>(sndr));
+}
+
+// ---------------------------------------------------------------------------
+// Single-thread outcome receiver + synchronous io_context runner
+// ---------------------------------------------------------------------------
+
+struct sender_outcome
+{
+    bool succeeded = false;
+    bool stopped = false;
+    std::error_code ec{};
+    std::exception_ptr eptr{};
+
+    bool has_error() const noexcept
+    {
+        return static_cast<bool>(ec) || static_cast<bool>(eptr);
+    }
+};
+
+struct noop_done
+{
+    void operator()() const noexcept {}
+};
+
+template<class OnDone = noop_done, class StopToken = std::stop_token>
+struct outcome_receiver
+{
+    using receiver_concept = ex::receiver_t;
+
+    io_scheduler sched;
+    StopToken st{};
+    sender_outcome* out = nullptr;
+    OnDone on_done{};
+
+    struct env_t
+    {
+        io_scheduler sched;
+        StopToken st;
+
+        auto query(ex::get_start_scheduler_t const&) const noexcept
+            -> io_scheduler { return sched; }
+        auto query(ex::get_scheduler_t const&) const noexcept
+            -> io_scheduler { return sched; }
+        auto query(ex::get_stop_token_t const&) const noexcept
+            -> StopToken { return st; }
+    };
+
+    env_t get_env() const noexcept { return {sched, st}; }
+
+    void set_value() && noexcept
+    {
+        if(out)
+            out->succeeded = true;
+        on_done();
+    }
+
+    template<class E>
+    void set_error(E&& e) && noexcept
+    {
+        if(out)
+        {
+            if constexpr (std::is_same_v<std::decay_t<E>, std::error_code>)
+                out->ec = e;
+            else if constexpr (std::is_same_v<std::decay_t<E>, std::exception_ptr>)
+                out->eptr = std::move(e);
+            else
+                out->eptr = std::make_exception_ptr(std::forward<E>(e));
+        }
+        on_done();
+    }
+
+    void set_stopped() && noexcept
+    {
+        if(out)
+            out->stopped = true;
+        on_done();
+    }
+};
+
+template<class StopToken, class OnDone>
+outcome_receiver(io_scheduler, StopToken, sender_outcome*, OnDone)
+    -> outcome_receiver<OnDone, StopToken>;
+
+template<class OnDone = noop_done>
+auto make_outcome_receiver(
+    io_scheduler sched,
+    sender_outcome* out,
+    OnDone on_done = {})
+{
+    return outcome_receiver<OnDone, std::stop_token>{
+        sched, std::stop_token{}, out, std::move(on_done)};
+}
+
+template<class StopToken, class OnDone = noop_done>
+auto make_outcome_receiver(
+    io_scheduler sched,
+    StopToken st,
+    sender_outcome* out,
+    OnDone on_done = {})
+{
+    return outcome_receiver<OnDone, StopToken>{
+        sched, std::move(st), out, std::move(on_done)};
+}
+
+template<class Sender, class StopToken = std::stop_token>
+sender_outcome run_sender(
+    corosio::io_context& ioc,
+    Sender&& sndr,
+    StopToken st = {})
+{
+    sender_outcome out;
+    auto op = ex::connect(
+        ex::starts_on(io_scheduler{ioc}, std::forward<Sender>(sndr)),
+        outcome_receiver<noop_done, StopToken>{
+            io_scheduler{ioc}, std::move(st), &out, {}});
+    ex::start(op);
+    ioc.run();
+    return out;
 }
 
 } // namespace corosio_exec
