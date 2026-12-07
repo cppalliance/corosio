@@ -136,7 +136,7 @@ protected:
         bool& ready_flag,
         bool is_write_direction = false) noexcept
     {
-        svc_.work_started();
+        svc_.scheduler().work_started_for_io();
         if (park_op(op, desc_slot, ready_flag, is_write_direction))
             return;
         // Posted after the descriptor lock is released: the scheduler

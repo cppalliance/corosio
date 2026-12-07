@@ -454,6 +454,26 @@ struct epoll_faults
         BOOST_TEST_EQ(leaked, 0);
     }
 
+    // Arming timers from a handler on the loop while no thread is
+    // blocked in epoll_wait marks timerfd_stale_ without writing to the
+    // wakeup eventfd.
+    void testOnLoopTimerSkipsEventfdWrite()
+    {
+        io_context ioc(epoll);
+        std::size_t writes = 1;
+        bool done          = false;
+        fault_scope f(sys::write, EIO, 1u << 30);
+        auto body = [&]() -> capy::task<> {
+            auto [ec] = co_await corosio::delay(std::chrono::milliseconds(1));
+            writes    = f.count();
+            done      = !ec;
+        };
+        capy::run_async(ioc.get_executor())(body());
+        ioc.run();
+        BOOST_TEST_EQ(writes, 0u);
+        BOOST_TEST(done);
+    }
+
     void run()
     {
         if (skip_under_valgrind())
@@ -469,6 +489,7 @@ struct epoll_faults
         testAcceptorAssignRegisterFails();
         testPostedAcceptFails();
         testPostedAcceptRegisterFails();
+        testOnLoopTimerSkipsEventfdWrite();
     }
 };
 

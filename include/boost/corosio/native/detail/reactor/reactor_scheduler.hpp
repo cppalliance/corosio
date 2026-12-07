@@ -202,12 +202,24 @@ public:
     /// Decrement the outstanding work count, stopping on zero.
     void work_finished() noexcept override;
 
+    /** Increment outstanding work for a newly parked I/O operation.
+
+        In single-threaded mode on the scheduler thread, batches the
+        increment into `private_outstanding_work` so `work_cleanup`
+        cancels it against the running handler's own work unit without
+        atomic operations.
+    */
+    void work_started_for_io() noexcept;
+
     /** Reset the thread's inline completion budget.
 
         Called at the start of each posted completion handler to
         grant a fresh budget for speculative inline completions.
     */
     void reset_inline_budget() const noexcept;
+
+    /// Reset the inline completion budget on an already-known context frame.
+    void reset_inline_budget(context_type& ctx) const noexcept;
 
     /** Consume one unit of inline budget if available.
 
@@ -329,11 +341,38 @@ protected:
         ~task_cleanup();
     };
 
-    mutable mutex_type mutex_{true};
+    // Runtime-configurable reactor tuning parameters.
+    // Defaults match the library's built-in values.
+    unsigned max_events_per_poll_   = 128;
+    unsigned inline_budget_initial_ = 2;
+    unsigned inline_budget_max_     = 16;
+    unsigned unassisted_budget_     = 4;
+
+    std::atomic<bool> stopped_{false};
+
+    /// Sentinel op that triggers a reactor poll when dequeued.
+    struct task_op final : scheduler_op
+    {
+        // LCOV_EXCL_START: the sentinel is intercepted by pointer
+        // identity; its virtuals exist for vtable completeness.
+        void operator()() override {}
+        void destroy() override {}
+        // LCOV_EXCL_STOP
+    };
+    task_op task_op_;
+
+    alignas(64) mutable std::atomic<std::int64_t> outstanding_work_{0};
+
+    /// Bit 0 of `state_`: set when the condvar should be signaled.
+    static constexpr std::size_t signaled_bit = 1;
+
+    /// Increment per waiting thread in `state_`.
+    static constexpr std::size_t waiter_increment = 2;
+
+    alignas(64) mutable mutex_type mutex_{true};
     mutable event_type cond_{true};
     mutable capy::work_queue completed_ops_;
-    mutable std::atomic<std::int64_t> outstanding_work_{0};
-    std::atomic<bool> stopped_{false};
+    mutable std::size_t state_ = 0;
     mutable std::atomic<bool> task_running_{false};
     mutable bool task_interrupted_ = false;
     // Set while the sentinel waits behind queued handlers (guarded by
@@ -353,31 +392,6 @@ protected:
     /// Move what an enclosing handler on this thread queued privately
     /// to the shared queue. @pre `mutex_` is held.
     void adopt_enclosing_work(context_type const& ctx);
-
-    // Runtime-configurable reactor tuning parameters.
-    // Defaults match the library's built-in values.
-    unsigned max_events_per_poll_   = 128;
-    unsigned inline_budget_initial_ = 2;
-    unsigned inline_budget_max_     = 16;
-    unsigned unassisted_budget_     = 4;
-
-    /// Bit 0 of `state_`: set when the condvar should be signaled.
-    static constexpr std::size_t signaled_bit = 1;
-
-    /// Increment per waiting thread in `state_`.
-    static constexpr std::size_t waiter_increment = 2;
-    mutable std::size_t state_                    = 0;
-
-    /// Sentinel op that triggers a reactor poll when dequeued.
-    struct task_op final : scheduler_op
-    {
-        // LCOV_EXCL_START: the sentinel is intercepted by pointer
-        // identity; its virtuals exist for vtable completeness.
-        void operator()() override {}
-        void destroy() override {}
-        // LCOV_EXCL_STOP
-    };
-    task_op task_op_;
 
     /** Run the platform-specific reactor poll.
 
@@ -491,37 +505,41 @@ reactor_scheduler::configure_reactor(
 }
 
 inline void
+reactor_scheduler::reset_inline_budget(context_type& ctx) const noexcept
+{
+    if (inline_budget_max_ == 0)
+        return;
+
+    // Cap when no other thread absorbed queued work
+    if (ctx.unassisted)
+    {
+        ctx.inline_budget_max = static_cast<int>(unassisted_budget_);
+        ctx.inline_budget     = static_cast<int>(unassisted_budget_);
+        return;
+    }
+    // Ramp up when previous cycle fully consumed budget.
+    // max(1, ...) ensures the doubling escapes zero.
+    // Doubled in a wider type: the cap may be as large as INT_MAX.
+    if (ctx.inline_budget == 0)
+    {
+        long long const doubled = 2LL * (std::max)(1, ctx.inline_budget_max);
+        long long const cap     = inline_budget_max_;
+        ctx.inline_budget_max   = static_cast<int>((std::min)(doubled, cap));
+    }
+    else if (ctx.inline_budget < ctx.inline_budget_max)
+    {
+        ctx.inline_budget_max = static_cast<int>(inline_budget_initial_);
+    }
+    ctx.inline_budget = ctx.inline_budget_max;
+}
+
+inline void
 reactor_scheduler::reset_inline_budget() const noexcept
 {
-    // When budget is disabled (max==0), all paths below would no-op
-    // (inline_budget stays 0). Skip the TLS lookup entirely.
     if (inline_budget_max_ == 0)
         return;
     if (auto* ctx = reactor_find_context(this))
-    {
-        // Cap when no other thread absorbed queued work
-        if (ctx->unassisted)
-        {
-            ctx->inline_budget_max = static_cast<int>(unassisted_budget_);
-            ctx->inline_budget     = static_cast<int>(unassisted_budget_);
-            return;
-        }
-        // Ramp up when previous cycle fully consumed budget.
-        // max(1, ...) ensures the doubling escapes zero.
-        // Doubled in a wider type: the cap may be as large as INT_MAX.
-        if (ctx->inline_budget == 0)
-        {
-            long long const doubled =
-                2LL * (std::max)(1, ctx->inline_budget_max);
-            long long const cap    = inline_budget_max_;
-            ctx->inline_budget_max = static_cast<int>((std::min)(doubled, cap));
-        }
-        else if (ctx->inline_budget < ctx->inline_budget_max)
-        {
-            ctx->inline_budget_max = static_cast<int>(inline_budget_initial_);
-        }
-        ctx->inline_budget = ctx->inline_budget_max;
-    }
+        reset_inline_budget(*ctx);
 }
 
 inline bool
@@ -748,6 +766,20 @@ inline void
 reactor_scheduler::work_started() noexcept
 {
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline void
+reactor_scheduler::work_started_for_io() noexcept
+{
+    if (one_thread_)
+    {
+        if (auto* ctx = reactor_find_context(this))
+        {
+            ++ctx->private_outstanding_work;
+            return;
+        }
+    }
+    work_started();
 }
 
 inline void
@@ -1084,7 +1116,7 @@ reactor_scheduler::do_one(lock_type& lock, long timeout_us, context_type& ctx)
 
             long task_timeout_us = more_handlers ? 0 : timeout_us;
             task_interrupted_    = task_timeout_us == 0;
-            task_running_.store(true, std::memory_order_release);
+            task_running_.store(true, std::memory_order_seq_cst);
 
             // Wake a peer to take the pending handlers while this thread
             // polls the reactor; skipped when one_thread_ (no peer exists).

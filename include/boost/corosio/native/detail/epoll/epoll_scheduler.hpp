@@ -217,8 +217,9 @@ epoll_scheduler::on_timer_service_attached(timer_service& svc)
     }
     svc.set_on_earliest_changed(timer_service::callback(this, [](void* p) {
         auto* self = static_cast<epoll_scheduler*>(p);
-        self->timerfd_stale_.store(true, std::memory_order_release);
-        self->interrupt_reactor();
+        self->timerfd_stale_.store(true, std::memory_order_seq_cst);
+        if (self->task_running_.load(std::memory_order_seq_cst))
+            self->interrupt_reactor();
     }));
 }
 
@@ -415,7 +416,7 @@ epoll_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     task_cleanup on_exit{this, &lock, ctx};
 
     // Flush deferred timerfd programming before blocking
-    if (timerfd_stale_.exchange(false, std::memory_order_acquire))
+    if (timerfd_stale_.exchange(false, std::memory_order_seq_cst))
         update_timerfd();
 
     // timer_fd_ is read only once the service is seen, after which it
