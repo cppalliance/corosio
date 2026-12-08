@@ -10,14 +10,17 @@
 // Demo 4: PMR Allocator Propagation, Telemetry, and Fast-Path Comparison
 //
 // Part 4a: Propagate a stack-buffered std::pmr::polymorphic_allocator via
-//          stdexec::get_allocator into capy::task (zero global ::operator new,
-//          sizeof(capy::task<results<size_t>>) == sizeof(void*), clean unwind),
-//          plus foreign-scheduler portability under stdexec::sync_wait.
+//          exec::get_frame_allocator / stdexec::get_allocator into capy::task
+//          and back out through await_sender's bridge_env into exec::function
+//          (zero global ::operator new, sizeof(capy::task<results<size_t>>) ==
+//          sizeof(void*), clean unwind), plus foreign-scheduler portability.
 // Part 4b: Empirical sizeof(...) and scoped ::operator new audit across
 //          io_scheduler::schedule(), async_read_some, multi-step pipelines,
-//          exec::any_sender, foreign-scheduler fallback, and capy::task.
-// Part 4c: Pre-filled loopback socket fast-path benchmark comparing capy::task
-//          against pure stdexec::repeat_until + async_read_some.
+//          exec::any_sender, exec::function (default & PMR get_frame_allocator),
+//          foreign-scheduler fallback, and capy::task.
+// Part 4c: Pre-filled loopback socket fast-path benchmark comparing capy::task,
+//          pure stdexec::repeat_until + async_read_some, and exec::function
+//          with exec::get_frame_allocator backed by recycling_memory_resource.
 
 #include "corosio_exec.hpp"
 
@@ -868,6 +871,189 @@ void test_sizeof_and_allocation_audit()
     }
     ioc.restart();
 
+    // 4b. exec::function over async_read_some (default std::allocator)
+    {
+        auto [ec, srv_sock, cli_sock] = corosio::test::make_socket_pair(ioc);
+        corosio_exec::check(!ec);
+        ioc.restart();
+
+        using fn_sigs_t = ex::completion_signatures<
+            ex::set_value_t(),
+            ex::set_error_t(std::error_code),
+            ex::set_error_t(std::exception_ptr),
+            ex::set_stopped_t()>;
+        using fn_queries_t = exec::queries<
+            corosio_exec::io_scheduler(ex::get_start_scheduler_t) noexcept,
+            corosio_exec::io_scheduler(ex::get_scheduler_t) noexcept>;
+        using fn_sender_t = exec::function<
+            ex::sender_tag(
+                corosio::tcp_socket*,
+                capy::mutable_buffer,
+                std::size_t*),
+            fn_sigs_t,
+            fn_queries_t>;
+
+        char msg[] = "fn-def";
+        char rx[16]{};
+        std::size_t nw = 0;
+        std::size_t nr = 0;
+        corosio_exec::sender_outcome out_w, out_r;
+
+        std::size_t fn_ctor_new_calls = 0;
+        std::size_t fn_total_new_calls = 0;
+        {
+            scoped_new_audit audit;
+            fn_sender_t fn_read(
+                &srv_sock,
+                capy::mutable_buffer(rx, sizeof(rx)),
+                &nr,
+                [](corosio::tcp_socket* s,
+                   capy::mutable_buffer b,
+                   std::size_t* out_n) {
+                    return corosio_exec::async_read_some(*s, b, out_n);
+                });
+            fn_ctor_new_calls = audit.calls();
+
+            auto op_w = ex::connect(
+                ex::starts_on(
+                    io_sched,
+                    corosio_exec::async_write_some(
+                        cli_sock,
+                        capy::const_buffer(msg, sizeof(msg) - 1),
+                        &nw)),
+                corosio_exec::make_outcome_receiver(
+                    io_sched, &out_w, [&]() noexcept {
+                        if(out_w.has_error() || out_w.stopped)
+                            srv_sock.close();
+                    }));
+            auto op_r = ex::connect(
+                ex::starts_on(io_sched, std::move(fn_read)),
+                corosio_exec::make_outcome_receiver(
+                    io_sched, &out_r, [&]() noexcept {
+                        if(out_r.has_error() || out_r.stopped)
+                            cli_sock.close();
+                    }));
+            ex::start(op_w);
+            ex::start(op_r);
+            ioc.run();
+            fn_total_new_calls = audit.calls();
+
+            using fn_op_t = decltype(op_r);
+            corosio_exec::check(fn_ctor_new_calls == 0);
+            corosio_exec::check(fn_total_new_calls == 1);
+            std::cout << "  exec::function (default)      op=" << sizeof(fn_op_t)
+                      << "B, ctor_new=" << fn_ctor_new_calls
+                      << ", connect_new=" << fn_total_new_calls << "\n";
+        }
+
+        corosio_exec::check(out_w.succeeded && out_r.succeeded);
+        corosio_exec::check(nw > 0 && nw <= 6);
+        corosio_exec::check(nr > 0 && nr <= nw);
+        corosio_exec::check(
+            std::string_view(rx, nr) ==
+            std::string_view(msg, nw).substr(0, nr));
+    }
+    ioc.restart();
+
+    // 4c. exec::function over async_read_some (PMR exec::get_frame_allocator)
+    {
+        auto [ec, srv_sock, cli_sock] = corosio::test::make_socket_pair(ioc);
+        corosio_exec::check(!ec);
+        ioc.restart();
+
+        std::array<std::byte, 4096> stack_arena{};
+        std::pmr::monotonic_buffer_resource mono(
+            stack_arena.data(),
+            stack_arena.size(),
+            std::pmr::null_memory_resource());
+        corosio_exec::tracking_memory_resource tracker(&mono);
+        std::pmr::polymorphic_allocator<std::byte> frame_alloc(&tracker);
+
+        using fn_sigs_t = ex::completion_signatures<
+            ex::set_value_t(),
+            ex::set_error_t(std::error_code),
+            ex::set_error_t(std::exception_ptr),
+            ex::set_stopped_t()>;
+        using fn_queries_t = exec::queries<
+            corosio_exec::io_scheduler(ex::get_start_scheduler_t) noexcept,
+            corosio_exec::io_scheduler(ex::get_scheduler_t) noexcept,
+            std::pmr::polymorphic_allocator<std::byte>(
+                exec::get_frame_allocator_t) noexcept>;
+        using fn_sender_t = exec::function<
+            ex::sender_tag(
+                corosio::tcp_socket*,
+                capy::mutable_buffer,
+                std::size_t*),
+            fn_sigs_t,
+            fn_queries_t>;
+
+        char msg[] = "fn-pmr";
+        char rx[16]{};
+        std::size_t nw = 0;
+        std::size_t nr = 0;
+        corosio_exec::sender_outcome out_w, out_r;
+
+        std::size_t fn_pmr_new_calls = 0;
+        {
+            scoped_new_audit audit;
+            fn_sender_t fn_read(
+                &srv_sock,
+                capy::mutable_buffer(rx, sizeof(rx)),
+                &nr,
+                [](corosio::tcp_socket* s,
+                   capy::mutable_buffer b,
+                   std::size_t* out_n) {
+                    return corosio_exec::async_read_some(*s, b, out_n);
+                });
+
+            auto op_w = ex::connect(
+                ex::starts_on(
+                    io_sched,
+                    corosio_exec::async_write_some(
+                        cli_sock,
+                        capy::const_buffer(msg, sizeof(msg) - 1),
+                        &nw)),
+                corosio_exec::make_outcome_receiver(
+                    io_sched, &out_w, [&]() noexcept {
+                        if(out_w.has_error() || out_w.stopped)
+                            srv_sock.close();
+                    }));
+            auto op_r = ex::connect(
+                ex::starts_on(
+                    io_sched,
+                    ex::write_env(
+                        std::move(fn_read),
+                        ex::prop{exec::get_frame_allocator, frame_alloc})),
+                corosio_exec::make_outcome_receiver(
+                    io_sched, &out_r, [&]() noexcept {
+                        if(out_r.has_error() || out_r.stopped)
+                            cli_sock.close();
+                    }));
+            ex::start(op_w);
+            ex::start(op_r);
+            ioc.run();
+            fn_pmr_new_calls = audit.calls();
+
+            using fn_pmr_op_t = decltype(op_r);
+            corosio_exec::check(fn_pmr_new_calls == 0);
+            std::cout << "  exec::function (frame_alloc)  op="
+                      << sizeof(fn_pmr_op_t)
+                      << "B, new_calls=" << fn_pmr_new_calls
+                      << ", pmr_allocs=" << tracker.allocs.load() << "\n";
+        }
+
+        corosio_exec::check(out_w.succeeded && out_r.succeeded);
+        corosio_exec::check(nw > 0 && nw <= 6);
+        corosio_exec::check(nr > 0 && nr <= nw);
+        corosio_exec::check(
+            std::string_view(rx, nr) ==
+            std::string_view(msg, nw).substr(0, nr));
+        corosio_exec::check(tracker.allocs.load() == 1);
+        corosio_exec::check(tracker.deallocs.load() == 1);
+        corosio_exec::check(tracker.live_blocks.load() == 0);
+    }
+    ioc.restart();
+
     // 5. Foreign-scheduler fallback (stdexec::sync_wait)
     std::size_t foreign_new_calls = 0;
     {
@@ -1095,19 +1281,270 @@ void test_prefilled_socket_fastpath_benchmark()
         return std::tuple{ns_per_op, audit.calls(), stdexec_read_ops};
     };
 
+    auto bench_exec_function_batch = [&]() -> std::tuple<double, std::size_t, std::size_t> {
+        corosio::io_context ioc;
+        auto [ec, srv_sock, cli_sock] = corosio::test::make_socket_pair(ioc);
+        corosio_exec::check(!ec);
+        ioc.restart();
+
+        std::array<char, chunk_sz * chunks_per_batch> tx{};
+        tx.fill('B');
+        std::array<char, chunk_sz> rx{};
+
+        using fn_sigs_t = ex::completion_signatures<
+            ex::set_value_t(),
+            ex::set_error_t(std::error_code),
+            ex::set_error_t(std::exception_ptr),
+            ex::set_stopped_t()>;
+        using fn_queries_t = exec::queries<
+            corosio_exec::io_scheduler(ex::get_start_scheduler_t) noexcept,
+            corosio_exec::io_scheduler(ex::get_scheduler_t) noexcept,
+            std::pmr::polymorphic_allocator<std::byte>(
+                exec::get_frame_allocator_t) noexcept>;
+
+        struct batch_state
+        {
+            corosio::tcp_socket* sock;
+            char* rx_buf;
+            std::size_t chunk_cap;
+            std::size_t target_bytes;
+            std::size_t batch_read = 0;
+            std::size_t nread = 0;
+            std::size_t* total_ops = nullptr;
+        };
+
+        using fn_batch_t = exec::function<
+            ex::sender_tag(batch_state*),
+            fn_sigs_t,
+            fn_queries_t>;
+
+        std::pmr::polymorphic_allocator<std::byte> frame_alloc(
+            capy::get_recycling_memory_resource());
+
+        auto make_fn_batch = [&](batch_state* st) {
+            return fn_batch_t(
+                std::move(st),
+                [](batch_state* s) {
+                    return exec::repeat_until(
+                        ex::let_value(ex::just(), [s]() {
+                            auto rem = std::min(
+                                s->chunk_cap, s->target_bytes - s->batch_read);
+                            return corosio_exec::async_read_some(
+                                *s->sock,
+                                capy::mutable_buffer(s->rx_buf, rem),
+                                &s->nread);
+                        })
+                        | ex::then([s]() noexcept {
+                            corosio_exec::check(s->nread > 0);
+                            ++(*s->total_ops);
+                            s->batch_read += s->nread;
+                            s->nread = 0;
+                            return s->batch_read >= s->target_bytes;
+                        }));
+                });
+        };
+
+        // Warm recycling allocator for fn_batch frame size
+        {
+            auto w_out = corosio_exec::run_sender(
+                ioc,
+                corosio_exec::async_write(
+                    cli_sock, capy::const_buffer(tx.data(), chunk_sz)));
+            corosio_exec::check(w_out.succeeded);
+            ioc.restart();
+
+            std::size_t warm_ops = 0;
+            batch_state st{&srv_sock, rx.data(), chunk_sz, chunk_sz, 0, 0, &warm_ops};
+            auto r_out = corosio_exec::run_sender(
+                ioc,
+                ex::write_env(
+                    make_fn_batch(&st),
+                    ex::prop{exec::get_frame_allocator, frame_alloc}));
+            corosio_exec::check(r_out.succeeded && st.batch_read == chunk_sz);
+            ioc.restart();
+        }
+
+        std::size_t total_read = 0;
+        std::size_t fn_batch_ops = 0;
+        scoped_new_audit audit;
+        auto t0 = std::chrono::steady_clock::now();
+
+        for(int b = 0; b < num_batches; ++b)
+        {
+            auto w_out = corosio_exec::run_sender(
+                ioc,
+                corosio_exec::async_write(
+                    cli_sock, capy::const_buffer(tx.data(), tx.size())));
+            corosio_exec::check(w_out.succeeded);
+            ioc.restart();
+
+            batch_state st{
+                &srv_sock, rx.data(), chunk_sz, tx.size(), 0, 0, &fn_batch_ops};
+            auto r_out = corosio_exec::run_sender(
+                ioc,
+                ex::write_env(
+                    make_fn_batch(&st),
+                    ex::prop{exec::get_frame_allocator, frame_alloc}));
+            corosio_exec::check(r_out.succeeded);
+            total_read += st.batch_read;
+            ioc.restart();
+        }
+
+        auto t1 = std::chrono::steady_clock::now();
+        corosio_exec::check(total_read == total_ops * chunk_sz);
+        corosio_exec::check(fn_batch_ops >= total_ops);
+        double ns_per_op =
+            std::chrono::duration<double, std::nano>(t1 - t0).count() /
+            static_cast<double>(fn_batch_ops);
+        return std::tuple{ns_per_op, audit.calls(), fn_batch_ops};
+    };
+
+    auto bench_exec_function_per_op = [&]() -> std::tuple<double, std::size_t, std::size_t> {
+        corosio::io_context ioc;
+        auto [ec, srv_sock, cli_sock] = corosio::test::make_socket_pair(ioc);
+        corosio_exec::check(!ec);
+        ioc.restart();
+
+        std::array<char, chunk_sz * chunks_per_batch> tx{};
+        tx.fill('F');
+        std::array<char, chunk_sz> rx{};
+
+        using fn_sigs_t = ex::completion_signatures<
+            ex::set_value_t(),
+            ex::set_error_t(std::error_code),
+            ex::set_error_t(std::exception_ptr),
+            ex::set_stopped_t()>;
+        using fn_queries_t = exec::queries<
+            corosio_exec::io_scheduler(ex::get_start_scheduler_t) noexcept,
+            corosio_exec::io_scheduler(ex::get_scheduler_t) noexcept,
+            std::pmr::polymorphic_allocator<std::byte>(
+                exec::get_frame_allocator_t) noexcept>;
+        using fn_read_t = exec::function<
+            ex::sender_tag(
+                corosio::tcp_socket*,
+                capy::mutable_buffer,
+                std::size_t*),
+            fn_sigs_t,
+            fn_queries_t>;
+
+        std::pmr::polymorphic_allocator<std::byte> frame_alloc(
+            capy::get_recycling_memory_resource());
+
+        auto make_read_loop = [&](
+                                  std::size_t target_bytes,
+                                  std::size_t& batch_read,
+                                  std::size_t& nread,
+                                  std::size_t& op_counter) {
+            auto* sock_p = &srv_sock;
+            auto* rx_p = rx.data();
+            auto cap = chunk_sz;
+            auto* batch_p = &batch_read;
+            auto* nread_p = &nread;
+            auto* ops_p = &op_counter;
+            return exec::repeat_until(
+                ex::let_value(
+                    ex::just(),
+                    [sock_p, rx_p, cap, target_bytes, batch_p, nread_p]() {
+                        auto rem = std::min(cap, target_bytes - *batch_p);
+                        auto* sock_arg = sock_p;
+                        auto* nread_arg = nread_p;
+                        return fn_read_t(
+                            std::move(sock_arg),
+                            capy::mutable_buffer(rx_p, rem),
+                            std::move(nread_arg),
+                            [](corosio::tcp_socket* s,
+                               capy::mutable_buffer b,
+                               std::size_t* out_n) {
+                                return corosio_exec::async_read_some(*s, b, out_n);
+                            });
+                    })
+                | ex::then([target_bytes, batch_p, nread_p, ops_p]() noexcept {
+                    corosio_exec::check(*nread_p > 0);
+                    ++(*ops_p);
+                    *batch_p += *nread_p;
+                    *nread_p = 0;
+                    return *batch_p >= target_bytes;
+                }));
+        };
+
+        // Warm recycling allocator for fn_read_t frame size
+        {
+            auto w_out = corosio_exec::run_sender(
+                ioc,
+                corosio_exec::async_write(
+                    cli_sock, capy::const_buffer(tx.data(), chunk_sz)));
+            corosio_exec::check(w_out.succeeded);
+            ioc.restart();
+
+            std::size_t warm_read = 0;
+            std::size_t warm_n = 0;
+            std::size_t warm_ops = 0;
+            auto r_out = corosio_exec::run_sender(
+                ioc,
+                ex::write_env(
+                    make_read_loop(chunk_sz, warm_read, warm_n, warm_ops),
+                    ex::prop{exec::get_frame_allocator, frame_alloc}));
+            corosio_exec::check(r_out.succeeded && warm_read == chunk_sz);
+            ioc.restart();
+        }
+
+        std::size_t total_read = 0;
+        std::size_t fn_op_reads = 0;
+        scoped_new_audit audit;
+        auto t0 = std::chrono::steady_clock::now();
+
+        for(int b = 0; b < num_batches; ++b)
+        {
+            auto w_out = corosio_exec::run_sender(
+                ioc,
+                corosio_exec::async_write(
+                    cli_sock, capy::const_buffer(tx.data(), tx.size())));
+            corosio_exec::check(w_out.succeeded);
+            ioc.restart();
+
+            std::size_t batch_read = 0;
+            std::size_t nread = 0;
+            auto r_out = corosio_exec::run_sender(
+                ioc,
+                ex::write_env(
+                    make_read_loop(tx.size(), batch_read, nread, fn_op_reads),
+                    ex::prop{exec::get_frame_allocator, frame_alloc}));
+            corosio_exec::check(r_out.succeeded);
+            total_read += batch_read;
+            ioc.restart();
+        }
+
+        auto t1 = std::chrono::steady_clock::now();
+        corosio_exec::check(total_read == total_ops * chunk_sz);
+        corosio_exec::check(fn_op_reads >= total_ops);
+        double ns_per_op =
+            std::chrono::duration<double, std::nano>(t1 - t0).count() /
+            static_cast<double>(fn_op_reads);
+        return std::tuple{ns_per_op, audit.calls(), fn_op_reads};
+    };
+
     auto [capy_ns, capy_allocs, capy_ops] = bench_capy_task();
     auto [stdexec_ns, stdexec_allocs, stdexec_ops] = bench_pure_stdexec();
+    auto [fn_batch_ns, fn_batch_allocs, fn_batch_ops] = bench_exec_function_batch();
+    auto [fn_op_ns, fn_op_allocs, fn_op_ops] = bench_exec_function_per_op();
 
     corosio_exec::check(capy_allocs == 0);
     corosio_exec::check(stdexec_allocs == 0);
+    corosio_exec::check(fn_batch_allocs == 0);
+    corosio_exec::check(fn_op_allocs == 0);
 
     std::cout << std::fixed << std::setprecision(1)
               << "[Demo 4c] Pre-filled socket fast-path (" << capy_ops
-              << " capy reads, " << stdexec_ops << " stdexec reads; max "
-              << chunk_sz << "B/read): "
+              << " capy reads, " << stdexec_ops << " stdexec reads, "
+              << fn_batch_ops << " fn-batch reads, " << fn_op_ops
+              << " fn-op reads; max " << chunk_sz << "B/read): "
               << "capy::task=" << capy_ns << " ns/op (allocs=" << capy_allocs
               << "), pure stdexec=" << stdexec_ns
-              << " ns/op (allocs=" << stdexec_allocs << ")\n";
+              << " ns/op (allocs=" << stdexec_allocs
+              << "), exec::function(batch)=" << fn_batch_ns
+              << " ns/op (allocs=" << fn_batch_allocs
+              << "), exec::function(per-op)=" << fn_op_ns
+              << " ns/op (allocs=" << fn_op_allocs << ")\n";
 }
 
 } // namespace

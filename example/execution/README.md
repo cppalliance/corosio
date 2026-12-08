@@ -20,7 +20,7 @@ This directory shows how `std::execution` (tested against `NVIDIA/stdexec`) and 
 | `corosio_example_exec_demo_1` | [demo_1_work_queue_and_echo_server.md](demo_1_work_queue_and_echo_server.md) | Unified `work_node` queue, abrupt `~io_context()` teardown, single-session to concurrent fixed-slot pure-sender TCP echo server |
 | `corosio_example_exec_demo_2` | [demo_2_http_client.md](demo_2_http_client.md) | Pure-sender HTTP/1.1 client (`http://boost.org/` default, CLI URL override, `--self-test` loopback), `timeout`, and 4-way `(ec, n)` comparison |
 | `corosio_example_exec_demo_3` | [demo_3_when_all_and_compute_offload.md](demo_3_when_all_and_compute_offload.md) | `when_all` fan-out and sibling cancellation, zero-copy `continues_on` + `bulk(par)`, and `tcp_server` calling `await_sender` |
-| `corosio_example_exec_demo_4` | [demo_4_allocators_and_telemetry.md](demo_4_allocators_and_telemetry.md) | Stack-PMR `get_allocator` propagation, foreign `sync_wait` portability, `sizeof`/`operator new` audit, and pre-filled fast-path benchmark |
+| `corosio_example_exec_demo_4` | [demo_4_allocators_and_telemetry.md](demo_4_allocators_and_telemetry.md) | Stack-PMR `exec::get_frame_allocator` / `get_allocator` propagation, `exec::function` vs `exec::any_sender` audit, foreign `sync_wait`, and pre-filled fast-path benchmark |
 | `corosio_example_exec_demo_5` | [demo_5_counting_scope.md](demo_5_counting_scope.md) | Dynamic concurrency with `stdexec::counting_scope` and `root_work_base`-powered `counting_scope` over live sockets |
 
 ## Building and running
