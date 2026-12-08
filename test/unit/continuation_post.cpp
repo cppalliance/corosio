@@ -62,16 +62,14 @@ struct custom_work_node : capy::work_node
     int* resumed   = nullptr;
     int* destroyed = nullptr;
 
-    static void BOOST_CAPY_CORO_ABI
-    do_resume(capy::frame_cb* cb)
+    static void do_resume(capy::work_node* cb)
     {
         auto* self = static_cast<custom_work_node*>(cb);
         if (self->resumed)
             ++(*self->resumed);
     }
 
-    static void BOOST_CAPY_CORO_ABI
-    do_destroy(capy::frame_cb* cb) noexcept
+    static void do_destroy(capy::work_node* cb) noexcept
     {
         auto* self = static_cast<custom_work_node*>(cb);
         if (self->destroyed)

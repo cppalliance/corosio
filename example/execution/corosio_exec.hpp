@@ -263,7 +263,7 @@ class io_scheduler
         schedule_op(
             corosio::io_context::executor_type ex,
             Receiver rcvr) noexcept
-            : capy::work_node{{&do_resume, &do_destroy}, nullptr}
+            : capy::work_node{&do_resume, &do_destroy, nullptr}
             , ex_(ex)
             , rcvr_(std::move(rcvr))
         {
@@ -274,7 +274,7 @@ class io_scheduler
         schedule_op(schedule_op&&) = delete;
         schedule_op& operator=(schedule_op&&) = delete;
 
-        static void BOOST_CAPY_CORO_ABI do_resume(capy::frame_cb* p) noexcept
+        static void do_resume(capy::work_node* p) noexcept
         {
             auto* self = static_cast<schedule_op*>(p);
             auto st = ex::get_stop_token(ex::get_env(self->rcvr_));
@@ -289,7 +289,7 @@ class io_scheduler
             ex::set_value(std::move(self->rcvr_));
         }
 
-        static void BOOST_CAPY_CORO_ABI do_destroy(capy::frame_cb* p) noexcept
+        static void do_destroy(capy::work_node* p) noexcept
         {
             auto* self = static_cast<schedule_op*>(p);
             ex::set_stopped(std::move(self->rcvr_));
@@ -1487,7 +1487,7 @@ class executor_scheduler
         Receiver rcvr_;
 
         schedule_op(capy::executor_ref ex, Receiver rcvr) noexcept
-            : capy::work_node{{&do_resume, &do_destroy}, nullptr}
+            : capy::work_node{&do_resume, &do_destroy, nullptr}
             , ex_(ex)
             , rcvr_(std::move(rcvr))
         {
@@ -1498,7 +1498,7 @@ class executor_scheduler
         schedule_op(schedule_op&&) = delete;
         schedule_op& operator=(schedule_op&&) = delete;
 
-        static void BOOST_CAPY_CORO_ABI do_resume(capy::frame_cb* p) noexcept
+        static void do_resume(capy::work_node* p) noexcept
         {
             auto* self = static_cast<schedule_op*>(p);
             auto st = ex::get_stop_token(ex::get_env(self->rcvr_));
@@ -1513,7 +1513,7 @@ class executor_scheduler
             ex::set_value(std::move(self->rcvr_));
         }
 
-        static void BOOST_CAPY_CORO_ABI do_destroy(capy::frame_cb* p) noexcept
+        static void do_destroy(capy::work_node* p) noexcept
         {
             auto* self = static_cast<schedule_op*>(p);
             ex::set_stopped(std::move(self->rcvr_));

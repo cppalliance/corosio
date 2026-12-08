@@ -53,12 +53,12 @@ class scheduler_op
     : public capy::work_node
     , public intrusive_queue<scheduler_op>::node
 {
-    static void BOOST_CAPY_CORO_ABI do_work_resume(capy::frame_cb* p)
+    static void do_work_resume(capy::work_node* p)
     {
         (*static_cast<scheduler_op*>(p))();
     }
 
-    static void BOOST_CAPY_CORO_ABI do_work_destroy(capy::frame_cb* p) noexcept
+    static void do_work_destroy(capy::work_node* p) noexcept
     {
         static_cast<scheduler_op*>(p)->destroy();
     }
@@ -115,7 +115,7 @@ protected:
         Used by epoll/select backends that override operator() and destroy().
     */
     scheduler_op() noexcept
-        : capy::work_node{{&do_work_resume, &do_work_destroy}, nullptr}
+        : capy::work_node{&do_work_resume, &do_work_destroy, nullptr}
         , func_(nullptr)
     {
     }
@@ -127,7 +127,7 @@ protected:
         @param func The static function to call for completion/destruction.
     */
     explicit scheduler_op(func_type func) noexcept
-        : capy::work_node{{&do_work_resume, &do_work_destroy}, nullptr}
+        : capy::work_node{&do_work_resume, &do_work_destroy, nullptr}
         , func_(func)
     {
     }
@@ -139,8 +139,7 @@ protected:
     so `uring_scheduler::do_one` recognizes them across DSO
     boundaries even with hidden inline visibility.
 */
-BOOST_COROSIO_DECL void BOOST_CAPY_CORO_ABI
-do_internal_work_resume(capy::frame_cb* p);
+BOOST_COROSIO_DECL void do_internal_work_resume(capy::work_node* p);
 
 using op_queue = intrusive_queue<scheduler_op>;
 

@@ -56,7 +56,7 @@ struct intrusive_work_item final : capy::work_node
     bool ran = false;
     bool destroyed = false;
 
-    static void BOOST_CAPY_CORO_ABI do_resume(capy::frame_cb* p) noexcept
+    static void do_resume(capy::work_node* p) noexcept
     {
         auto* self = static_cast<intrusive_work_item*>(p);
         self->ran = true;
@@ -64,7 +64,7 @@ struct intrusive_work_item final : capy::work_node
             self->log->push_back(self->label);
     }
 
-    static void BOOST_CAPY_CORO_ABI do_destroy(capy::frame_cb* p) noexcept
+    static void do_destroy(capy::work_node* p) noexcept
     {
         auto* self = static_cast<intrusive_work_item*>(p);
         self->destroyed = true;
@@ -73,7 +73,7 @@ struct intrusive_work_item final : capy::work_node
     explicit intrusive_work_item(
         std::vector<std::string>* out_log,
         std::string lbl) noexcept
-        : capy::work_node{{&do_resume, &do_destroy}, nullptr}
+        : capy::work_node{&do_resume, &do_destroy, nullptr}
         , log(out_log)
         , label(std::move(lbl))
     {
@@ -344,16 +344,16 @@ void test_unified_queue_and_teardown()
         {
             bool* ran;
             bool* destroyed;
-            static void BOOST_CAPY_CORO_ABI r(capy::frame_cb* p) noexcept
+            static void r(capy::work_node* p) noexcept
             {
                 *static_cast<flag_work*>(p)->ran = true;
             }
-            static void BOOST_CAPY_CORO_ABI d(capy::frame_cb* p) noexcept
+            static void d(capy::work_node* p) noexcept
             {
                 *static_cast<flag_work*>(p)->destroyed = true;
             }
             flag_work(bool* r_ptr, bool* d_ptr) noexcept
-                : capy::work_node{{&r, &d}, nullptr}
+                : capy::work_node{&r, &d, nullptr}
                 , ran(r_ptr)
                 , destroyed(d_ptr)
             {
@@ -583,7 +583,7 @@ struct echo_server_core
             Receiver rcvr;
             slot_t* acquired = nullptr;
 
-            static void BOOST_CAPY_CORO_ABI do_resume(capy::frame_cb* p) noexcept
+            static void do_resume(capy::work_node* p) noexcept
             {
                 auto* self = static_cast<op_state*>(p);
                 if(self->acquired)
@@ -592,14 +592,14 @@ struct echo_server_core
                     ex::set_stopped(std::move(self->rcvr));
             }
 
-            static void BOOST_CAPY_CORO_ABI do_destroy(capy::frame_cb* p) noexcept
+            static void do_destroy(capy::work_node* p) noexcept
             {
                 auto* self = static_cast<op_state*>(p);
                 ex::set_stopped(std::move(self->rcvr));
             }
 
             op_state(echo_server_core* s, Receiver r) noexcept
-                : capy::work_node{{&do_resume, &do_destroy}, nullptr}
+                : capy::work_node{&do_resume, &do_destroy, nullptr}
                 , srv(s)
                 , rcvr(std::move(r))
             {

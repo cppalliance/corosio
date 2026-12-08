@@ -42,8 +42,8 @@ namespace boost::corosio {
 
 namespace detail {
 
-void BOOST_CAPY_CORO_ABI
-do_internal_work_resume(capy::frame_cb* p)
+void
+do_internal_work_resume(capy::work_node* p)
 {
     (*static_cast<scheduler_op*>(p))();
 }
