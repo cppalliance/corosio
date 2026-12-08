@@ -37,8 +37,6 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
-#include <new>
-#include <unordered_map>
 
 namespace boost::corosio::detail {
 
@@ -91,9 +89,10 @@ public:
 
     /** Register a descriptor for persistent monitoring.
 
-        The fd is added to the registered_descs_ map and will be
-        included in subsequent select() calls. The reactor is
-        interrupted so a blocked select() rebuilds its fd_sets.
+        The fd is added to the flat descriptor table and included in
+        subsequent select() calls when operations are parked on it.
+        The reactor is interrupted so a blocked select() rebuilds its
+        fd_sets.
 
         @param fd The file descriptor to register.
         @param desc Pointer to descriptor state for this fd.
@@ -102,7 +101,7 @@ public:
         default constructed error code.
     */
     std::error_code
-    register_descriptor(int fd, reactor_descriptor_state* desc) const;
+    register_descriptor(int fd, reactor_descriptor_state* desc) const noexcept;
 
     /// No-op: write readiness is watched from registration on.
     std::error_code
@@ -115,7 +114,7 @@ public:
 
         @param fd The file descriptor to deregister.
     */
-    void deregister_descriptor(int fd) const;
+    void deregister_descriptor(int fd) const noexcept;
 
     /** Interrupt the reactor so it rebuilds its fd_sets.
 
@@ -123,7 +122,7 @@ public:
         after the reactor's snapshot was taken. Without this,
         select() may block not watching for writability on the fd.
     */
-    void notify_reactor() const;
+    void notify_reactor() const noexcept;
 
     /// Watch the read end of the POSIX signal self-pipe (see scheduler.hpp).
     [[nodiscard]] std::error_code register_signal_reader(int read_fd) override
@@ -132,13 +131,21 @@ public:
     }
 
 private:
+    void on_timer_service_attached(timer_service& svc) override
+    {
+        svc.set_on_earliest_changed(timer_service::callback(this, [](void* p) {
+            static_cast<select_scheduler*>(p)->wake_if_running();
+        }));
+    }
+
     void run_task(lock_type& lock, context_type& ctx, long timeout_us) override;
     void interrupt_reactor() const override;
+    void wake_if_running() const noexcept;
 
     /// Rebuild the poll set a blocked select() was given.
     void notify_reparked() const override
     {
-        interrupt_reactor();
+        wake_if_running();
     }
     long calculate_timeout(long requested_timeout_us) const;
 
@@ -149,9 +156,18 @@ private:
     // Self-pipe for interrupting select()
     int pipe_fds_[2]; // [0]=read, [1]=write
 
-    // Per-fd tracking for fd_set building
-    mutable std::unordered_map<int, reactor_descriptor_state*>
-        registered_descs_;
+    // Isolated on its own cache line so multi-threaded TTAS loads do
+    // not false-share with pipe_fds_ or the descriptor table.
+    alignas(64) mutable std::atomic<bool> pipe_armed_{false};
+
+    // Flat O(1) descriptor registry indexed directly by fd
+    // (< select_traits::max_descriptor), paired with a dense active-fd
+    // array for cache-contiguous snapshotting. Guarded by mutex_.
+    alignas(64) mutable reactor_descriptor_state*
+        desc_by_fd_[select_traits::max_descriptor]{};
+    mutable int active_fds_[select_traits::max_descriptor]{};
+    mutable int pos_by_fd_[select_traits::max_descriptor]{};
+    mutable int active_count_ = 0;
 };
 
 inline select_scheduler::select_scheduler(capy::execution_context&, int)
@@ -216,7 +232,7 @@ select_scheduler::shutdown()
 
 inline std::error_code
 select_scheduler::register_descriptor(
-    int fd, reactor_descriptor_state* desc) const
+    int fd, reactor_descriptor_state* desc) const noexcept
 {
     if (fd < 0 || fd >= select_traits::max_descriptor)
         return make_err(EMFILE);
@@ -229,7 +245,7 @@ select_scheduler::register_descriptor(
     {
         conditionally_enabled_mutex::scoped_lock lock(desc->mutex);
         desc->registered_events = reactor_event_read | reactor_event_write;
-        desc->unpollable        = false; // the state is reused across adoptions
+        desc->unpollable        = false;
         desc->fd                = fd;
         desc->scheduler_        = this;
         desc->ready_events_.store(0, std::memory_order_release);
@@ -241,49 +257,84 @@ select_scheduler::register_descriptor(
 
     {
         mutex_type::scoped_lock lock(mutex_);
-        try
+        if (desc_by_fd_[fd] == nullptr)
         {
-            registered_descs_[fd] = desc;
+            int const pos    = active_count_++;
+            active_fds_[pos] = fd;
+            pos_by_fd_[fd]   = pos;
         }
-        catch (std::bad_alloc const&)
-        {
-            return make_err(ENOMEM);
-        }
+        desc_by_fd_[fd] = desc;
     }
 
-    interrupt_reactor();
+    wake_if_running();
     return {};
 }
 
 inline void
-select_scheduler::deregister_descriptor(int fd) const
+select_scheduler::deregister_descriptor(int fd) const noexcept
 {
-    mutex_type::scoped_lock lock(mutex_);
-
-    auto it = registered_descs_.find(fd);
-    if (it == registered_descs_.end())
+    if (fd < 0 || fd >= select_traits::max_descriptor)
         return;
 
-    registered_descs_.erase(it);
+    mutex_type::scoped_lock lock(mutex_);
+    if (desc_by_fd_[fd] == nullptr)
+        return;
+
+    desc_by_fd_[fd] = nullptr;
+    int const pos   = pos_by_fd_[fd];
+    int const last  = --active_count_;
+    if (pos != last)
+    {
+        int const moved_fd   = active_fds_[last];
+        active_fds_[pos]     = moved_fd;
+        pos_by_fd_[moved_fd] = pos;
+    }
 }
 
 inline void
-select_scheduler::notify_reactor() const
+select_scheduler::notify_reactor() const noexcept
 {
+    wake_if_running();
+}
+
+inline void
+select_scheduler::wake_if_running() const noexcept
+{
+#if BOOST_COROSIO_TSAN
     interrupt_reactor();
+#else
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (task_running_.load(std::memory_order_seq_cst))
+        interrupt_reactor();
+#endif
 }
 
 inline void
 select_scheduler::interrupt_reactor() const
 {
-    char byte = 1;
-    ssize_t r;
-    do
+    if (pipe_armed_.load(std::memory_order_seq_cst))
+        return;
+
+    bool expected = false;
+    if (pipe_armed_.compare_exchange_strong(
+            expected, true, std::memory_order_seq_cst,
+            std::memory_order_seq_cst))
     {
-        r = ::write(pipe_fds_[1], &byte, 1);
+        char byte = 1;
+        ssize_t r;
+        do
+        {
+            r = ::write(pipe_fds_[1], &byte, 1);
+        }
+        while (r < 0 && errno == EINTR);
+        if (r < 0)
+        {
+            // A failed write placed no byte in the self-pipe; disarm so
+            // the next interrupt retries rather than coalescing into a
+            // byte that was never written.
+            pipe_armed_.store(false, std::memory_order_release);
+        }
     }
-    while (r < 0 && errno == EINTR);
-    (void)r;
 }
 
 inline long
@@ -327,19 +378,36 @@ select_scheduler::calculate_timeout(long requested_timeout_us) const
 inline void
 select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
 {
+#if !BOOST_COROSIO_TSAN
+    // Pairs with wake_if_running()'s seq_cst fence so reactor_scheduler's
+    // task_running_ store is ordered before timer/descriptor reads on
+    // weakly-ordered targets (PowerPC, RISC-V).
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+
+    // Drain and disarm before reading timers or snapshotting descriptors:
+    // any interrupt whose state change preceded pipe_armed_.store(false)
+    // is observed in the snapshot/timeout below, while any interrupt that
+    // arrives after sees pipe_armed_ == false and writes a fresh byte.
+    if (pipe_armed_.load(std::memory_order_acquire))
+    {
+        char buf[256];
+        for (;;)
+        {
+            ssize_t const n = ::read(pipe_fds_[0], buf, sizeof(buf));
+            if (n < static_cast<ssize_t>(sizeof(buf)))
+            {
+                if (n < 0 && errno == EINTR)
+                    continue;
+                break;
+            }
+        }
+        pipe_armed_.store(false, std::memory_order_seq_cst);
+    }
+
     long effective_timeout_us =
         task_interrupted_ ? 0 : calculate_timeout(timeout_us);
 
-    // Snapshot registered descriptors while holding lock.
-    // Record which directions each fd needs monitored to avoid a hot
-    // loop: select is level-triggered, so a writable socket (nearly
-    // always writable) or an always-readable fd (/dev/zero, a pipe at
-    // EOF) would return select() immediately every iteration if
-    // unconditionally added. Membership in both sets is opt-in: a
-    // parked op or wait in a direction opts that direction in. The
-    // exceptional set is opt-in too, for any parked op or wait:
-    // Darwin reports a character device (/dev/zero, /dev/null) as
-    // exceptional on every call.
     struct fd_entry
     {
         int fd;
@@ -349,25 +417,26 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     fd_entry snapshot[select_traits::max_descriptor];
     int snapshot_count = 0;
 
-    // The caller may have released the lock to hand queued work to a
-    // peer, and deregister_descriptor() erases from this map under it.
     if (!lock.owns_lock())
         lock.lock();
 
-    for (auto& [fd, desc] : registered_descs_)
+    int const count = active_count_;
+    for (int i = 0; i < count; ++i)
     {
-        if (snapshot_count < select_traits::max_descriptor)
+        int const fd     = active_fds_[i];
+        auto* const desc = desc_by_fd_[fd];
+        conditionally_enabled_mutex::scoped_lock desc_lock(desc->mutex);
+        std::uint32_t const want =
+            ((desc->read_op || desc->wait_read_op) ? reactor_event_read : 0) |
+            ((desc->write_op || desc->connect_op || desc->wait_write_op)
+                 ? reactor_event_write
+                 : 0) |
+            (desc->wait_error_op ? reactor_event_error : 0);
+        if (want != 0)
         {
-            conditionally_enabled_mutex::scoped_lock desc_lock(desc->mutex);
             snapshot[snapshot_count].fd   = fd;
             snapshot[snapshot_count].desc = desc;
-            snapshot[snapshot_count].want =
-                ((desc->read_op || desc->wait_read_op) ? reactor_event_read
-                                                       : 0) |
-                ((desc->write_op || desc->connect_op || desc->wait_write_op)
-                     ? reactor_event_write
-                     : 0) |
-                (desc->wait_error_op ? reactor_event_error : 0);
+            snapshot[snapshot_count].want = want;
             ++snapshot_count;
         }
     }
@@ -392,8 +461,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
             FD_SET(fd, &read_fds);
         if (snapshot[i].want & reactor_event_write)
             FD_SET(fd, &write_fds);
-        if (snapshot[i].want != 0)
-            FD_SET(fd, &except_fds);
+        FD_SET(fd, &except_fds);
         if (fd > nfds)
             nfds = fd;
     }
@@ -413,12 +481,6 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
 
     int ready = ::select(nfds + 1, &read_fds, &write_fds, &except_fds, tv_ptr);
 
-    // EINTR: signal interrupted select(), just retry.
-    // EBADF: an fd was closed between snapshot and select(); retry
-    // with a fresh snapshot from registered_descs_.
-    // Both fall through with no ready descriptors rather than
-    // returning: the caller handed this function an owned lock that
-    // only the epilogue below re-acquires.
     if (ready < 0)
     {
         if (errno != EINTR && errno != EBADF)
@@ -427,7 +489,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     }
 
     // Process timers outside the lock
-    if (auto* tsvc = timers())
+    if (auto* tsvc = timers(); tsvc && !tsvc->empty())
         tsvc->process_expired();
 
     capy::work_queue local_ops;
@@ -437,12 +499,20 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         if (FD_ISSET(pipe_fds_[0], &read_fds))
         {
             char buf[256];
-            while (::read(pipe_fds_[0], buf, sizeof(buf)) > 0)
+            for (;;)
             {
+                ssize_t const n = ::read(pipe_fds_[0], buf, sizeof(buf));
+                if (n < static_cast<ssize_t>(sizeof(buf)))
+                {
+                    if (n < 0 && errno == EINTR)
+                        continue;
+                    break;
+                }
             }
+            --ready;
         }
 
-        for (int i = 0; i < snapshot_count; ++i)
+        for (int i = 0; ready > 0 && i < snapshot_count; ++i)
         {
             int fd                         = snapshot[i].fd;
             reactor_descriptor_state* desc = snapshot[i].desc;

@@ -157,34 +157,10 @@ struct zero_alloc_test
             runCycle(ioc, ex, acc, client, ep);
         alloc_armed.store(false, std::memory_order_relaxed);
 
-        // epoll/kqueue: the reactor dispatch path (accept, connect,
-        // read, write, close) and the recycled server-socket impl are
-        // both allocation-free once warmed.
-        //
-        // select: registered_descs_ (select_scheduler.hpp) is a
-        // std::map keyed by fd; register_descriptor()/
-        // deregister_descriptor() insert/erase a node for each of the
-        // 2 fds this cycle creates (the accepted server fd, the
-        // reconnected client fd) every cycle, regardless of impl
-        // recycling; 2 allocations/cycle pins that known cost.
-        //
-        // uring: the multishot acceptor's accept nodes and ready-fd
-        // nodes recycle through per-acceptor free lists
-        // (uring_multishot_acceptor.hpp), so warmed accept churn is
-        // allocation-free like epoll.
-        //
-        // Either way, pinning the exact number (0, or the documented
-        // non-zero count) means a regression or an improvement both
-        // trip this assert instead of silently drifting.
-#if BOOST_COROSIO_HAS_SELECT
-        if constexpr (
-            std::is_same_v<std::decay_t<decltype(Backend)>, select_t>)
-            BOOST_TEST_EQ(
-                alloc_count.load(std::memory_order_relaxed),
-                static_cast<long long>(2 * measured_cycles));
-        else
-#endif
-            BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
+        // All backends: the dispatch path (accept, connect, read, write,
+        // close) and recycled socket/acceptor impls are allocation-free
+        // once warmed.
+        BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
     }
 
     // One acceptor reopened and re-listened each cycle. On uring each
@@ -220,17 +196,7 @@ struct zero_alloc_test
             listenCycle(ioc, ex, acc);
         alloc_armed.store(false, std::memory_order_relaxed);
 
-        // select pays its known map node for the one fd each cycle
-        // registers; see testAcceptEchoCloseIsZeroAlloc.
-#if BOOST_COROSIO_HAS_SELECT
-        if constexpr (
-            std::is_same_v<std::decay_t<decltype(Backend)>, select_t>)
-            BOOST_TEST_EQ(
-                alloc_count.load(std::memory_order_relaxed),
-                static_cast<long long>(measured_cycles));
-        else
-#endif
-            BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
+        BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
     }
 
     // Reuse identity at the tcp_socket level: once the pool has one
@@ -272,17 +238,7 @@ struct zero_alloc_test
             descriptorCycle(ioc, ex, fds);
         alloc_armed.store(false, std::memory_order_relaxed);
 
-        // select pays its known map node for the one fd each cycle
-        // registers; see testAcceptEchoCloseIsZeroAlloc.
-#if BOOST_COROSIO_HAS_SELECT
-        if constexpr (
-            std::is_same_v<std::decay_t<decltype(Backend)>, select_t>)
-            BOOST_TEST_EQ(
-                alloc_count.load(std::memory_order_relaxed),
-                static_cast<long long>(measured_cycles));
-        else
-#endif
-            BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
+        BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
         ::close(fds[0]);
         ::close(fds[1]);
     }
@@ -531,8 +487,7 @@ struct zero_alloc_test
     // frame, and a heap wrapper op for the bare-handle post. All
     // three now recycle (reused stop state, frame_alloc_mixin,
     // frame-embedded continuation), so a warmed connect/echo/close
-    // round trip through the server allocates nothing. Select keeps
-    // its documented 2/cycle registered_descs_ cost.
+    // round trip through the server allocates nothing.
     void testServerChurnIsZeroAlloc()
     {
         struct echo_worker : tcp_server::worker_base
@@ -614,15 +569,7 @@ struct zero_alloc_test
             one_conn();
         alloc_armed.store(false, std::memory_order_relaxed);
 
-#if BOOST_COROSIO_HAS_SELECT
-        if constexpr (
-            std::is_same_v<std::decay_t<decltype(Backend)>, select_t>)
-            BOOST_TEST_EQ(
-                alloc_count.load(std::memory_order_relaxed),
-                static_cast<long long>(2 * measured_cycles));
-        else
-#endif
-            BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
+        BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
 
         srv.stop();
         ioc.run();
