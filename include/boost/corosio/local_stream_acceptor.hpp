@@ -87,10 +87,12 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         local_stream_acceptor& acc_;
         wait_type w_;
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
-            return acc_.get().wait(std::move(cont), ex, w_, token_, &ec_);
+            return acc_.get().wait(std::move(cont), ex, w_, token, &ec_);
         }
     };
 
@@ -109,11 +111,13 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return acc_.get().accept(
-                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, &peer_impl_);
         }
 
     public:
@@ -150,11 +154,13 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return acc_.get().accept(
-                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, &peer_impl_);
         }
 
     public:

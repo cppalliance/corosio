@@ -276,7 +276,7 @@ public:
 #if !defined(NDEBUG)
         poison();
 #endif
-        svc_.state_->pool_.recycle(static_cast<Derived*>(this));
+        svc_.state_.pool_.recycle(static_cast<Derived*>(this));
     }
 
     // --- Service-facing (non-virtual) ---
@@ -431,13 +431,12 @@ void
 reactor_descriptor<Derived, Traits, Service, Acceptor>::
     close_descriptor() noexcept
 {
-    quiesce();
+    if (fd_ < 0)
+        return;
 
-    if (fd_ >= 0)
-    {
-        ::close(fd_);
-        fd_ = -1;
-    }
+    quiesce();
+    ::close(fd_);
+    fd_ = -1;
 }
 
 template<class Derived, class Traits, class Service, class Acceptor>
@@ -489,23 +488,116 @@ reactor_descriptor<Derived, Traits, Service, Acceptor>::do_read_some(
     std::error_code* ec,
     std::size_t* bytes_out)
 {
-    auto& op = rd_;
-    op.reset();
-    op.cont      = std::move(cont);
-    op.ex        = ex;
-    op.ec_out    = ec;
-    op.bytes_out = bytes_out;
-
     // Closed-object contract: complete with bad_file_descriptor without
     // touching the kernel or the unregistered descriptor state.
     if (fd_ < 0)
     {
+        auto& op = rd_;
+        op.reset();
+        op.cont      = std::move(cont);
+        op.ex        = ex;
+        op.ec_out    = ec;
+        op.bytes_out = bytes_out;
         op.start(token, static_cast<Derived*>(this));
         op.object_ref_ = detail::object_ref(this);
         op.complete(EBADF, 0);
         svc_.post(&op);
         return std::noop_coroutine();
     }
+
+    capy::mutable_buffer single;
+    if (param.try_single(single))
+    {
+        if (single.size() == 0)
+        {
+            auto& op = rd_;
+            op.reset();
+            op.empty_buffer_read = true;
+            op.cont              = std::move(cont);
+            op.ex                = ex;
+            op.ec_out            = ec;
+            op.bytes_out         = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(0, 0);
+            svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        if (int const nerr = arm_nonblocking())
+        {
+            auto& op = rd_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(nerr, 0);
+            svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        ssize_t n;
+        do
+        {
+            n = ::read(fd_, single.data(), single.size());
+        }
+        while (n < 0 && errno == EINTR);
+
+        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+        {
+            int err    = (n < 0) ? errno : 0;
+            auto bytes = (n > 0) ? static_cast<std::size_t>(n) : std::size_t(0);
+
+            if (svc_.scheduler().try_consume_inline_budget())
+            {
+                if (err)
+                    *ec = make_err(err);
+                else if (n == 0)
+                    *ec = capy::error::eof;
+                else
+                    *ec = {};
+                *bytes_out = bytes;
+                return dispatch_coro(ex, std::move(cont));
+            }
+            auto& op = rd_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(err, bytes);
+            svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        auto& op = rd_;
+        op.reset();
+        op.iovecs[0].iov_base = single.data();
+        op.iovecs[0].iov_len  = single.size();
+        op.iovec_count        = 1;
+        op.cont               = std::move(cont);
+        op.ex                 = ex;
+        op.ec_out             = ec;
+        op.bytes_out          = bytes_out;
+        op.fd                 = fd_;
+        op.start(token, static_cast<Derived*>(this));
+        op.object_ref_ = detail::object_ref(this);
+
+        this->register_op(op, desc_state_.read_op, desc_state_.read_ready);
+        return std::noop_coroutine();
+    }
+
+    auto& op = rd_;
+    op.reset();
+    op.cont      = std::move(cont);
+    op.ex        = ex;
+    op.ec_out    = ec;
+    op.bytes_out = bytes_out;
 
     capy::mutable_buffer bufs[read_op::max_buffers];
     op.iovec_count =
@@ -600,21 +692,105 @@ reactor_descriptor<Derived, Traits, Service, Acceptor>::do_write_some(
     std::error_code* ec,
     std::size_t* bytes_out)
 {
-    auto& op = wr_;
-    op.reset();
-    op.cont      = std::move(cont);
-    op.ex        = ex;
-    op.ec_out    = ec;
-    op.bytes_out = bytes_out;
-
     if (fd_ < 0)
     {
+        auto& op = wr_;
+        op.reset();
+        op.cont      = std::move(cont);
+        op.ex        = ex;
+        op.ec_out    = ec;
+        op.bytes_out = bytes_out;
         op.start(token, static_cast<Derived*>(this));
         op.object_ref_ = detail::object_ref(this);
         op.complete(EBADF, 0);
         svc_.post(&op);
         return std::noop_coroutine();
     }
+
+    capy::mutable_buffer single;
+    if (param.try_single(single))
+    {
+        if (single.size() == 0)
+        {
+            auto& op = wr_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(0, 0);
+            svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        if (int const nerr = arm_nonblocking())
+        {
+            auto& op = wr_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(nerr, 0);
+            svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        ssize_t n = write_op::write_policy::write_one(
+            fd_, single.data(), single.size());
+
+        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+        {
+            int err    = (n < 0) ? errno : 0;
+            auto bytes = (n > 0) ? static_cast<std::size_t>(n) : std::size_t(0);
+
+            if (svc_.scheduler().try_consume_inline_budget())
+            {
+                *ec        = err ? make_err(err) : std::error_code{};
+                *bytes_out = bytes;
+                return dispatch_coro(ex, std::move(cont));
+            }
+            auto& op = wr_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(err, bytes);
+            svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        auto& op = wr_;
+        op.reset();
+        op.iovecs[0].iov_base = single.data();
+        op.iovecs[0].iov_len  = single.size();
+        op.iovec_count        = 1;
+        op.cont               = std::move(cont);
+        op.ex                 = ex;
+        op.ec_out             = ec;
+        op.bytes_out          = bytes_out;
+        op.fd                 = fd_;
+        op.start(token, static_cast<Derived*>(this));
+        op.object_ref_ = detail::object_ref(this);
+
+        this->register_op(
+            op, desc_state_.write_op, desc_state_.write_ready, true);
+        return std::noop_coroutine();
+    }
+
+    auto& op = wr_;
+    op.reset();
+    op.cont      = std::move(cont);
+    op.ex        = ex;
+    op.ec_out    = ec;
+    op.bytes_out = bytes_out;
 
     capy::mutable_buffer bufs[write_op::max_buffers];
     op.iovec_count =

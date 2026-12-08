@@ -429,132 +429,10 @@ struct reactor_accept_op : Base
     }
 };
 
-/** Shared connected send operation for datagram sockets.
+/** Shared datagram send operation (both `send_to` and connected `send`).
 
-    Uses sendmsg() with msg_name=nullptr (connected mode).
-
-    @tparam Base The backend's base op type.
-*/
-template<class Base>
-struct reactor_send_op : Base
-{
-    /// Maximum scatter-gather buffer count.
-    static constexpr std::size_t max_buffers = 16;
-
-    /// Scatter-gather I/O vectors.
-    iovec iovecs[max_buffers];
-
-    /// Number of active I/O vectors.
-    int iovec_count = 0;
-
-    /// User-supplied message flags.
-    int msg_flags = 0;
-
-    /// Scratch byte for 0-byte datagram iovec on BSD/macOS.
-    char empty_buf = 0;
-
-    void reset() noexcept
-    {
-        Base::reset();
-        iovec_count = 0;
-        msg_flags   = 0;
-    }
-
-    void perform_io() noexcept override
-    {
-        msghdr msg{};
-        msg.msg_iov    = iovecs;
-        msg.msg_iovlen = static_cast<std::size_t>(iovec_count);
-
-#ifdef MSG_NOSIGNAL
-        int send_flags = msg_flags | MSG_NOSIGNAL;
-#else
-        int send_flags = msg_flags;
-#endif
-
-        ssize_t n;
-        do
-        {
-            n = ::sendmsg(this->fd, &msg, send_flags);
-        }
-        while (n < 0 && errno == EINTR);
-
-        if (n >= 0)
-            this->complete(0, static_cast<std::size_t>(n));
-        else
-            this->complete(errno, 0);
-    }
-};
-
-/** Shared connected recv operation for datagram sockets.
-
-    Uses recvmsg() with msg_name=nullptr (connected mode).
-    Unlike reactor_read_op, does not map n==0 to EOF
-    (zero-length datagrams are valid).
-
-    @tparam Base The backend's base op type.
-*/
-template<class Base>
-struct reactor_recv_op : Base
-{
-    /// Maximum scatter-gather buffer count.
-    static constexpr std::size_t max_buffers = 16;
-
-    /// Scatter-gather I/O vectors.
-    iovec iovecs[max_buffers];
-
-    /// Number of active I/O vectors.
-    int iovec_count = 0;
-
-    /// User-supplied message flags.
-    int msg_flags = 0;
-
-    /// Scratch byte for 0-byte datagram iovec on BSD/macOS.
-    char empty_buf = 0;
-
-    /// True when caller supplied a 0-byte receive buffer.
-    bool empty_buffer = false;
-
-    /// Return true (this is a read-direction operation).
-    // LCOV_EXCL_START: devirtualized and inlined at the templated
-    // completion call site; the out-of-line body is never entered.
-    bool is_read_operation() const noexcept override
-    {
-        return true;
-    }
-    // LCOV_EXCL_STOP
-
-    void reset() noexcept
-    {
-        Base::reset();
-        iovec_count  = 0;
-        msg_flags    = 0;
-        empty_buffer = false;
-    }
-
-    void perform_io() noexcept override
-    {
-        msghdr msg{};
-        msg.msg_iov    = iovecs;
-        msg.msg_iovlen = static_cast<std::size_t>(iovec_count);
-
-        ssize_t n;
-        do
-        {
-            n = ::recvmsg(this->fd, &msg, msg_flags);
-        }
-        while (n < 0 && errno == EINTR);
-
-        if (n >= 0)
-            this->complete(0, empty_buffer ? 0 : static_cast<std::size_t>(n));
-        else
-            this->complete(errno, 0);
-    }
-};
-
-/** Shared send_to operation for datagram sockets.
-
-    Uses sendmsg() with the destination endpoint in msg_name.
+    Uses `sendmsg()` with the destination endpoint in `msg_name` when
+    `dest_len > 0`, or `msg_name == nullptr` in connected mode.
 
     @tparam Base The backend's base op type.
 */
@@ -570,10 +448,10 @@ struct reactor_send_to_op : Base
     /// Number of active I/O vectors.
     int iovec_count = 0;
 
-    /// Destination address storage.
+    /// Destination address storage (valid when `dest_len > 0`).
     sockaddr_storage dest_storage{};
 
-    /// Destination address length.
+    /// Destination address length (`0` in connected `send` mode).
     socklen_t dest_len = 0;
 
     /// User-supplied message flags.
@@ -585,19 +463,21 @@ struct reactor_send_to_op : Base
     void reset() noexcept
     {
         Base::reset();
-        iovec_count  = 0;
-        dest_storage = {};
-        dest_len     = 0;
-        msg_flags    = 0;
+        iovec_count = 0;
+        dest_len    = 0;
+        msg_flags   = 0;
     }
 
     void perform_io() noexcept override
     {
         msghdr msg{};
-        msg.msg_name    = &dest_storage;
-        msg.msg_namelen = dest_len;
-        msg.msg_iov     = iovecs;
-        msg.msg_iovlen  = static_cast<std::size_t>(iovec_count);
+        if (dest_len > 0)
+        {
+            msg.msg_name    = &dest_storage;
+            msg.msg_namelen = dest_len;
+        }
+        msg.msg_iov    = iovecs;
+        msg.msg_iovlen = static_cast<std::size_t>(iovec_count);
 
 #ifdef MSG_NOSIGNAL
         int send_flags = msg_flags | MSG_NOSIGNAL;
@@ -619,9 +499,11 @@ struct reactor_send_to_op : Base
     }
 };
 
-/** Shared recv_from operation for datagram sockets.
+/** Shared datagram receive operation (both `recv_from` and connected `recv`).
 
-    Uses recvmsg() with msg_name to capture the source endpoint.
+    Uses `recvmsg()` with `msg_name` capturing the source endpoint when
+    `source_out != nullptr`, or `msg_name == nullptr` when `source_out`
+    is null. Zero-length datagrams are valid and do not map `n == 0` to EOF.
 
     @tparam Base The backend's base op type.
     @tparam Endpoint The endpoint type (endpoint or local_endpoint).
@@ -638,13 +520,13 @@ struct reactor_recv_from_op : Base
     /// Number of active I/O vectors.
     int iovec_count = 0;
 
-    /// Source address storage filled by recvmsg.
+    /// Source address storage filled by recvmsg when `source_out != nullptr`.
     sockaddr_storage source_storage{};
 
     /// Actual source address length returned by recvmsg.
     socklen_t source_addrlen = 0;
 
-    /// Output pointer for the source endpoint (set by do_recv_from).
+    /// Output pointer for the source endpoint (`nullptr` for `recv`).
     Endpoint* source_out = nullptr;
 
     /// User-supplied message flags.
@@ -669,7 +551,6 @@ struct reactor_recv_from_op : Base
     {
         Base::reset();
         iovec_count    = 0;
-        source_storage = {};
         source_addrlen = 0;
         source_out     = nullptr;
         msg_flags      = 0;
@@ -679,10 +560,13 @@ struct reactor_recv_from_op : Base
     void perform_io() noexcept override
     {
         msghdr msg{};
-        msg.msg_name    = &source_storage;
-        msg.msg_namelen = sizeof(source_storage);
-        msg.msg_iov     = iovecs;
-        msg.msg_iovlen  = static_cast<std::size_t>(iovec_count);
+        if (source_out)
+        {
+            msg.msg_name    = &source_storage;
+            msg.msg_namelen = sizeof(source_storage);
+        }
+        msg.msg_iov    = iovecs;
+        msg.msg_iovlen = static_cast<std::size_t>(iovec_count);
 
         ssize_t n;
         do
@@ -693,11 +577,13 @@ struct reactor_recv_from_op : Base
 
         if (n >= 0)
         {
-            source_addrlen = msg.msg_namelen;
+            source_addrlen = source_out ? msg.msg_namelen : 0;
             this->complete(0, empty_buffer ? 0 : static_cast<std::size_t>(n));
         }
         else
+        {
             this->complete(errno, 0);
+        }
     }
 };
 

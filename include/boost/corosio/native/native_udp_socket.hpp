@@ -98,12 +98,14 @@ class native_udp_socket : public udp_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().send_to(
-                std::move(cont), ex, buffers_, dest_, flags_, this->token_,
-                &this->ec_, &this->bytes_);
+                std::move(cont), ex, buffers_, dest_, flags_, token, &this->ec_,
+                &this->bytes_);
         }
     };
 
@@ -129,11 +131,13 @@ class native_udp_socket : public udp_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().recv_from(
-                std::move(cont), ex, buffers_, &source_, flags_, this->token_,
+                std::move(cont), ex, buffers_, &source_, flags_, token,
                 &this->ec_, &this->bytes_);
         }
     };
@@ -149,11 +153,13 @@ class native_udp_socket : public udp_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().wait(
-                std::move(cont), ex, w_, this->token_, &this->ec_);
+                std::move(cont), ex, w_, token, &this->ec_);
         }
     };
 
@@ -169,11 +175,13 @@ class native_udp_socket : public udp_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().connect(
-                std::move(cont), ex, endpoint_, this->token_, &this->ec_);
+                std::move(cont), ex, endpoint_, token, &this->ec_);
         }
     };
 
@@ -195,11 +203,13 @@ class native_udp_socket : public udp_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().send(
-                std::move(cont), ex, buffers_, flags_, this->token_, &this->ec_,
+                std::move(cont), ex, buffers_, flags_, token, &this->ec_,
                 &this->bytes_);
         }
     };
@@ -222,11 +232,13 @@ class native_udp_socket : public udp_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().recv(
-                std::move(cont), ex, buffers_, flags_, this->token_, &this->ec_,
+                std::move(cont), ex, buffers_, flags_, token, &this->ec_,
                 &this->bytes_);
         }
     };

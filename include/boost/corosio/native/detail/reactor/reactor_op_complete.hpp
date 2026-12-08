@@ -10,6 +10,7 @@
 #ifndef BOOST_COROSIO_NATIVE_DETAIL_REACTOR_REACTOR_OP_COMPLETE_HPP
 #define BOOST_COROSIO_NATIVE_DETAIL_REACTOR_REACTOR_OP_COMPLETE_HPP
 
+#include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
 #include <boost/corosio/native/detail/coro_op_complete.hpp>
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
@@ -17,7 +18,6 @@
 #include <boost/corosio/io/io_object.hpp>
 
 #include <coroutine>
-#include <mutex>
 #include <utility>
 
 #include <netinet/in.h>
@@ -97,8 +97,8 @@ complete_wait_op(Op& op)
 
 /** Complete a connect operation with endpoint caching.
 
-    On success, queries the local endpoint via getsockname and
-    caches both endpoints in the socket impl. Then resumes the
+    On success, marks the local endpoint for lazy resolution and
+    caches the remote endpoint in the socket impl. Then resumes the
     caller via symmetric transfer.
 
     @tparam Op The concrete connect operation type.
@@ -118,15 +118,8 @@ complete_connect_op(Op& op)
 
     if (success && op.socket_impl_)
     {
-        using ep_type = decltype(op.target_endpoint);
-        ep_type local_ep;
-        sockaddr_storage local_storage{};
-        socklen_t local_len = sizeof(local_storage);
-        if (::getsockname(
-                op.fd, reinterpret_cast<sockaddr*>(&local_storage),
-                &local_len) == 0)
-            local_ep = from_sockaddr_as(local_storage, local_len, ep_type{});
-        op.socket_impl_->set_endpoints(local_ep, op.target_endpoint);
+        op.socket_impl_->set_endpoints_lazy_local(
+            op.socket_impl_->cached_local_endpoint(), op.target_endpoint);
     }
 
     decode_results(
@@ -136,29 +129,6 @@ complete_connect_op(Op& op)
         /*is_read=*/false, /*bytes=*/0, /*empty_buffer=*/false);
 
     coro_resume(&op);
-}
-
-/** Return the local endpoint of a descriptor accepted by an acceptor.
-
-    The acceptor's own endpoint is not a substitute: a wildcard-bound
-    acceptor takes connections on every local address, and a
-    transparent one takes them for addresses it is not bound to.
-
-    @param fd The accepted descriptor.
-    @param acceptor_ep The acceptor's cached local endpoint.
-
-    @return The local side of the accepted connection, or
-        `acceptor_ep` if the kernel cannot report it.
-*/
-template<class Endpoint>
-Endpoint
-accepted_local_endpoint(int fd, Endpoint const& acceptor_ep) noexcept
-{
-    sockaddr_storage storage{};
-    socklen_t len = sizeof(storage);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&storage), &len) != 0)
-        return acceptor_ep;
-    return from_sockaddr_as(storage, len, Endpoint{});
 }
 
 /** Construct and register a peer socket from an accepted fd.
@@ -197,11 +167,13 @@ setup_accepted_socket(
 
     auto& impl = static_cast<SocketImpl&>(*socket_svc->construct());
     impl.set_socket(
-        accepted_fd, peer_addrlen > 0 ? peer_storage.ss_family : AF_UNSPEC);
+        accepted_fd,
+        peer_addrlen > 0 ? peer_storage.ss_family
+                         : acceptor_impl->native_family());
 
     impl.desc_state_.fd = accepted_fd;
     {
-        std::lock_guard lock(impl.desc_state_.mutex);
+        conditionally_enabled_mutex::scoped_lock lock(impl.desc_state_.mutex);
         impl.desc_state_.read_op    = nullptr;
         impl.desc_state_.write_op   = nullptr;
         impl.desc_state_.connect_op = nullptr;
@@ -217,8 +189,8 @@ setup_accepted_socket(
     }
 
     using ep_type = decltype(acceptor_impl->local_endpoint());
-    impl.set_endpoints(
-        accepted_local_endpoint(accepted_fd, acceptor_impl->local_endpoint()),
+    impl.set_endpoints_lazy_local(
+        acceptor_impl->local_endpoint(),
         from_sockaddr_as(peer_storage, peer_addrlen, ep_type{}));
 
     if (impl_out)
@@ -275,34 +247,7 @@ complete_accept_op(Op& op)
     coro_resume(&op);
 }
 
-/** Complete a datagram operation (send_to or recv_from).
-
-    For recv_from operations, writes the source endpoint from the
-    recorded sockaddr_storage into the caller's endpoint pointer.
-    Then resumes the caller via symmetric transfer.
-
-    @tparam Op The concrete datagram operation type.
-    @param op The operation to complete.
-*/
-template<typename Op>
-void
-complete_datagram_op(Op& op)
-{
-    op.stop_cb.reset();
-    if (op.socket_impl_)
-        if (auto* sched = op.socket_impl_->desc_state_.scheduler_)
-            sched->reset_inline_budget();
-
-    // No EOF: a zero-length datagram is valid (success with 0 bytes).
-    decode_results(
-        op.ec_out, op.bytes_out, op.cancelled.load(std::memory_order_acquire),
-        op.errn != 0 ? make_err(op.errn) : std::error_code{},
-        /*is_read=*/false, op.bytes_transferred, /*empty_buffer=*/false);
-
-    coro_resume(&op);
-}
-
-/** Complete a datagram operation with source endpoint capture.
+/** Complete a datagram operation with optional source endpoint capture.
 
     For recv_from operations, writes the source endpoint from the
     recorded sockaddr_storage into the caller's endpoint pointer.

@@ -15,6 +15,8 @@
 #include <boost/capy/buffers.hpp>
 
 #include <cstddef>
+#include <cstdint>
+#include <type_traits>
 
 namespace boost::corosio::detail {
 
@@ -327,36 +329,15 @@ namespace boost::corosio::detail {
 */
 class buffer_param
 {
-public:
-    /** Construct from a const buffer sequence.
+    static_assert(
+        alignof(capy::mutable_buffer) >= 4 && alignof(capy::const_buffer) >= 4);
 
-        @param bs The buffer sequence to adapt.
-    */
-    template<capy::ConstBufferSequence BS>
-    buffer_param(BS const& bs) noexcept : bs_(&bs)
-                                        , fn_(&copy_impl<BS>)
-    {
-    }
+    using fn_t =
+        std::size_t (*)(void const*, capy::mutable_buffer*, std::size_t);
 
-    /** Fill an array with buffers from the sequence.
+    char const* bs_;
+    fn_t fn_;
 
-        Copies buffer descriptors from the sequence into the
-        destination array, skipping any zero-size buffers.
-        This ensures the output contains only buffers with
-        actual data, suitable for direct use with system calls.
-
-        @param dest Pointer to array of mutable buffer descriptors.
-        @param n Maximum number of buffers to copy.
-
-        @return The number of non-zero buffers copied.
-    */
-    std::size_t
-    copy_to(capy::mutable_buffer* dest, std::size_t n) const noexcept
-    {
-        return fn_(bs_, dest, n);
-    }
-
-private:
     template<capy::ConstBufferSequence BS>
     static std::size_t
     copy_impl(void const* p, capy::mutable_buffer* dest, std::size_t n)
@@ -391,11 +372,89 @@ private:
         return i;
     }
 
-    using fn_t =
-        std::size_t (*)(void const*, capy::mutable_buffer*, std::size_t);
+public:
+    /** Construct from a const buffer sequence.
 
-    void const* bs_;
-    fn_t fn_;
+        @param bs The buffer sequence to adapt.
+    */
+    template<capy::ConstBufferSequence BS>
+    buffer_param(BS const& bs) noexcept
+    {
+        using seq_type = std::remove_cvref_t<BS>;
+        if constexpr (std::is_same_v<seq_type, capy::mutable_buffer>)
+        {
+            // Offset by 1 or 2 bytes within the descriptor so low bits 01
+            // and 10 tag single buffers while aligned sequence pointers
+            // keep low bits 00 even under -fno-delete-null-pointer-checks.
+            bs_ = reinterpret_cast<char const*>(&bs) + 1;
+            fn_ = nullptr;
+        }
+        else if constexpr (std::is_same_v<seq_type, capy::const_buffer>)
+        {
+            bs_ = reinterpret_cast<char const*>(&bs) + 2;
+            fn_ = nullptr;
+        }
+        else
+        {
+            bs_ = reinterpret_cast<char const*>(&bs);
+            fn_ = &copy_impl<BS>;
+        }
+    }
+
+    /** Extract a single buffer without indirect dispatch if possible.
+
+        Succeeds when constructed directly from `capy::mutable_buffer`
+        or `capy::const_buffer`, including zero-length buffers.
+
+        @param out Receives the buffer descriptor when returning `true`.
+
+        @return `true` if the source is a single buffer descriptor.
+    */
+    bool try_single(capy::mutable_buffer& out) const noexcept
+    {
+        if (fn_ != nullptr)
+            return false;
+        auto const tag = reinterpret_cast<std::uintptr_t>(bs_) & 3u;
+        if (tag == 1u)
+        {
+            out = *reinterpret_cast<capy::mutable_buffer const*>(bs_ - 1);
+            return true;
+        }
+        if (tag == 2u)
+        {
+            auto const& cb =
+                *reinterpret_cast<capy::const_buffer const*>(bs_ - 2);
+            out = capy::mutable_buffer(const_cast<void*>(cb.data()), cb.size());
+            return true;
+        }
+        return false;
+    }
+
+    /** Fill an array with buffers from the sequence.
+
+        Copies buffer descriptors from the sequence into the
+        destination array, skipping any zero-size buffers.
+        This ensures the output contains only buffers with
+        actual data, suitable for direct use with system calls.
+
+        @param dest Pointer to array of mutable buffer descriptors.
+        @param n Maximum number of buffers to copy.
+
+        @return The number of non-zero buffers copied.
+    */
+    std::size_t
+    copy_to(capy::mutable_buffer* dest, std::size_t n) const noexcept
+    {
+        capy::mutable_buffer single;
+        if (try_single(single))
+        {
+            if (single.size() == 0 || n == 0)
+                return 0;
+            dest[0] = single;
+            return 1;
+        }
+        return fn_(bs_, dest, n);
+    }
 };
 
 } // namespace boost::corosio::detail

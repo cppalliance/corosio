@@ -112,12 +112,18 @@ struct io_context_options
     */
     unsigned inline_budget_initial = 2;
 
-    /** Hard ceiling on adaptive inline budget ramp-up.
+    /** Maximum inline completion budget per handler chain.
 
-        The budget doubles each cycle it is fully consumed, up to
-        this limit. Must be in [ 0, `INT_MAX` ]; validated on
-        platforms with a reactor backend, whichever backend is
-        active. Applies to reactor backends only.
+        On reactor backends, the budget doubles each cycle it is fully
+        consumed, up to this ceiling. When work is queued with no
+        assisting thread, it resets to `unassisted_budget` instead.
+        On `io_uring`, this value sets the fixed per-handler inline
+        budget directly. Adaptive ramp-up, `inline_budget_initial`,
+        `unassisted_budget`, and the `concurrency_hint > 1` override
+        are reactor-only. Setting `0` disables inline completions on
+        both reactor and `io_uring` backends. Must be in
+        [ 0, `INT_MAX` ]; validated where a reactor or `io_uring`
+        backend is available, whichever backend is active.
     */
     unsigned inline_budget_max = 16;
 

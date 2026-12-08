@@ -139,7 +139,7 @@ do_open_acceptor(
         return ec;
     }
 
-    acc_impl->init_acceptor_fd(fd);
+    acc_impl->init_acceptor_fd(fd, family);
     return {};
 }
 
@@ -169,7 +169,10 @@ do_assign_acceptor_fd(AccFinal* acc_impl, int fd, bool is_ip) noexcept
     socklen_t local_len = sizeof(local_storage);
     if (::getsockname(
             fd, reinterpret_cast<sockaddr*>(&local_storage), &local_len) == 0)
+    {
         local_ep = from_sockaddr_as(local_storage, local_len, endpoint_type{});
+        acc_impl->set_family(local_storage.ss_family);
+    }
 
     acc_impl->set_local_endpoint(local_ep);
 

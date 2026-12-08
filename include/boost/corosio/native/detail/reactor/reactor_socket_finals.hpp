@@ -93,7 +93,7 @@ public:
 #if !defined(NDEBUG)
         this->poison();
 #endif
-        this->svc_.state_->pool_.recycle(static_cast<Derived*>(this));
+        this->svc_.state_.pool_.recycle(static_cast<Derived*>(this));
     }
 
     std::error_code set_option(
@@ -109,6 +109,8 @@ public:
     // every fd close path.
     void close_socket() noexcept
     {
+        if (this->fd_ < 0)
+            return;
         hook_.pre_shutdown(this->fd_);
         this->do_close_socket();
     }
@@ -141,8 +143,6 @@ class reactor_dgram_socket_impl
           reactor_dgram_connect_op<Traits, Derived, AcceptorType, Endpoint>,
           reactor_dgram_send_to_op<Traits, Derived, AcceptorType, Endpoint>,
           reactor_dgram_recv_from_op<Traits, Derived, AcceptorType, Endpoint>,
-          reactor_dgram_send_op<Traits, Derived, AcceptorType, Endpoint>,
-          reactor_dgram_recv_op<Traits, Derived, AcceptorType, Endpoint>,
           reactor_dgram_wait_op<Traits, Derived, AcceptorType, Endpoint>,
           typename Traits::desc_state_type,
           ImplBase,
@@ -167,7 +167,7 @@ public:
 #if !defined(NDEBUG)
         this->poison();
 #endif
-        this->svc_.state_->pool_.recycle(static_cast<Derived*>(this));
+        this->svc_.state_.pool_.recycle(static_cast<Derived*>(this));
     }
 };
 
@@ -221,7 +221,7 @@ public:
 #if !defined(NDEBUG)
         this->poison();
 #endif
-        this->svc_.state_->pool_.recycle(static_cast<Derived*>(this));
+        this->svc_.state_.pool_.recycle(static_cast<Derived*>(this));
     }
 
     std::coroutine_handle<> accept(

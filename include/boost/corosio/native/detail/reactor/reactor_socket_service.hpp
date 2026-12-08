@@ -16,8 +16,6 @@
 #include <boost/corosio/native/detail/reactor/reactor_service_state.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
-#include <memory>
-
 namespace boost::corosio::detail {
 
 /** CRTP base for reactor-backed socket/datagram service implementations.
@@ -50,9 +48,7 @@ class reactor_socket_service : public ServiceBase
 protected:
     // NOLINTNEXTLINE(bugprone-crtp-constructor-accessibility)
     explicit reactor_socket_service(capy::execution_context& ctx)
-        : state_(
-              std::make_unique<state_type>(
-                  ctx.template use_service<Scheduler>()))
+        : state_(ctx.template use_service<Scheduler>())
     {
     }
 
@@ -61,12 +57,10 @@ public:
 
     void shutdown() override
     {
-        state_->pool_.shutdown(
-            [this](Impl* impl)
-            {
-                static_cast<Derived*>(this)->pre_shutdown(impl);
-                impl->close_socket();
-            });
+        state_.pool_.shutdown([this](Impl* impl) {
+            static_cast<Derived*>(this)->pre_shutdown(impl);
+            impl->close_socket();
+        });
 
         // Queued ops still hold references (their own object_ref copy);
         // the scheduler shuts down after us and drains completed_ops_,
@@ -77,7 +71,7 @@ public:
 
     io_object::implementation* construct() override
     {
-        return state_->pool_.acquire(static_cast<Derived&>(*this));
+        return state_.pool_.acquire(static_cast<Derived&>(*this));
     }
 
     void destroy(io_object::implementation* impl) override
@@ -95,17 +89,17 @@ public:
 
     Scheduler& scheduler() const noexcept
     {
-        return state_->sched_;
+        return state_.sched_;
     }
 
     void post(scheduler_op* op)
     {
-        state_->sched_.post(op);
+        state_.sched_.post(op);
     }
 
     void work_started() noexcept
     {
-        state_->sched_.work_started();
+        state_.sched_.work_started();
     }
 
 protected:
@@ -115,7 +109,7 @@ protected:
     } // LCOV_EXCL_LINE optional CRTP hook; no backend overrides it today
     void pre_destroy(Impl*) noexcept {}
 
-    std::unique_ptr<state_type> state_;
+    state_type state_;
 
 private:
     reactor_socket_service(reactor_socket_service const&)            = delete;

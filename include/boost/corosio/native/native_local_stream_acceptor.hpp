@@ -89,11 +89,13 @@ class native_local_stream_acceptor : public local_stream_acceptor
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return acc_.get_impl().wait(
-                std::move(cont), ex, w_, this->token_, &this->ec_);
+                std::move(cont), ex, w_, token, &this->ec_);
         }
     };
 
@@ -127,11 +129,13 @@ class native_local_stream_acceptor : public local_stream_acceptor
             return {this->ec_};
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return acc_.get_impl().accept(
-                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, &peer_impl_);
         }
     };
 
@@ -171,11 +175,13 @@ class native_local_stream_acceptor : public local_stream_acceptor
                     std::exchange(peer_impl_, nullptr)))};
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return acc_.get_impl().accept(
-                std::move(cont), ex, this->token_, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, &peer_impl_);
         }
     };
 

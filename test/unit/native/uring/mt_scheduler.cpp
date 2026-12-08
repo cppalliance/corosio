@@ -23,6 +23,7 @@
 #include <boost/corosio/native/native_io_context.hpp>
 #include <boost/corosio/native/detail/uring/uring_socket_ops.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
+#include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 
@@ -57,9 +58,9 @@ struct cancel_probe_op : detail::uring_op
     std::atomic<bool> done{false};
     int result = 0;
 
-    cancel_probe_op() noexcept : uring_op(&on_done, &on_cqe, &prep) {}
+    cancel_probe_op() noexcept : uring_op(&on_done, &on_cqe) {}
 
-    static void prep(detail::uring_op* base, ::io_uring_sqe* sqe) noexcept
+    static void do_prep(detail::uring_op* base, ::io_uring_sqe* sqe) noexcept
     {
         ::io_uring_prep_poll_add(
             sqe, static_cast<cancel_probe_op*>(base)->fd, POLLIN);
@@ -460,6 +461,7 @@ struct uring_mt_scheduler_test
                 }(s1, s2, stop_io));
 
             std::vector<std::thread> runners;
+            runners.reserve(4);
             for (int i = 0; i < 4; ++i)
                 runners.emplace_back([&] { ioc.run(); });
 
@@ -480,6 +482,159 @@ struct uring_mt_scheduler_test
         }
     }
 
+    // When a parked accept is the sole outstanding work on a server
+    // io_context and a peer connects from outside that context, the CQE
+    // handoff must not drop outstanding_work_ to zero and stop run()
+    // before the accept coroutine resumes.
+    void testSoleParkedAcceptCompletesInRun()
+    {
+        native_io_context<uring> srv_ioc;
+        native_io_context<uring> caller_ioc;
+        tcp_acceptor acc(srv_ioc);
+        BOOST_TEST(!acc.open());
+        test::must_ok(acc.set_option(socket_option::reuse_address(true)));
+        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+        endpoint const ep(ipv4_address::loopback(), acc.local_endpoint().port());
+
+        tcp_socket accepted_peer(srv_ioc);
+        std::atomic<bool> accept_resumed{false};
+        std::error_code accept_ec;
+        // Run the coroutine on caller_ioc so srv_ioc holds no root
+        // work_guard — the parked accept is srv_ioc's sole work unit.
+        capy::run_async(caller_ioc.get_executor())(
+            [](tcp_acceptor& a, tcp_socket& peer,
+               std::atomic<bool>& resumed,
+               std::error_code& out_ec) -> capy::task<> {
+                auto [ec] = co_await a.accept(peer);
+                out_ec    = ec;
+                resumed.store(true, std::memory_order_release);
+            }(acc, accepted_peer, accept_resumed, accept_ec));
+
+        std::ignore = caller_ioc.poll();
+        std::ignore = srv_ioc.poll();
+        BOOST_TEST(!accept_resumed.load(std::memory_order_acquire));
+
+        native_io_context<uring> cli_ioc;
+        tcp_socket cli(cli_ioc);
+        std::thread client_thread([&] {
+            capy::run_async(cli_ioc.get_executor())(
+                [](tcp_socket& c, endpoint target) -> capy::task<> {
+                    std::ignore = co_await c.connect(target);
+                }(cli, ep));
+            cli_ioc.run();
+        });
+
+        srv_ioc.run();
+        client_thread.join();
+        std::ignore = caller_ioc.poll();
+
+        bool const ok = accept_resumed.load(std::memory_order_acquire);
+        BOOST_TEST(ok);
+        BOOST_TEST(!accept_ec);
+        if (!ok)
+        {
+            acc.close();
+            srv_ioc.restart();
+            srv_ioc.run();
+            caller_ioc.restart();
+            caller_ioc.run();
+        }
+        accepted_peer.close();
+        cli.close();
+        acc.close();
+    }
+
+    // Attaching the first timer service while a runner is already blocked
+    // in run() must wake the ring pass and re-read timers() so the newly
+    // attached timer expires promptly.
+    void testFirstTimerAttachedWhileBlockedExpiresOnWake()
+    {
+        native_io_context<uring> ioc;
+        int sv[2];
+        BOOST_TEST_EQ(
+            ::socketpair(
+                AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv),
+            0);
+        local_stream_socket sock(ioc);
+        BOOST_TEST(!sock.assign(sv[0]));
+
+        std::stop_source read_stop;
+        char rbuf = 0;
+        capy::run_async(ioc.get_executor(), read_stop.get_token())(
+            [](local_stream_socket& s, char* b) -> capy::task<> {
+                std::ignore =
+                    co_await s.read_some(capy::mutable_buffer(b, 1));
+            }(sock, &rbuf));
+        // Submit the read SQE before any timer_service exists on ioc.
+        std::ignore = ioc.poll();
+
+        std::atomic<bool> timer_fired{false};
+        native_io_context<uring> driver;
+        std::thread attacher([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            capy::run_async(driver.get_executor())(
+                [](native_io_context<uring>& target,
+                   std::stop_source& rstop,
+                   std::atomic<bool>& fired) -> capy::task<> {
+                    detail::timer t(target);
+                    t.expires_after(std::chrono::milliseconds(10));
+                    auto [ec] = co_await t.wait();
+                    if (!ec)
+                        fired.store(true, std::memory_order_release);
+                    rstop.request_stop();
+                }(ioc, read_stop, timer_fired));
+            driver.run();
+        });
+
+        ioc.run();
+        attacher.join();
+
+        BOOST_TEST(timer_fired.load(std::memory_order_acquire));
+        ::close(sv[1]);
+    }
+
+    // Direct callers of uring_t::construct(ctx, hint) bypass io_context's
+    // finish_construction(), so run/poll entry points must still lazily
+    // initialize the ring before touching liburing state.
+    void testDirectBackendConstructPostAndRun()
+    {
+        struct raw_context : capy::execution_context
+        {
+            raw_context() : capy::execution_context(this) {}
+            ~raw_context()
+            {
+                shutdown();
+                destroy();
+            }
+        };
+
+        struct count_op final : detail::scheduler_op
+        {
+            int* count = nullptr;
+            void operator()() override
+            {
+                ++(*count);
+            }
+        };
+
+        raw_context ctx;
+        auto& sched = uring_t::construct(ctx, 1);
+
+        int ran = 0;
+        count_op op;
+        op.count = &ran;
+
+        // Extra work unit forces poll() past the posted handler into
+        // run_task(), exercising ::io_uring_sq_ready(&ring_).
+        sched.work_started();
+        sched.post(&op);
+        std::size_t const n = sched.poll();
+        BOOST_TEST_EQ(n, 1u);
+        BOOST_TEST_EQ(ran, 1);
+        sched.work_finished();
+    }
+
     void run()
     {
         testRingDefersCompletionWorkWhenSupported();
@@ -490,6 +645,9 @@ struct uring_mt_scheduler_test
         testForeignPostWakesUnsafeIoRun();
         testSqpollCloseCancelsParkedRead();
         testStopReturnsPromptlyWithLongTimerAndActiveOps();
+        testSoleParkedAcceptCompletesInRun();
+        testFirstTimerAttachedWhileBlockedExpiresOnWake();
+        testDirectBackendConstructPostAndRun();
     }
 };
 

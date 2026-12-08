@@ -28,61 +28,76 @@ class uring_scheduler;
 
 namespace boost::corosio::detail {
 
+/// Compile-time tag binding a static completion handler directly to `work_node::resume`.
+template<scheduler_op::func_type Fn>
+struct uring_handler_tag
+{};
+
+template<scheduler_op::func_type Fn>
+void
+do_uring_handler_resume(capy::work_node* p)
+{
+    auto* op = static_cast<scheduler_op*>(p);
+    Fn(op, op, 0, 0);
+}
+
 /** io_uring operation: the shared proactor op envelope plus the
     io_uring-specific completion plumbing.
 
     `coro_op` supplies the fields common to both proactor backends
     (coroutine handle, executor, output pointers, stop_token wiring,
-    object_ref_ keepalive). This type adds the CQE result (`res`/`cqe_flags`),
-    the ring-cancel visibility flag (`sqe_set`), and the two function
-    pointers the run loop uses to prep an SQE and dispatch a CQE without
-    template instantiation.
+    object_ref_ keepalive). This type adds the CQE result (`res`),
+    the ring-cancel visibility flag (`sqe_set`), and an optional CQE
+    hook (`cqe_func`) for multishot or custom CQE handlers; standard
+    one-shot operations leave `cqe_func` null so `process_completions`
+    stores `res` and queues the op inline.
 */
 struct uring_op : coro_op
 {
-    /// CQE-side dispatcher type. Called once per completion event.
-    /// Pushes self into `local` rather than dispatching inline so
-    /// process_completions can splice the batch into completed_ops_
-    /// atomically and do_one dispatches one handler at a time.
+    /// CQE-side dispatcher type for multishot or custom CQE ops.
     using cqe_func_type = void (*)(
         uring_op*, int res, unsigned flags, capy::work_queue& local) noexcept;
 
-    /// SQE-preparation dispatcher type. Called by the leader during
-    /// its drain step to fill an SQE for this op. Concrete op types
-    /// set this at construction so the new submit path is purely
-    /// data-driven (no template instantiation, no allocation).
-    using prep_func_type = void (*)(uring_op*, ::io_uring_sqe*) noexcept;
-
-    explicit uring_op(
-        func_type post_func,
-        cqe_func_type cqe_fn,
-        prep_func_type prep_fn = nullptr) noexcept
-        : coro_op(post_func)
-        , cqe_func(cqe_fn)
-        , prep_func(prep_fn)
+    static void do_uring_resume(capy::work_node* p)
     {
+        auto* op = static_cast<uring_op*>(p);
+        op->func_(op, op, 0, 0);
     }
 
-    int res            = 0;
-    unsigned cqe_flags = 0;
+    explicit uring_op(
+        func_type post_func, cqe_func_type cqe_fn = nullptr) noexcept
+        : coro_op(post_func)
+        , cqe_func(cqe_fn)
+    {
+        this->work_node::resume = &do_uring_resume;
+    }
+
+    template<func_type Fn>
+    explicit uring_op(
+        uring_handler_tag<Fn>, cqe_func_type cqe_fn = nullptr) noexcept
+        : coro_op(Fn)
+        , cqe_func(cqe_fn)
+    {
+        this->work_node::resume = &do_uring_handler_resume<Fn>;
+    }
+
+    template<func_type Fn>
+    void bind_handler() noexcept
+    {
+        this->func_             = Fn;
+        this->work_node::resume = &do_uring_handler_resume<Fn>;
+    }
+
+    int res = 0;
     /// True after `io_uring_sqe_set_data` has linked an SQE to this op.
     /// Until then, on_cancel() has nothing for the kernel to find.
     std::atomic<bool> sqe_set{false};
-    cqe_func_type cqe_func;
-    /// SQE-preparation dispatcher. nullptr for ops still using the
-    /// old `uring_submit_op<PrepFn>(prep)` template path
-    /// (UDP/local/file/dgram during plan 5a). Set non-null by ops
-    /// migrated to the queue-based submit path.
-    prep_func_type prep_func;
+    cqe_func_type cqe_func = nullptr;
 
     /// Scheduler reference for submitting cancel SQEs on stop_token.
     uring_scheduler* sched_ = nullptr;
 
-    /// Bridge virtual dispatch to func-pointer dispatch. Lets the run
-    /// loop dispatch any scheduler_op via `(*op)()` — both reactor-style
-    /// services posted into the queue and proactor-style io_uring ops.
-    /// `owner` is non-null per scheduler_op's completion-vs-destroy
-    /// convention (see scheduler_op.hpp).
+    /// Used by internal ops routed through `do_internal_work_resume`.
     void operator()() override
     {
         complete(this, 0, 0);

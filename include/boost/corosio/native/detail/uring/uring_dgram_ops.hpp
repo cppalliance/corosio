@@ -54,15 +54,12 @@ struct uring_dgram_send_op : uring_op
     int msg_flags                         = 0;
     detail::speculative_state* spec_state = nullptr;
 
-    uring_dgram_send_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep) {}
+    uring_dgram_send_op() noexcept : uring_op(uring_handler_tag<&do_handler>{})
+    {
+    }
 
-    /** Reset and initialize for a new submission.
-
-        Pass `dest_addr_len == 0` for connected-mode datagram sockets
-        (the kernel uses the connected peer); otherwise fill
-        `dest_addr_storage` with the destination address.
-    */
-    void prepare(
+    /** Reset and initialize with pre-built `iovec` entries. */
+    void prepare_iov(
         capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
@@ -71,7 +68,8 @@ struct uring_dgram_send_op : uring_op
         uring_scheduler* scheduler,
         detail::object_ref impl,
         detail::speculative_state* spec,
-        buffer_param buffers,
+        iovec const* src_iov,
+        int src_count,
         socklen_t dest_addr_len,
         sockaddr_storage const& dest_addr_storage,
         int flags,
@@ -86,10 +84,11 @@ struct uring_dgram_send_op : uring_op
         object_ref_ = std::move(impl);
         spec_state  = spec;
         res         = 0;
-        cqe_flags   = 0;
         msg_flags   = flags;
 
-        iovec_count = copy_to_iovec(buffers, iovecs);
+        iovec_count = src_count;
+        for (int i = 0; i < src_count; ++i)
+            iovecs[i] = src_iov[i];
 
         msg            = {};
         msg.msg_iov    = iovecs;
@@ -115,15 +114,6 @@ struct uring_dgram_send_op : uring_op
             sqe, self->fd, &self->msg, self->msg_flags | MSG_NOSIGNAL);
     }
 
-    static void
-    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_dgram_send_op*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        local.push(self);
-    }
-
     static void do_handler(
         void* owner,
         scheduler_op* base,
@@ -133,9 +123,6 @@ struct uring_dgram_send_op : uring_op
         auto* self = static_cast<uring_dgram_send_op*>(base);
         if (coro_drain_if_shutdown(owner, self))
             return;
-
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
 
         // Datagram send: no EOF (a 0-byte send is success).
         decode_results(
@@ -174,7 +161,6 @@ struct uring_dgram_recv_op : uring_op
     int iovec_count = 0;
     msghdr msg{};
     sockaddr_storage source_storage{};
-    socklen_t source_len                  = 0;
     int fd                                = -1;
     int msg_flags                         = 0;
     detail::speculative_state* spec_state = nullptr;
@@ -185,21 +171,12 @@ struct uring_dgram_recv_op : uring_op
     void (*source_writer)(void*, sockaddr_storage const&, socklen_t) noexcept =
         nullptr;
 
-    uring_dgram_recv_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep) {}
+    uring_dgram_recv_op() noexcept : uring_op(uring_handler_tag<&do_handler>{})
+    {
+    }
 
-    /** Reset and initialize for a new submission.
-
-        When `source_fn` is non-null, the kernel writes the peer
-        address into `source_storage` and `source_fn(source_ctx, ...)`
-        is invoked from the handler on success to translate it to
-        the user's endpoint output. Connected-mode receivers should
-        pass `source_fn = nullptr`.
-
-        A zero-iovec `buffers` argument yields `iovec_count == 0`
-        and still submits `recvmsg` so a 0-byte datagram is waited
-        for, dequeued, and has its source address captured.
-    */
-    void prepare(
+    /** Reset and initialize with pre-built `iovec` entries. */
+    void prepare_iov(
         capy::coro_chain&& awaiting,
         capy::executor_ref executor,
         std::error_code* ec,
@@ -208,7 +185,8 @@ struct uring_dgram_recv_op : uring_op
         uring_scheduler* scheduler,
         detail::object_ref impl,
         detail::speculative_state* spec,
-        buffer_param buffers,
+        iovec const* src_iov,
+        int src_count,
         void* source_ctx,
         void (*source_fn)(void*, sockaddr_storage const&, socklen_t) noexcept,
         int flags,
@@ -223,10 +201,11 @@ struct uring_dgram_recv_op : uring_op
         object_ref_ = std::move(impl);
         spec_state  = spec;
         res         = 0;
-        cqe_flags   = 0;
         msg_flags   = flags;
 
-        iovec_count = copy_to_iovec(buffers, iovecs);
+        iovec_count = src_count;
+        for (int i = 0; i < src_count; ++i)
+            iovecs[i] = src_iov[i];
 
         msg            = {};
         msg.msg_iov    = iovecs;
@@ -234,15 +213,13 @@ struct uring_dgram_recv_op : uring_op
         if (source_fn)
         {
             source_storage    = {};
-            source_len        = sizeof(source_storage);
             msg.msg_name      = &source_storage;
-            msg.msg_namelen   = source_len;
+            msg.msg_namelen   = sizeof(source_storage);
             source_writer_ctx = source_ctx;
             source_writer     = source_fn;
         }
         else
         {
-            source_len        = 0;
             source_writer_ctx = nullptr;
             source_writer     = nullptr;
         }
@@ -255,17 +232,6 @@ struct uring_dgram_recv_op : uring_op
         ::io_uring_prep_recvmsg(sqe, self->fd, &self->msg, self->msg_flags);
     }
 
-    static void
-    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_dgram_recv_op*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        // recvmsg writes the actual source addrlen back into msg.msg_namelen.
-        self->source_len = self->msg.msg_namelen;
-        local.push(self);
-    }
-
     static void do_handler(
         void* owner,
         scheduler_op* base,
@@ -275,9 +241,6 @@ struct uring_dgram_recv_op : uring_op
         auto* self = static_cast<uring_dgram_recv_op*>(base);
         if (coro_drain_if_shutdown(owner, self))
             return;
-
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
 
         // Datagram recv: a 0-byte datagram is success, not EOF — is_read
         // stays false so the shared decode never maps it to end_of_file.
@@ -301,7 +264,7 @@ struct uring_dgram_recv_op : uring_op
             (self->res > 0 || !self->cancelled.load(std::memory_order_acquire)))
             self->source_writer(
                 self->source_writer_ctx, self->source_storage,
-                self->source_len);
+                self->msg.msg_namelen);
 
         coro_resume(self);
     }

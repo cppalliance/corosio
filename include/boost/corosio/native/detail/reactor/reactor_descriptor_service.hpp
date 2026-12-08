@@ -62,9 +62,7 @@ class reactor_descriptor_service : public descriptor_service
 protected:
     // NOLINTNEXTLINE(bugprone-crtp-constructor-accessibility)
     explicit reactor_descriptor_service(capy::execution_context& ctx)
-        : state_(
-              std::make_unique<state_type>(
-                  ctx.template use_service<scheduler_type>()))
+        : state_(ctx.template use_service<scheduler_type>())
     {
     }
 
@@ -81,7 +79,7 @@ public:
 
     void shutdown() override
     {
-        state_->pool_.shutdown(
+        state_.pool_.shutdown(
             [](DescFinal* impl) { impl->close_descriptor(); });
 
         // See reactor_socket_service::shutdown(): queued ops hold their
@@ -91,7 +89,7 @@ public:
 
     io_object::implementation* construct() override
     {
-        return state_->pool_.acquire(static_cast<Derived&>(*this));
+        return state_.pool_.acquire(static_cast<Derived&>(*this));
     }
 
     void destroy(io_object::implementation* impl) override
@@ -108,21 +106,21 @@ public:
 
     scheduler_type& scheduler() const noexcept
     {
-        return state_->sched_;
+        return state_.sched_;
     }
 
     void post(scheduler_op* op)
     {
-        state_->sched_.post(op);
+        state_.sched_.post(op);
     }
 
     void work_started() noexcept
     {
-        state_->sched_.work_started();
+        state_.sched_.work_started();
     }
 
 protected:
-    std::unique_ptr<state_type> state_;
+    state_type state_;
 
 private:
     reactor_descriptor_service(reactor_descriptor_service const&) = delete;

@@ -206,11 +206,25 @@ public:
         return {};
     }
 
-    /// Cache local and remote endpoints.
+    /// Cache authoritative local and remote endpoints.
     void set_endpoints(Endpoint local, Endpoint remote) noexcept
     {
-        this->local_endpoint_ = std::move(local);
-        remote_endpoint_      = std::move(remote);
+        this->set_local_endpoint(std::move(local));
+        remote_endpoint_ = std::move(remote);
+    }
+
+    /// Cache remote endpoint and mark local endpoint for lazy resolution.
+    void
+    set_endpoints_lazy_local(Endpoint fallback_local, Endpoint remote) noexcept
+    {
+        this->mark_local_endpoint_lazy(std::move(fallback_local));
+        remote_endpoint_ = std::move(remote);
+    }
+
+    /// Return the current cached local endpoint value without querying the fd.
+    Endpoint const& cached_local_endpoint() const noexcept
+    {
+        return this->local_endpoint_;
     }
 
     /** Shared connect dispatch.
@@ -277,6 +291,8 @@ public:
     */
     void do_close_socket() noexcept
     {
+        if (this->fd_ < 0)
+            return;
         base_type::do_close_socket();
         remote_endpoint_ = Endpoint{};
     }
@@ -404,16 +420,7 @@ reactor_stream_socket<
         ::connect(this->fd_, reinterpret_cast<sockaddr*>(&storage), addrlen);
 
     if (result == 0)
-    {
-        sockaddr_storage local_storage{};
-        socklen_t local_len = sizeof(local_storage);
-        if (::getsockname(
-                this->fd_, reinterpret_cast<sockaddr*>(&local_storage),
-                &local_len) == 0)
-            this->local_endpoint_ =
-                from_sockaddr_as(local_storage, local_len, Endpoint{});
-        remote_endpoint_ = ep;
-    }
+        set_endpoints_lazy_local(this->local_endpoint_, ep);
 
     if (result == 0 || (errno != EINPROGRESS && errno != EINTR))
     {
@@ -480,13 +487,12 @@ reactor_stream_socket<
         std::error_code* ec,
         std::size_t* bytes_out)
 {
-    auto& op = rd_;
-    op.reset();
-
     // Closed-object contract: complete with bad_file_descriptor without
     // touching the kernel or the unregistered descriptor state.
     if (this->fd_ < 0)
     {
+        auto& op = rd_;
+        op.reset();
         op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
@@ -497,6 +503,82 @@ reactor_stream_socket<
         this->svc_.post(&op);
         return std::noop_coroutine();
     }
+
+    capy::mutable_buffer single;
+    if (param.try_single(single))
+    {
+        if (single.size() == 0)
+        {
+            auto& op = rd_;
+            op.reset();
+            op.empty_buffer_read = true;
+            op.cont              = std::move(cont);
+            op.ex                = ex;
+            op.ec_out            = ec;
+            op.bytes_out         = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(0, 0);
+            this->svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        ssize_t n;
+        do
+        {
+            n = ::recv(this->fd_, single.data(), single.size(), 0);
+        }
+        while (n < 0 && errno == EINTR);
+
+        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+        {
+            int err    = (n < 0) ? errno : 0;
+            auto bytes = (n > 0) ? static_cast<std::size_t>(n) : std::size_t(0);
+
+            if (this->svc_.scheduler().try_consume_inline_budget())
+            {
+                if (err)
+                    *ec = make_err(err);
+                else if (n == 0)
+                    *ec = capy::error::eof;
+                else
+                    *ec = {};
+                *bytes_out = bytes;
+                return dispatch_coro(ex, std::move(cont));
+            }
+            auto& op = rd_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(err, bytes);
+            this->svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        auto& op = rd_;
+        op.reset();
+        op.iovecs[0].iov_base = single.data();
+        op.iovecs[0].iov_len  = single.size();
+        op.iovec_count        = 1;
+        op.cont               = std::move(cont);
+        op.ex                 = ex;
+        op.ec_out             = ec;
+        op.bytes_out          = bytes_out;
+        op.fd                 = this->fd_;
+        op.start(token, static_cast<Derived*>(this));
+        op.object_ref_ = detail::object_ref(this);
+
+        this->register_op(
+            op, this->desc_state_.read_op, this->desc_state_.read_ready);
+        return std::noop_coroutine();
+    }
+
+    auto& op = rd_;
+    op.reset();
 
     capy::mutable_buffer bufs[ReadOp::max_buffers];
     op.iovec_count = static_cast<int>(param.copy_to(bufs, ReadOp::max_buffers));
@@ -611,13 +693,12 @@ reactor_stream_socket<
         std::error_code* ec,
         std::size_t* bytes_out)
 {
-    auto& op = wr_;
-    op.reset();
-
     // Closed-object contract: complete with bad_file_descriptor without
     // touching the kernel or the unregistered descriptor state.
     if (this->fd_ < 0)
     {
+        auto& op = wr_;
+        op.reset();
         op.cont      = std::move(cont);
         op.ex        = ex;
         op.ec_out    = ec;
@@ -628,6 +709,73 @@ reactor_stream_socket<
         this->svc_.post(&op);
         return std::noop_coroutine();
     }
+
+    capy::mutable_buffer single;
+    if (param.try_single(single))
+    {
+        if (single.size() == 0)
+        {
+            auto& op = wr_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(0, 0);
+            this->svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        ssize_t n = WriteOp::write_policy::write_one(
+            this->fd_, single.data(), single.size());
+
+        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+        {
+            int err    = (n < 0) ? errno : 0;
+            auto bytes = (n > 0) ? static_cast<std::size_t>(n) : std::size_t(0);
+
+            if (this->svc_.scheduler().try_consume_inline_budget())
+            {
+                *ec        = err ? make_err(err) : std::error_code{};
+                *bytes_out = bytes;
+                return dispatch_coro(ex, std::move(cont));
+            }
+            auto& op = wr_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(err, bytes);
+            this->svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        auto& op = wr_;
+        op.reset();
+        op.iovecs[0].iov_base = single.data();
+        op.iovecs[0].iov_len  = single.size();
+        op.iovec_count        = 1;
+        op.cont               = std::move(cont);
+        op.ex                 = ex;
+        op.ec_out             = ec;
+        op.bytes_out          = bytes_out;
+        op.fd                 = this->fd_;
+        op.start(token, static_cast<Derived*>(this));
+        op.object_ref_ = detail::object_ref(this);
+
+        this->register_op(
+            op, this->desc_state_.write_op, this->desc_state_.write_ready,
+            true);
+        return std::noop_coroutine();
+    }
+
+    auto& op = wr_;
+    op.reset();
 
     capy::mutable_buffer bufs[WriteOp::max_buffers];
     op.iovec_count =

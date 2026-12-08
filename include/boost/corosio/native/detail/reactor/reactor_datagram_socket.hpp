@@ -36,15 +36,14 @@ namespace boost::corosio::detail {
     Inherits shared data members and cancel/close/register logic
     from reactor_basic_socket. Adds datagram-specific I/O dispatch
     for both connectionless (send_to, recv_from) and connected
-    (connect, send, recv) modes.
+    (connect, send, recv) modes, sharing one send op slot and one
+    receive op slot across both modes.
 
     @tparam Derived    The concrete socket type (CRTP).
     @tparam Service    The backend's datagram service type.
     @tparam ConnOp     The backend's connect op type.
-    @tparam SendToOp   The backend's send_to op type.
-    @tparam RecvFromOp The backend's recv_from op type.
-    @tparam SendOp     The backend's connected send op type.
-    @tparam RecvOp     The backend's connected recv op type.
+    @tparam SendOp     The backend's datagram send op type.
+    @tparam RecvOp     The backend's datagram receive op type.
     @tparam WaitOp     The backend's wait op type.
     @tparam DescState  The backend's descriptor_state type.
     @tparam ImplBase   The public vtable base
@@ -56,8 +55,6 @@ template<
     class Derived,
     class Service,
     class ConnOp,
-    class SendToOp,
-    class RecvFromOp,
     class SendOp,
     class RecvOp,
     class WaitOp,
@@ -78,8 +75,6 @@ class reactor_datagram_socket
         Derived,
         Service,
         ConnOp,
-        SendToOp,
-        RecvFromOp,
         SendOp,
         RecvOp,
         WaitOp,
@@ -101,17 +96,11 @@ public:
     /// Pending connect operation slot.
     ConnOp conn_;
 
-    /// Pending send_to operation slot.
-    SendToOp wr_;
+    /// Pending send / send_to operation slot.
+    SendOp wr_;
 
-    /// Pending recv_from operation slot.
-    RecvFromOp rd_;
-
-    /// Pending connected send operation slot.
-    SendOp send_wr_;
-
-    /// Pending connected recv operation slot.
-    RecvOp recv_rd_;
+    /// Pending recv / recv_from operation slot.
+    RecvOp rd_;
 
     /// Pending wait-for-read operation slot.
     WaitOp wait_rd_;
@@ -217,11 +206,25 @@ public:
         do_close_socket();
     }
 
-    /// Cache local and remote endpoints.
+    /// Cache authoritative local and remote endpoints.
     void set_endpoints(Endpoint local, Endpoint remote) noexcept
     {
-        this->local_endpoint_ = std::move(local);
-        remote_endpoint_      = std::move(remote);
+        this->set_local_endpoint(std::move(local));
+        remote_endpoint_ = std::move(remote);
+    }
+
+    /// Cache remote endpoint and mark local endpoint for lazy resolution.
+    void
+    set_endpoints_lazy_local(Endpoint fallback_local, Endpoint remote) noexcept
+    {
+        this->mark_local_endpoint_lazy(std::move(fallback_local));
+        remote_endpoint_ = std::move(remote);
+    }
+
+    /// Return the current cached local endpoint value without querying the fd.
+    Endpoint const& cached_local_endpoint() const noexcept
+    {
+        return this->local_endpoint_;
     }
 
     /** Shared send_to dispatch.
@@ -231,14 +234,18 @@ public:
         On EAGAIN, registers with the reactor.
     */
     std::coroutine_handle<> do_send_to(
-        capy::coro_chain&&,
-        capy::executor_ref,
-        buffer_param,
-        Endpoint const&,
+        capy::coro_chain&& cont,
+        capy::executor_ref ex,
+        buffer_param param,
+        Endpoint const& dest,
         int flags,
-        std::stop_token const&,
-        std::error_code*,
-        std::size_t*);
+        std::stop_token const& token,
+        std::error_code* ec,
+        std::size_t* bytes_out)
+    {
+        return do_send_impl(
+            std::move(cont), ex, param, &dest, flags, token, ec, bytes_out);
+    }
 
     /** Shared recv_from dispatch.
 
@@ -247,14 +254,18 @@ public:
         On EAGAIN, registers with the reactor.
     */
     std::coroutine_handle<> do_recv_from(
-        capy::coro_chain&&,
-        capy::executor_ref,
-        buffer_param,
-        Endpoint*,
+        capy::coro_chain&& cont,
+        capy::executor_ref ex,
+        buffer_param param,
+        Endpoint* source,
         int flags,
-        std::stop_token const&,
-        std::error_code*,
-        std::size_t*);
+        std::stop_token const& token,
+        std::error_code* ec,
+        std::size_t* bytes_out)
+    {
+        return do_recv_impl(
+            std::move(cont), ex, param, source, flags, token, ec, bytes_out);
+    }
 
     /** Shared connect dispatch.
 
@@ -270,43 +281,35 @@ public:
         std::stop_token const&,
         std::error_code*);
 
-    /** Shared connected send dispatch.
-
-        Like do_send_to but uses send_wr_ slot and sendmsg()
-        with msg_name=nullptr.
-    */
+    /** Shared connected send dispatch. */
     std::coroutine_handle<> do_send(
-        capy::coro_chain&&,
-        capy::executor_ref,
-        buffer_param,
+        capy::coro_chain&& cont,
+        capy::executor_ref ex,
+        buffer_param param,
         int flags,
-        std::stop_token const&,
-        std::error_code*,
-        std::size_t*);
+        std::stop_token const& token,
+        std::error_code* ec,
+        std::size_t* bytes_out)
+    {
+        return do_send_impl(
+            std::move(cont), ex, param, nullptr, flags, token, ec, bytes_out);
+    }
 
-    /** Shared connected recv dispatch.
-
-        Like do_recv_from but uses recv_rd_ slot and recvmsg()
-        with msg_name=nullptr.
-    */
+    /** Shared connected recv dispatch. */
     std::coroutine_handle<> do_recv(
-        capy::coro_chain&&,
-        capy::executor_ref,
-        buffer_param,
+        capy::coro_chain&& cont,
+        capy::executor_ref ex,
+        buffer_param param,
         int flags,
-        std::stop_token const&,
-        std::error_code*,
-        std::size_t*);
+        std::stop_token const& token,
+        std::error_code* ec,
+        std::size_t* bytes_out)
+    {
+        return do_recv_impl(
+            std::move(cont), ex, param, nullptr, flags, token, ec, bytes_out);
+    }
 
-    /** Shared readiness-wait dispatch.
-
-        Every wait type probes the descriptor with a zero-timeout
-        `poll()` and completes at once if the condition already
-        holds; otherwise the op re-probes under the descriptor mutex
-        and parks, completing when a reactor event arrives and a
-        fresh probe confirms the condition. A write wait therefore
-        completes only while a non-blocking write can make progress.
-    */
+    /** Shared readiness-wait dispatch. */
     std::coroutine_handle<> do_wait(
         capy::coro_chain&&,
         capy::executor_ref,
@@ -321,6 +324,8 @@ public:
     */
     void do_close_socket() noexcept
     {
+        if (this->fd_ < 0)
+            return;
         base_type::do_close_socket();
         remote_endpoint_ = Endpoint{};
     }
@@ -334,11 +339,6 @@ public:
 
     /** Reset op slots and the cached peer for recycling.
 
-        See reactor_stream_socket::reuse() — same rationale: op state
-        is overwritten by the next do_* call, so only `remote_endpoint_`
-        needs an active reset here; every other slot only asserts
-        `stop_cb` disengaged.
-
         @pre refs_ == 0, fd closed and deregistered, no op in flight.
     */
     void reuse() noexcept
@@ -348,8 +348,6 @@ public:
         BOOST_COROSIO_ASSERT(!conn_.stop_cb);
         BOOST_COROSIO_ASSERT(!wr_.stop_cb);
         BOOST_COROSIO_ASSERT(!rd_.stop_cb);
-        BOOST_COROSIO_ASSERT(!send_wr_.stop_cb);
-        BOOST_COROSIO_ASSERT(!recv_rd_.stop_cb);
         BOOST_COROSIO_ASSERT(!wait_rd_.stop_cb);
         BOOST_COROSIO_ASSERT(!wait_wr_.stop_cb);
         BOOST_COROSIO_ASSERT(!wait_er_.stop_cb);
@@ -395,6 +393,26 @@ public:
     }
 
 private:
+    std::coroutine_handle<> do_send_impl(
+        capy::coro_chain&&,
+        capy::executor_ref,
+        buffer_param,
+        Endpoint const* dest,
+        int flags,
+        std::stop_token const&,
+        std::error_code*,
+        std::size_t*);
+
+    std::coroutine_handle<> do_recv_impl(
+        capy::coro_chain&&,
+        capy::executor_ref,
+        buffer_param,
+        Endpoint* source,
+        int flags,
+        std::stop_token const&,
+        std::error_code*,
+        std::size_t*);
+
     // CRTP callbacks for reactor_io_core cancel/close
 
     template<class Op>
@@ -405,10 +423,6 @@ private:
         if (&op == static_cast<void*>(&rd_))
             return &this->desc_state_.read_op;
         if (&op == static_cast<void*>(&wr_))
-            return &this->desc_state_.write_op;
-        if (&op == static_cast<void*>(&recv_rd_))
-            return &this->desc_state_.read_op;
-        if (&op == static_cast<void*>(&send_wr_))
             return &this->desc_state_.write_op;
         if (&op == static_cast<void*>(&wait_rd_))
             return &this->desc_state_.wait_read_op;
@@ -425,8 +439,6 @@ private:
         fn(conn_);
         fn(rd_);
         fn(wr_);
-        fn(recv_rd_);
-        fn(send_wr_);
         fn(wait_rd_);
         fn(wait_wr_);
         fn(wait_er_);
@@ -438,22 +450,16 @@ private:
         fn(conn_, this->desc_state_.connect_op);
         fn(rd_, this->desc_state_.read_op);
         fn(wr_, this->desc_state_.write_op);
-        fn(recv_rd_, this->desc_state_.read_op);
-        fn(send_wr_, this->desc_state_.write_op);
         fn(wait_rd_, this->desc_state_.wait_read_op);
         fn(wait_wr_, this->desc_state_.wait_write_op);
         fn(wait_er_, this->desc_state_.wait_error_op);
     }
 };
 
-// do_send_to
-
 template<
     class Derived,
     class Service,
     class ConnOp,
-    class SendToOp,
-    class RecvFromOp,
     class SendOp,
     class RecvOp,
     class WaitOp,
@@ -465,30 +471,111 @@ reactor_datagram_socket<
     Derived,
     Service,
     ConnOp,
-    SendToOp,
-    RecvFromOp,
     SendOp,
     RecvOp,
     WaitOp,
     DescState,
     ImplBase,
     Endpoint>::
-    do_send_to(
+    do_send_impl(
         capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
-        Endpoint const& dest,
+        Endpoint const* dest,
         int flags,
         std::stop_token const& token,
         std::error_code* ec,
         std::size_t* bytes_out)
 {
+    int const native_flags = to_native_msg_flags(flags);
+#ifdef MSG_NOSIGNAL
+    int const send_flags = native_flags | MSG_NOSIGNAL;
+#else
+    int const send_flags = native_flags;
+#endif
+
+    sockaddr_storage dest_storage{};
+    socklen_t const dest_len = dest
+        ? to_sockaddr(*dest, this->native_family(), dest_storage)
+        : socklen_t(0);
+
+    char empty_byte = 0;
+    capy::mutable_buffer single;
+    if (param.try_single(single))
+    {
+        iovec single_iov{
+            single.size() != 0 ? single.data() : &empty_byte, single.size()};
+        msghdr msg{};
+        if (dest_len > 0)
+        {
+            msg.msg_name    = &dest_storage;
+            msg.msg_namelen = dest_len;
+        }
+        msg.msg_iov    = &single_iov;
+        msg.msg_iovlen = 1;
+
+        ssize_t n;
+        do
+        {
+            n = ::sendmsg(this->fd_, &msg, send_flags);
+        }
+        while (n < 0 && errno == EINTR);
+
+        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+        {
+            int err    = (n < 0) ? errno : 0;
+            auto bytes = (n > 0) ? static_cast<std::size_t>(n) : std::size_t(0);
+
+            if (this->svc_.scheduler().try_consume_inline_budget())
+            {
+                *ec        = err ? make_err(err) : std::error_code{};
+                *bytes_out = bytes;
+                return dispatch_coro(ex, std::move(cont));
+            }
+            auto& op = wr_;
+            op.reset();
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(err, bytes);
+            this->svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        auto& op = wr_;
+        op.reset();
+        op.iovecs[0].iov_base =
+            single.size() != 0 ? single.data() : &op.empty_buf;
+        op.iovecs[0].iov_len = single.size();
+        op.iovec_count       = 1;
+        if (dest_len > 0)
+        {
+            op.dest_storage = dest_storage;
+            op.dest_len     = dest_len;
+        }
+        op.fd        = this->fd_;
+        op.msg_flags = native_flags;
+        op.cont      = std::move(cont);
+        op.ex        = ex;
+        op.ec_out    = ec;
+        op.bytes_out = bytes_out;
+        op.start(token, static_cast<Derived*>(this));
+        op.object_ref_ = detail::object_ref(this);
+
+        this->register_op(
+            op, this->desc_state_.write_op, this->desc_state_.write_ready,
+            true);
+        return std::noop_coroutine();
+    }
+
     auto& op = wr_;
     op.reset();
 
-    capy::mutable_buffer bufs[SendToOp::max_buffers];
-    op.iovec_count =
-        static_cast<int>(param.copy_to(bufs, SendToOp::max_buffers));
+    capy::mutable_buffer bufs[SendOp::max_buffers];
+    op.iovec_count = static_cast<int>(param.copy_to(bufs, SendOp::max_buffers));
 
     for (int i = 0; i < op.iovec_count; ++i)
     {
@@ -502,23 +589,22 @@ reactor_datagram_socket<
         op.iovec_count        = 1;
     }
 
-    // Set up destination address
-    op.dest_len  = to_sockaddr(dest, this->native_family(), op.dest_storage);
+    if (dest_len > 0)
+    {
+        op.dest_storage = dest_storage;
+        op.dest_len     = dest_len;
+    }
     op.fd        = this->fd_;
-    op.msg_flags = to_native_msg_flags(flags);
+    op.msg_flags = native_flags;
 
-    // Speculative sendmsg
     msghdr msg{};
-    msg.msg_name    = &op.dest_storage;
-    msg.msg_namelen = op.dest_len;
-    msg.msg_iov     = op.iovecs;
-    msg.msg_iovlen  = static_cast<std::size_t>(op.iovec_count);
-
-#ifdef MSG_NOSIGNAL
-    int send_flags = op.msg_flags | MSG_NOSIGNAL;
-#else
-    int send_flags = op.msg_flags;
-#endif
+    if (dest_len > 0)
+    {
+        msg.msg_name    = &op.dest_storage;
+        msg.msg_namelen = dest_len;
+    }
+    msg.msg_iov    = op.iovecs;
+    msg.msg_iovlen = static_cast<std::size_t>(op.iovec_count);
 
     ssize_t n;
     do
@@ -549,7 +635,6 @@ reactor_datagram_socket<
         return std::noop_coroutine();
     }
 
-    // EAGAIN — register with reactor
     op.cont      = std::move(cont);
     op.ex        = ex;
     op.ec_out    = ec;
@@ -562,14 +647,10 @@ reactor_datagram_socket<
     return std::noop_coroutine();
 }
 
-// do_recv_from
-
 template<
     class Derived,
     class Service,
     class ConnOp,
-    class SendToOp,
-    class RecvFromOp,
     class SendOp,
     class RecvOp,
     class WaitOp,
@@ -581,15 +662,13 @@ reactor_datagram_socket<
     Derived,
     Service,
     ConnOp,
-    SendToOp,
-    RecvFromOp,
     SendOp,
     RecvOp,
     WaitOp,
     DescState,
     ImplBase,
     Endpoint>::
-    do_recv_from(
+    do_recv_impl(
         capy::coro_chain&& cont,
         capy::executor_ref ex,
         buffer_param param,
@@ -599,12 +678,93 @@ reactor_datagram_socket<
         std::error_code* ec,
         std::size_t* bytes_out)
 {
+    int const native_flags = to_native_msg_flags(flags);
+
+    char empty_byte = 0;
+    capy::mutable_buffer single;
+    if (param.try_single(single))
+    {
+        bool const is_empty = (single.size() == 0);
+        iovec single_iov{
+            is_empty ? &empty_byte : single.data(),
+            is_empty ? std::size_t(1) : single.size()};
+        sockaddr_storage src_storage{};
+        msghdr msg{};
+        if (source)
+        {
+            msg.msg_name    = &src_storage;
+            msg.msg_namelen = sizeof(src_storage);
+        }
+        msg.msg_iov    = &single_iov;
+        msg.msg_iovlen = 1;
+
+        ssize_t n;
+        do
+        {
+            n = ::recvmsg(this->fd_, &msg, native_flags);
+        }
+        while (n < 0 && errno == EINTR);
+
+        if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+        {
+            int err    = (n < 0) ? errno : 0;
+            auto bytes = (n > 0 && !is_empty) ? static_cast<std::size_t>(n)
+                                              : std::size_t(0);
+
+            if (this->svc_.scheduler().try_consume_inline_budget())
+            {
+                *ec        = err ? make_err(err) : std::error_code{};
+                *bytes_out = bytes;
+                if (source && !err && n >= 0)
+                    *source = from_sockaddr_as(
+                        src_storage, msg.msg_namelen, Endpoint{});
+                return dispatch_coro(ex, std::move(cont));
+            }
+            auto& op = rd_;
+            op.reset();
+            op.source_out = source;
+            if (source && n >= 0)
+            {
+                op.source_storage = src_storage;
+                op.source_addrlen = msg.msg_namelen;
+            }
+            op.cont      = std::move(cont);
+            op.ex        = ex;
+            op.ec_out    = ec;
+            op.bytes_out = bytes_out;
+            op.start(token, static_cast<Derived*>(this));
+            op.object_ref_ = detail::object_ref(this);
+            op.complete(err, bytes);
+            this->svc_.post(&op);
+            return std::noop_coroutine();
+        }
+
+        auto& op = rd_;
+        op.reset();
+        op.empty_buffer       = is_empty;
+        op.iovecs[0].iov_base = is_empty ? &op.empty_buf : single.data();
+        op.iovecs[0].iov_len  = is_empty ? std::size_t(1) : single.size();
+        op.iovec_count        = 1;
+        op.fd                 = this->fd_;
+        op.source_out         = source;
+        op.msg_flags          = native_flags;
+        op.cont               = std::move(cont);
+        op.ex                 = ex;
+        op.ec_out             = ec;
+        op.bytes_out          = bytes_out;
+        op.start(token, static_cast<Derived*>(this));
+        op.object_ref_ = detail::object_ref(this);
+
+        this->register_op(
+            op, this->desc_state_.read_op, this->desc_state_.read_ready);
+        return std::noop_coroutine();
+    }
+
     auto& op = rd_;
     op.reset();
 
-    capy::mutable_buffer bufs[RecvFromOp::max_buffers];
-    op.iovec_count =
-        static_cast<int>(param.copy_to(bufs, RecvFromOp::max_buffers));
+    capy::mutable_buffer bufs[RecvOp::max_buffers];
+    op.iovec_count = static_cast<int>(param.copy_to(bufs, RecvOp::max_buffers));
 
     for (int i = 0; i < op.iovec_count; ++i)
     {
@@ -621,19 +781,21 @@ reactor_datagram_socket<
 
     op.fd         = this->fd_;
     op.source_out = source;
-    op.msg_flags  = to_native_msg_flags(flags);
+    op.msg_flags  = native_flags;
 
-    // Speculative recvmsg
     msghdr msg{};
-    msg.msg_name    = &op.source_storage;
-    msg.msg_namelen = sizeof(op.source_storage);
-    msg.msg_iov     = op.iovecs;
-    msg.msg_iovlen  = static_cast<std::size_t>(op.iovec_count);
+    if (source)
+    {
+        msg.msg_name    = &op.source_storage;
+        msg.msg_namelen = sizeof(op.source_storage);
+    }
+    msg.msg_iov    = op.iovecs;
+    msg.msg_iovlen = static_cast<std::size_t>(op.iovec_count);
 
     ssize_t n;
     do
     {
-        n = ::recvmsg(this->fd_, &msg, op.msg_flags);
+        n = ::recvmsg(this->fd_, &msg, native_flags);
     }
     while (n < 0 && errno == EINTR);
 
@@ -643,7 +805,7 @@ reactor_datagram_socket<
         auto bytes = (n > 0 && !op.empty_buffer)
             ? static_cast<std::size_t>(n)
             : std::size_t(0);
-        if (n >= 0)
+        if (source && n >= 0)
             op.source_addrlen = msg.msg_namelen;
 
         if (this->svc_.scheduler().try_consume_inline_budget())
@@ -666,7 +828,6 @@ reactor_datagram_socket<
         return std::noop_coroutine();
     }
 
-    // EAGAIN — register with reactor
     op.cont      = std::move(cont);
     op.ex        = ex;
     op.ec_out    = ec;
@@ -679,14 +840,10 @@ reactor_datagram_socket<
     return std::noop_coroutine();
 }
 
-// do_connect
-
 template<
     class Derived,
     class Service,
     class ConnOp,
-    class SendToOp,
-    class RecvFromOp,
     class SendOp,
     class RecvOp,
     class WaitOp,
@@ -698,8 +855,6 @@ reactor_datagram_socket<
     Derived,
     Service,
     ConnOp,
-    SendToOp,
-    RecvFromOp,
     SendOp,
     RecvOp,
     WaitOp,
@@ -721,16 +876,7 @@ reactor_datagram_socket<
         ::connect(this->fd_, reinterpret_cast<sockaddr*>(&storage), addrlen);
 
     if (result == 0)
-    {
-        sockaddr_storage local_storage{};
-        socklen_t local_len = sizeof(local_storage);
-        if (::getsockname(
-                this->fd_, reinterpret_cast<sockaddr*>(&local_storage),
-                &local_len) == 0)
-            this->local_endpoint_ =
-                from_sockaddr_as(local_storage, local_len, Endpoint{});
-        remote_endpoint_ = ep;
-    }
+        set_endpoints_lazy_local(this->local_endpoint_, ep);
 
     // A datagram connect cannot block — it only records the peer
     // address — so the result is handled synchronously; the deferred
@@ -738,7 +884,7 @@ reactor_datagram_socket<
     int err = (result < 0) ? errno : 0;
     if (this->svc_.scheduler().try_consume_inline_budget())
     {
-        *ec       = err ? make_err(err) : std::error_code{};
+        *ec = err ? make_err(err) : std::error_code{};
         return dispatch_coro(ex, std::move(cont));
     }
     op.reset();
@@ -754,14 +900,10 @@ reactor_datagram_socket<
     return std::noop_coroutine();
 }
 
-// do_send (connected mode)
-
 template<
     class Derived,
     class Service,
     class ConnOp,
-    class SendToOp,
-    class RecvFromOp,
     class SendOp,
     class RecvOp,
     class WaitOp,
@@ -773,225 +915,6 @@ reactor_datagram_socket<
     Derived,
     Service,
     ConnOp,
-    SendToOp,
-    RecvFromOp,
-    SendOp,
-    RecvOp,
-    WaitOp,
-    DescState,
-    ImplBase,
-    Endpoint>::
-    do_send(
-        capy::coro_chain&& cont,
-        capy::executor_ref ex,
-        buffer_param param,
-        int flags,
-        std::stop_token const& token,
-        std::error_code* ec,
-        std::size_t* bytes_out)
-{
-    auto& op = send_wr_;
-    op.reset();
-
-    capy::mutable_buffer bufs[SendOp::max_buffers];
-    op.iovec_count = static_cast<int>(param.copy_to(bufs, SendOp::max_buffers));
-
-    for (int i = 0; i < op.iovec_count; ++i)
-    {
-        op.iovecs[i].iov_base = bufs[i].data();
-        op.iovecs[i].iov_len  = bufs[i].size();
-    }
-    if (op.iovec_count == 0)
-    {
-        op.iovecs[0].iov_base = &op.empty_buf;
-        op.iovecs[0].iov_len  = 0;
-        op.iovec_count        = 1;
-    }
-
-    op.fd        = this->fd_;
-    op.msg_flags = to_native_msg_flags(flags);
-
-    // Speculative sendmsg with no destination (connected mode)
-    msghdr msg{};
-    msg.msg_iov    = op.iovecs;
-    msg.msg_iovlen = static_cast<std::size_t>(op.iovec_count);
-
-#ifdef MSG_NOSIGNAL
-    int send_flags = op.msg_flags | MSG_NOSIGNAL;
-#else
-    int send_flags = op.msg_flags;
-#endif
-
-    ssize_t n;
-    do
-    {
-        n = ::sendmsg(this->fd_, &msg, send_flags);
-    }
-    while (n < 0 && errno == EINTR);
-
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
-    {
-        int err    = (n < 0) ? errno : 0;
-        auto bytes = (n > 0) ? static_cast<std::size_t>(n) : std::size_t(0);
-
-        if (this->svc_.scheduler().try_consume_inline_budget())
-        {
-            *ec        = err ? make_err(err) : std::error_code{};
-            *bytes_out = bytes;
-            return dispatch_coro(ex, std::move(cont));
-        }
-        op.cont      = std::move(cont);
-        op.ex        = ex;
-        op.ec_out    = ec;
-        op.bytes_out = bytes_out;
-        op.start(token, static_cast<Derived*>(this));
-        op.object_ref_ = detail::object_ref(this);
-        op.complete(err, bytes);
-        this->svc_.post(&op);
-        return std::noop_coroutine();
-    }
-
-    // EAGAIN — register with reactor
-    op.cont      = std::move(cont);
-    op.ex        = ex;
-    op.ec_out    = ec;
-    op.bytes_out = bytes_out;
-    op.start(token, static_cast<Derived*>(this));
-    op.object_ref_ = detail::object_ref(this);
-
-    this->register_op(
-        op, this->desc_state_.write_op, this->desc_state_.write_ready, true);
-    return std::noop_coroutine();
-}
-
-// do_recv (connected mode)
-
-template<
-    class Derived,
-    class Service,
-    class ConnOp,
-    class SendToOp,
-    class RecvFromOp,
-    class SendOp,
-    class RecvOp,
-    class WaitOp,
-    class DescState,
-    class ImplBase,
-    class Endpoint>
-std::coroutine_handle<>
-reactor_datagram_socket<
-    Derived,
-    Service,
-    ConnOp,
-    SendToOp,
-    RecvFromOp,
-    SendOp,
-    RecvOp,
-    WaitOp,
-    DescState,
-    ImplBase,
-    Endpoint>::
-    do_recv(
-        capy::coro_chain&& cont,
-        capy::executor_ref ex,
-        buffer_param param,
-        int flags,
-        std::stop_token const& token,
-        std::error_code* ec,
-        std::size_t* bytes_out)
-{
-    auto& op = recv_rd_;
-    op.reset();
-
-    capy::mutable_buffer bufs[RecvOp::max_buffers];
-    op.iovec_count = static_cast<int>(param.copy_to(bufs, RecvOp::max_buffers));
-
-    for (int i = 0; i < op.iovec_count; ++i)
-    {
-        op.iovecs[i].iov_base = bufs[i].data();
-        op.iovecs[i].iov_len  = bufs[i].size();
-    }
-    if (op.iovec_count == 0)
-    {
-        op.empty_buffer       = true;
-        op.iovecs[0].iov_base = &op.empty_buf;
-        op.iovecs[0].iov_len  = 1;
-        op.iovec_count        = 1;
-    }
-
-    op.fd        = this->fd_;
-    op.msg_flags = to_native_msg_flags(flags);
-
-    // Speculative recvmsg with no source (connected mode)
-    msghdr msg{};
-    msg.msg_iov    = op.iovecs;
-    msg.msg_iovlen = static_cast<std::size_t>(op.iovec_count);
-
-    ssize_t n;
-    do
-    {
-        n = ::recvmsg(this->fd_, &msg, op.msg_flags);
-    }
-    while (n < 0 && errno == EINTR);
-
-    if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
-    {
-        int err    = (n < 0) ? errno : 0;
-        auto bytes = (n > 0 && !op.empty_buffer)
-            ? static_cast<std::size_t>(n)
-            : std::size_t(0);
-
-        if (this->svc_.scheduler().try_consume_inline_budget())
-        {
-            *ec        = err ? make_err(err) : std::error_code{};
-            *bytes_out = bytes;
-            return dispatch_coro(ex, std::move(cont));
-        }
-        op.cont      = std::move(cont);
-        op.ex        = ex;
-        op.ec_out    = ec;
-        op.bytes_out = bytes_out;
-        op.start(token, static_cast<Derived*>(this));
-        op.object_ref_ = detail::object_ref(this);
-        op.complete(err, bytes);
-        this->svc_.post(&op);
-        return std::noop_coroutine();
-    }
-
-    // EAGAIN — register with reactor
-    op.cont      = std::move(cont);
-    op.ex        = ex;
-    op.ec_out    = ec;
-    op.bytes_out = bytes_out;
-    op.start(token, static_cast<Derived*>(this));
-    op.object_ref_ = detail::object_ref(this);
-
-    this->register_op(
-        op, this->desc_state_.read_op, this->desc_state_.read_ready);
-    return std::noop_coroutine();
-}
-
-// do_wait
-
-template<
-    class Derived,
-    class Service,
-    class ConnOp,
-    class SendToOp,
-    class RecvFromOp,
-    class SendOp,
-    class RecvOp,
-    class WaitOp,
-    class DescState,
-    class ImplBase,
-    class Endpoint>
-std::coroutine_handle<>
-reactor_datagram_socket<
-    Derived,
-    Service,
-    ConnOp,
-    SendToOp,
-    RecvFromOp,
     SendOp,
     RecvOp,
     WaitOp,
@@ -1030,16 +953,12 @@ reactor_datagram_socket<
 
     auto& op = *op_ptr;
 
-    // Speculative probe, mirroring the speculative read: an
-    // edge-triggered reactor cannot report a condition that already
-    // holds, so a wait initiated on an already-ready socket would
-    // otherwise park forever.
     int perr = 0;
     if (WaitOp::probe(this->fd_, event, perr))
     {
         if (this->svc_.scheduler().try_consume_inline_budget())
         {
-            *ec       = perr ? make_err(perr) : std::error_code{};
+            *ec = perr ? make_err(perr) : std::error_code{};
             return dispatch_coro(ex, std::move(cont));
         }
         op.reset();
@@ -1064,11 +983,6 @@ reactor_datagram_socket<
     op.start(token, static_cast<Derived*>(this));
     op.object_ref_ = detail::object_ref(this);
 
-    // Force register_op's ready path so the wait op re-probes under
-    // the descriptor mutex before parking. An edge consumed between
-    // the speculative probe above and the park (a concurrent short
-    // read, or an error event dispatched to an empty slot) would
-    // otherwise leave the wait parked on a ready socket.
     bool force_probe = true;
     this->register_op(
         op, *desc_slot_ptr, force_probe, event == reactor_event_write);

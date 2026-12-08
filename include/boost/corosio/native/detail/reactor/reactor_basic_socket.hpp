@@ -65,18 +65,7 @@ class reactor_basic_socket
     template<class, class, class, class, class, class, class, class, class>
     friend class reactor_stream_socket;
 
-    template<
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class>
+    template<class, class, class, class, class, class, class, class, class>
     friend class reactor_datagram_socket;
 
     using core_type = reactor_io_core<Derived, Service, DescState>;
@@ -136,14 +125,13 @@ public:
     */
     void do_close_socket() noexcept
     {
+        if (fd_ < 0)
+            return;
         this->abandon_all();
-        if (fd_ >= 0)
-        {
-            ::close(fd_);
-            fd_ = -1;
-        }
-        family_         = AF_UNSPEC;
-        local_endpoint_ = Endpoint{};
+        ::close(fd_);
+        fd_     = -1;
+        family_ = AF_UNSPEC;
+        this->reset_local_endpoint();
     }
 
     /** Release the socket without closing the fd.
@@ -157,7 +145,7 @@ public:
         native_handle_type released = fd_;
         fd_                         = -1;
         family_                     = AF_UNSPEC;
-        local_endpoint_             = Endpoint{};
+        this->reset_local_endpoint();
         return released;
     }
 
@@ -177,9 +165,9 @@ public:
     */
     void reuse() noexcept
     {
-        fd_             = -1;
-        family_         = AF_UNSPEC;
-        local_endpoint_ = Endpoint{};
+        fd_     = -1;
+        family_ = AF_UNSPEC;
+        this->reset_local_endpoint();
         this->reset_desc_state();
     }
 

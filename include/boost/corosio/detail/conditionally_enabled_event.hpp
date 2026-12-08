@@ -45,13 +45,13 @@ public:
         enabled_ = v;
     }
 
-    void notify_one()
+    void notify_one() noexcept
     {
         if (enabled_)
             cond_.notify_one();
     }
 
-    void notify_all()
+    void notify_all() noexcept
     {
         if (enabled_)
             cond_.notify_all();
@@ -59,8 +59,20 @@ public:
 
     void wait(conditionally_enabled_mutex::scoped_lock& lock)
     {
-        if (enabled_)
-            cond_.wait(lock.underlying());
+        if (enabled_ && lock.locked_)
+        {
+            std::unique_lock<std::mutex> ul(
+                lock.mutex_.mutex_, std::adopt_lock);
+            struct release_guard
+            {
+                std::unique_lock<std::mutex>& ul;
+                ~release_guard() noexcept
+                {
+                    ul.release();
+                }
+            } guard{ul};
+            cond_.wait(ul);
+        }
     }
 
     template<class Rep, class Period>
@@ -68,8 +80,20 @@ public:
         conditionally_enabled_mutex::scoped_lock& lock,
         std::chrono::duration<Rep, Period> const& d)
     {
-        if (enabled_)
-            cond_.wait_for(lock.underlying(), d);
+        if (enabled_ && lock.locked_)
+        {
+            std::unique_lock<std::mutex> ul(
+                lock.mutex_.mutex_, std::adopt_lock);
+            struct release_guard
+            {
+                std::unique_lock<std::mutex>& ul;
+                ~release_guard() noexcept
+                {
+                    ul.release();
+                }
+            } guard{ul};
+            cond_.wait_for(ul, d);
+        }
     }
 };
 

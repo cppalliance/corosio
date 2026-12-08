@@ -25,6 +25,7 @@
 #include <boost/corosio/detail/except.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
+#include <boost/corosio/detail/thread_local_ptr.hpp>
 #include <boost/corosio/detail/timer_service.hpp>
 #include <boost/corosio/native/detail/uring/uring_op.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
@@ -108,7 +109,6 @@ public:
 // Forward-declared so the out-of-line inline definitions below the class
 // can reference the frame stack without a circular dependency.
 struct uring_scheduler_frame;
-extern thread_local uring_scheduler_frame* tl_running_scheduler_frame_;
 
 /** io_uring scheduler — proactor model on Linux 6.x+.
 
@@ -150,20 +150,31 @@ public:
     void work_started() noexcept override;
     void work_finished() noexcept override;
 
+    /** Increment outstanding work for a newly submitted I/O operation.
+
+        In single-threaded mode on the scheduler thread, batches the
+        increment into `private_outstanding_work` so `work_cleanup`
+        cancels it against the running handler's own work unit without
+        atomic operations.
+    */
+    void work_started_for_io() noexcept;
+
+    /** Queue an already-counted completion op.
+
+        On a thread running this scheduler, appends to `private_queue`
+        without acquiring `dispatch_mutex_`; otherwise locks
+        `dispatch_mutex_` and pushes to `completed_ops_`.
+    */
+    void post_deferred(scheduler_op* op) const noexcept;
+
     /// Watch the read end of the POSIX signal self-pipe (see scheduler.hpp).
     /// Submits a multishot POLL on @p read_fd; on readiness the drain+deliver
     /// runs in dispatch context via signal_drain_op_.
     [[nodiscard]] std::error_code register_signal_reader(int read_fd) override;
 
-    /** Return the underlying liburing ring.
-
-        Triggers lazy ring initialisation on first call. Used by
-        socket op submission helpers (e.g. `uring_submit_op`) and
-        any other code path that needs a live ring pointer.
-    */
+    /// Return the underlying liburing ring.
     struct ::io_uring* ring() noexcept
     {
-        lazy_init_ring();
         return &ring_;
     }
 
@@ -366,7 +377,6 @@ public:
     template<class Cancel>
     void cancel_ops(Cancel&& cancel) noexcept
     {
-        lazy_init_ring();
         {
             lock_type lock(ring_mutex_);
             cancel();
@@ -442,13 +452,22 @@ public:
     void configure_threading(threading_config cfg) noexcept override
     {
         scheduler_locking_disabled_ = !cfg.scheduler_locking;
-        // reactor_io_locking off also drives the eventfd wake elision (see
-        // interrupt_reactor). one_thread is unused: the leader-follower wake
-        // model is not gated on it.
-        reactor_io_locking_ = cfg.reactor_io_locking;
+        reactor_io_locking_         = cfg.reactor_io_locking;
+        one_thread_                 = cfg.one_thread;
         dispatch_mutex_.set_enabled(cfg.scheduler_locking);
         ring_mutex_.set_enabled(cfg.reactor_io_locking);
         cond_.set_enabled(cfg.scheduler_locking);
+    }
+
+    /// Configure the per-handler inline speculative completion budget.
+    void configure_inline_budget(unsigned max) noexcept
+    {
+        inline_budget_max_ = static_cast<int>(max);
+    }
+
+    int inline_budget_max() const noexcept
+    {
+        return inline_budget_max_;
     }
 
     /** Configure SQPOLL parameters.
@@ -483,53 +502,66 @@ private:
     void destroy_queued(lock_type& lock) noexcept;
 
     // ring_ + wakeup_eventfd_ are mutable so lazy_init_ring() (called
-    // from const contexts like post()) can populate them on first use.
+    // from const init_ring()) can populate them.
     mutable struct ::io_uring ring_{};
-    mutable int wakeup_eventfd_ = -1;
-
-    // dispatch_mutex_ protects completed_ops_, cond_, task_running_.
-    // ring_mutex_ protects every userspace touch of ring_ (SQ tail,
-    // CQ head): get_sqe / submit / submit_and_wait_timeout /
-    // for_each_cqe / cq_advance.
-    //
-    // process_completions runs under ring_mutex_ and briefly takes
-    // dispatch_mutex_ to splice into completed_ops_. The locks are
-    // never held simultaneously for the full duration of any other
-    // path's critical section, so no deadlock.
-    mutable mutex_type dispatch_mutex_{true};
-    mutable mutex_type ring_mutex_{true};
-    mutable event_type cond_{true};
-    mutable capy::work_queue completed_ops_;
-    // outstanding_work_ and uring_inflight_ are both atomic
-    // counters updated at high frequency on different paths:
-    //   - outstanding_work_ : every work_started / work_finished call,
-    //                         including timers, posts, and SQE submits.
-    //   - uring_inflight_ : only SQE submit + non-F_MORE CQE consume.
-    // Under multi-thread workloads the threads tend to update these
-    // from different code paths; placing them on the same cache line
-    // would cause false sharing and unnecessary cache-line ping-pong.
-    // Hold each on its own line.
-    alignas(64) mutable std::atomic<std::int64_t> outstanding_work_{0};
-    // Count of io_uring SQEs in flight whose completion must be reaped.
-    // Excludes the wakeup-eventfd poll (registered in lazy_init_ring), and
-    // is updated by uring_submit_op and by process_completions on
-    // each non-F_MORE, non-eventfd CQE. shutdown() waits for it to drain.
-    alignas(64) mutable std::atomic<std::int64_t> uring_inflight_{0};
-    std::atomic<bool> stopped_{false};
-    bool shutting_down_ = false; // guarded by ring_mutex_
-    // True while a thread holds task_op_ and runs a ring pass.
-    // Protected by dispatch_mutex_.
-    mutable bool task_running_       = false;
+    mutable int wakeup_eventfd_      = -1;
     bool scheduler_locking_disabled_ = false;
     bool reactor_io_locking_         = true;
+    bool one_thread_                 = false;
     bool enable_sqpoll_              = false;
     unsigned sq_thread_idle_ms_      = 0;
     int sq_thread_cpu_               = -1;
+    int inline_budget_max_           = 16;
+    int cancel_sentinel_             = 0;
+    int signal_pipe_read_fd_         = -1;
+    int signal_pipe_sentinel_        = 0;
 
-    int cancel_sentinel_ = 0;
+    // ring_inited_ goes true once the ring exists. The init is deferred
+    // from the constructor so configure_threading() and configure_sqpoll()
+    // can take effect before io_uring_queue_init_params chooses flags.
+    mutable std::once_flag ring_init_once_;
+    mutable std::atomic<bool> ring_inited_{false};
 
-    std::vector<uring_op*> deferred_cancels_; // guarded by ring_mutex_
+    // ring_mutex_ protects every userspace touch of ring_ (SQ tail,
+    // CQ head): get_sqe / submit / wait_cqe_timeout /
+    // for_each_cqe / cq_advance.
+    //
+    // process_completions runs under ring_mutex_ and briefly takes
+    // dispatch_mutex_ to splice into completed_ops_.
+    alignas(64) mutable mutex_type ring_mutex_{true};
+    bool shutting_down_ = false; // guarded by ring_mutex_
+    // Guarded by ring_mutex_. True while run_task() is in Phase 2
+    // (io_uring_wait_cqe_timeout without ring_mutex_), preventing
+    // follower submit_sqes_op from advancing ring_.cq.khead concurrently.
+    bool waiting_cqe_ = false;
+    /// True between the first submitter of a batch posting `submit_op_`
+    /// and the dispatched op clearing the flag inside its handler.
+    /// Written only while holding `ring_mutex_`.
+    mutable std::atomic<bool> submit_op_posted_{false};
     std::atomic<bool> has_deferred_cancels_{false};
+    std::vector<uring_op*> deferred_cancels_; // guarded by ring_mutex_
+
+    // dispatch_mutex_ protects completed_ops_, cond_, idle_waiters_,
+    // task_running_, and task_interrupted_.
+    alignas(64) mutable mutex_type dispatch_mutex_{true};
+    mutable event_type cond_{true};
+    mutable capy::work_queue completed_ops_;
+    mutable std::size_t idle_waiters_ = 0;
+    // True while a thread holds task_op_ and runs a ring pass.
+    // Protected by dispatch_mutex_.
+    mutable bool task_running_     = false;
+    mutable bool task_interrupted_ = false;
+
+    // Hold hot atomic counters on distinct cache lines to prevent
+    // false sharing across threads updating different counters.
+    alignas(64) mutable std::atomic<std::int64_t> outstanding_work_{0};
+
+    // Count of io_uring SQEs in flight whose completion must be reaped.
+    // Excludes the wakeup-eventfd and signal-pipe polls.
+    alignas(64) mutable std::atomic<std::int64_t> uring_inflight_{0};
+    mutable std::atomic<int> runners_{0};
+    mutable std::atomic<bool> blocking_wait_{false};
+    std::atomic<bool> stopped_{false};
 
     /// io_uring_submit, retried while a signal or a full completion
     /// queue delays it. @pre ring_mutex_ is held.
@@ -559,15 +591,6 @@ private:
     /// completing its operation as cancelled. @pre ring_mutex_ is held.
     void neutralize_pending_locked(int fd) noexcept;
 
-    // Signal self-pipe integration. The read end is watched via a multishot
-    // POLL SQE tagged with &signal_pipe_sentinel_ (distinct from nullptr =
-    // wakeup eventfd and &cancel_sentinel_). On its CQE we re-arm the poll if
-    // needed and enqueue signal_drain_op_ so the drain+deliver runs in
-    // dispatch context — never under ring_mutex_ — keeping deliver_signal's
-    // mutex locking off the ring critical section.
-    int signal_pipe_read_fd_  = -1;
-    int signal_pipe_sentinel_ = 0;
-
     /// Dispatch-context op that drains the signal self-pipe and delivers each
     /// pending signal. Enqueued (once at a time, guarded by queued_) from
     /// process_completions when the poll CQE fires. Scheduler-owned; destroy()
@@ -591,7 +614,6 @@ private:
     /// Flushes the SQ ring and drains CQEs in one mutex-held pass.
     /// One instance covers a whole batch; subsequent SQEs in the same
     /// batch skip the post, amortising syscall cost across the batch.
-    /// Mirrors Asio's `submit_sqes_op` (`io_uring_service.ipp:730-742`).
     struct submit_sqes_op final : scheduler_op
     {
         uring_scheduler* sched_ = nullptr;
@@ -612,13 +634,6 @@ private:
             std::uint32_t /*error*/) noexcept;
     };
 
-    /// True between the first submitter of a batch posting `submit_op_`
-    /// and the dispatched op clearing the flag inside its handler.
-    /// Written only while holding `ring_mutex_`.
-    mutable std::atomic<bool> submit_op_posted_{false};
-
-    mutable std::atomic<int> runners_{0};
-
     /// Single embedded `submit_sqes_op` instance, owned by the scheduler.
     mutable submit_sqes_op submit_op_;
 
@@ -637,17 +652,19 @@ private:
     // per handler.
     mutable task_op task_op_;
 
-    // ring_inited_ goes true once the ring exists. The init is deferred
-    // from the constructor so configure_threading() and configure_sqpoll()
-    // can take effect before io_uring_queue_init_params chooses flags.
-    mutable std::once_flag ring_init_once_;
-    mutable std::atomic<bool> ring_inited_{false};
-    // Guarded by ring_mutex_. True while run_task() is in Phase 2
-    // (io_uring_wait_cqe_timeout without ring_mutex_), preventing
-    // follower submit_sqes_op from advancing ring_.cq.khead concurrently.
-    bool waiting_cqe_ = false;
+    struct work_cleanup
+    {
+        uring_scheduler* sched;
+        lock_type* lock;
+        uring_scheduler_frame& frame;
+        ~work_cleanup();
+    };
 
-    std::size_t do_one(long timeout_us);
+    void adopt_enclosing_work(uring_scheduler_frame const& frame) noexcept;
+    void flush_task_work(uring_scheduler_frame& frame) noexcept;
+
+    std::size_t
+    do_one(lock_type& lock, long timeout_us, uring_scheduler_frame& frame);
 
     /** Reap the ring once, then expire due timers.
 
@@ -704,6 +721,8 @@ inline uring_scheduler::~uring_scheduler()
 inline void
 uring_scheduler::lazy_init_ring() const
 {
+    if (ring_inited_.load(std::memory_order_acquire))
+        return;
     std::call_once(ring_init_once_, [this] { lazy_init_ring_unlocked(); });
 }
 
@@ -903,12 +922,10 @@ uring_scheduler::stop()
     // let this scheduler be destroyed.
     lock_type lock(dispatch_mutex_);
     stopped_.store(true, std::memory_order_release);
-    cond_.notify_all();
-    // Force-wake unconditionally — bypass interrupt_reactor's CAS
-    // coalescing. A dropped wake here leaves the leader blocked
-    // forever in submit_and_wait_timeout (no further CQE will
-    // arrive after stop()). With multishot poll on wakeup_eventfd_,
-    // this write reliably produces a CQE.
+    if (idle_waiters_ > 0)
+        cond_.notify_all();
+    // Force-wake unconditionally — bypass task_interrupted_ coalescing
+    // so a leader entering or blocked in wait_cqe_timeout always wakes.
     if (ring_inited_.load(std::memory_order_acquire))
     {
         std::uint64_t v         = 1;
@@ -944,8 +961,6 @@ uring_scheduler::work_finished() noexcept
 inline void
 uring_scheduler::interrupt_reactor() const noexcept
 {
-    // Skip if the ring hasn't been initialised yet — there's no leader
-    // to wake and no eventfd to write.
     if (!ring_inited_.load(std::memory_order_acquire))
         return;
 
@@ -961,14 +976,6 @@ uring_scheduler::interrupt_reactor() const noexcept
     if (!reactor_io_locking_ && running_scheduler.get() == this)
         return;
 
-    // Multi-thread: write the eventfd unconditionally. CAS-coalescing
-    // is unsafe here because the leader's Phase 2 in do_one waits
-    // indefinitely for a CQE; a dropped wake leaves the leader
-    // blocked forever when there is no other CQE-producing activity.
-    // Multishot poll on wakeup_eventfd_ delivers a CQE for every
-    // write, so multiple writes in flight produce multiple CQEs
-    // (drained together by drain_wakeup_eventfd's single read of
-    // the eventfd counter).
     std::uint64_t v = 1;
     std::ignore     = ::write(wakeup_eventfd_, &v, sizeof(v));
 }
@@ -977,7 +984,14 @@ inline void
 uring_scheduler::on_timer_service_attached(timer_service& svc)
 {
     svc.set_on_earliest_changed(timer_service::callback(this, [](void* p) {
-        static_cast<uring_scheduler*>(p)->interrupt_reactor();
+        auto* self = static_cast<uring_scheduler*>(p);
+#if BOOST_COROSIO_TSAN
+        self->interrupt_reactor();
+#else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (self->blocking_wait_.load(std::memory_order_seq_cst))
+            self->interrupt_reactor();
+#endif
     }));
 }
 
@@ -1025,7 +1039,6 @@ uring_scheduler::register_signal_reader(int read_fd)
     // here is ring_mutex_ with no outer lock held, hence no lock-order
     // inversion with the reactor drain path.
     signal_pipe_read_fd_ = read_fd;
-    lazy_init_ring();
 
     lock_type lock(ring_mutex_);
     // EAGAIN, not ENOBUFS: an exhausted submission queue reports the
@@ -1037,6 +1050,90 @@ uring_scheduler::register_signal_reader(int read_fd)
     if (rc < 0)
         return make_err(-rc);
     return {};
+}
+
+struct uring_scheduler_frame
+{
+    uring_scheduler const* sched;
+    uring_scheduler_frame* prev;
+    capy::work_queue private_queue;
+    std::int64_t private_outstanding_work;
+    int inline_budget;
+    int inline_budget_max;
+
+    uring_scheduler_frame(
+        uring_scheduler const* s,
+        uring_scheduler_frame* p,
+        int max_budget) noexcept
+        : sched(s)
+        , prev(p)
+        , private_outstanding_work(0)
+        , inline_budget(0)
+        , inline_budget_max(max_budget)
+    {
+    }
+};
+
+inline thread_local_ptr<uring_scheduler_frame> tl_running_scheduler_frame_;
+
+inline uring_scheduler_frame*
+uring_find_frame(uring_scheduler const* self) noexcept
+{
+    for (auto* f = tl_running_scheduler_frame_.get(); f != nullptr; f = f->prev)
+    {
+        if (f->sched == self)
+            return f;
+    }
+    return nullptr;
+}
+
+struct uring_run_guard
+{
+    uring_scheduler_frame frame_;
+    running_scheduler_guard running_;
+
+    explicit uring_run_guard(uring_scheduler const* self) noexcept
+        : frame_(
+              self,
+              tl_running_scheduler_frame_.get(),
+              self->inline_budget_max())
+        , running_(self)
+    {
+        tl_running_scheduler_frame_.set(&frame_);
+        self->runner_entered();
+    }
+
+    ~uring_run_guard() noexcept
+    {
+        frame_.sched->runner_exited();
+        tl_running_scheduler_frame_.set(frame_.prev);
+    }
+};
+
+inline void
+uring_scheduler::work_started_for_io() noexcept
+{
+    if (one_thread_)
+    {
+        if (auto* f = uring_find_frame(this))
+        {
+            ++f->private_outstanding_work;
+            return;
+        }
+    }
+    work_started();
+}
+
+inline void
+uring_scheduler::post_deferred(scheduler_op* op) const noexcept
+{
+    if (auto* f = uring_find_frame(this))
+    {
+        f->private_queue.push(op);
+        return;
+    }
+    lock_type lock(dispatch_mutex_);
+    push_completed_locked(op);
 }
 
 inline void
@@ -1066,7 +1163,12 @@ uring_scheduler::post(std::coroutine_handle<> h) const
     };
 
     auto* op = new post_handler(h);
-    lazy_init_ring();
+    if (auto* f = uring_find_frame(this))
+    {
+        ++f->private_outstanding_work;
+        f->private_queue.push(op);
+        return;
+    }
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
     {
         lock_type lock(dispatch_mutex_);
@@ -1078,7 +1180,12 @@ uring_scheduler::post(std::coroutine_handle<> h) const
 inline void
 uring_scheduler::post(scheduler_op* op) const
 {
-    lazy_init_ring();
+    if (auto* f = uring_find_frame(this))
+    {
+        ++f->private_outstanding_work;
+        f->private_queue.push(op);
+        return;
+    }
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
     {
         lock_type lock(dispatch_mutex_);
@@ -1090,7 +1197,12 @@ uring_scheduler::post(scheduler_op* op) const
 inline void
 uring_scheduler::post(capy::work_item&& w) const
 {
-    lazy_init_ring();
+    if (auto* f = uring_find_frame(this))
+    {
+        ++f->private_outstanding_work;
+        f->private_queue.push(std::move(w));
+        return;
+    }
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
     {
         lock_type lock(dispatch_mutex_);
@@ -1102,100 +1214,107 @@ uring_scheduler::post(capy::work_item&& w) const
 inline void
 uring_scheduler::wake_one_locked() const noexcept
 {
-    if (!task_running_)
+    if (idle_waiters_ > 0)
+    {
         cond_.notify_one();
-    else
+    }
+    else if (task_running_ && !task_interrupted_)
+    {
+        task_interrupted_ = true;
         interrupt_reactor();
+    }
 }
-
-// Thread-local stack of frames for io_uring schedulers being run on the
-// current thread. Holds the running-scheduler pointer (for
-// running_in_this_thread reporting) and the inline completion budget
-// used by the speculative non-blocking I/O path (plan 5j). Nesting
-// stacks frames via prev_ so each scheduler gets its own budget.
-struct uring_scheduler_frame
-{
-    uring_scheduler const* sched;
-    uring_scheduler_frame* prev;
-    int inline_budget;
-    int inline_budget_max;
-};
-
-inline thread_local uring_scheduler_frame* tl_running_scheduler_frame_ =
-    nullptr;
-
-// Default inline budget. Matches reactor's initial budget (2). Adaptive
-// ramp-up to a max is intentionally NOT implemented yet — keep it simple
-// for plan 5j and revisit if benches show fairness issues.
-inline constexpr int uring_inline_budget_initial = 2;
-inline constexpr int uring_inline_budget_max     = 16;
-
-/// RAII guard: pushes a frame onto the thread's running-scheduler stack
-/// on construction, restores the previous on destruction. Used by
-/// run/run_one/wait_one/poll/poll_one to mark the running thread and
-/// hold a fresh inline budget for speculative completions.
-struct uring_run_guard
-{
-    uring_scheduler_frame frame_;
-    running_scheduler_guard running_;
-
-    explicit uring_run_guard(uring_scheduler const* self) noexcept
-        : frame_{
-              self, tl_running_scheduler_frame_, uring_inline_budget_initial,
-              uring_inline_budget_max}
-        , running_(self)
-    {
-        tl_running_scheduler_frame_ = &frame_;
-        self->runner_entered();
-    }
-
-    ~uring_run_guard() noexcept
-    {
-        frame_.sched->runner_exited();
-        tl_running_scheduler_frame_ = frame_.prev;
-    }
-};
 
 inline bool
 uring_scheduler::running_in_this_thread() const noexcept
 {
-    for (auto* f = tl_running_scheduler_frame_; f != nullptr; f = f->prev)
-    {
-        if (f->sched == this)
-            return true;
-    }
-    return false;
+    return uring_find_frame(this) != nullptr;
 }
 
 inline void
 uring_scheduler::reset_inline_budget() const noexcept
 {
-    for (auto* f = tl_running_scheduler_frame_; f != nullptr; f = f->prev)
-    {
-        if (f->sched == this)
-        {
-            f->inline_budget = f->inline_budget_max;
-            return;
-        }
-    }
+    if (auto* f = uring_find_frame(this))
+        f->inline_budget = f->inline_budget_max;
 }
 
 inline bool
 uring_scheduler::try_consume_inline_budget() const noexcept
 {
-    for (auto* f = tl_running_scheduler_frame_; f != nullptr; f = f->prev)
+    if (inline_budget_max_ == 0)
+        return false;
+    if (auto* f = uring_find_frame(this))
     {
-        if (f->sched == this)
+        if (f->inline_budget > 0)
         {
-            if (f->inline_budget > 0)
-            {
-                --f->inline_budget;
-                return true;
-            }
-            return false;
+            --f->inline_budget;
+            return true;
         }
     }
     return false;
+}
+
+inline void
+uring_scheduler::adopt_enclosing_work(
+    uring_scheduler_frame const& frame) noexcept
+{
+    for (auto* c = frame.prev; c != nullptr; c = c->prev)
+    {
+        if (c->sched != this)
+            continue;
+        if (c->private_outstanding_work > 0)
+        {
+            outstanding_work_.fetch_add(
+                c->private_outstanding_work, std::memory_order_relaxed);
+            c->private_outstanding_work = 0;
+        }
+        completed_ops_.splice(c->private_queue);
+        return;
+    }
+}
+
+inline void
+uring_scheduler::flush_task_work(uring_scheduler_frame& frame) noexcept
+{
+    if (frame.private_outstanding_work > 0)
+    {
+        outstanding_work_.fetch_add(
+            frame.private_outstanding_work, std::memory_order_relaxed);
+        frame.private_outstanding_work = 0;
+    }
+    if (!frame.private_queue.empty())
+        completed_ops_.splice(frame.private_queue);
+}
+
+inline uring_scheduler::work_cleanup::~work_cleanup()
+{
+    std::int64_t const produced = frame.private_outstanding_work;
+    if (produced == 0 && frame.private_queue.empty())
+    {
+        sched->work_finished();
+        return;
+    }
+
+    if (!frame.private_queue.empty())
+    {
+        lock->lock();
+        sched->completed_ops_.splice(frame.private_queue);
+        if (!sched->one_thread_)
+            sched->wake_one_locked();
+    }
+
+    frame.private_outstanding_work = 0;
+    if (produced > 1)
+    {
+        sched->outstanding_work_.fetch_add(
+            produced - 1, std::memory_order_relaxed);
+    }
+    else if (produced == 0)
+    {
+        if (lock->owns_lock())
+            lock->unlock();
+        sched->work_finished();
+    }
 }
 
 inline std::size_t
@@ -1209,10 +1328,14 @@ uring_scheduler::run()
     }
 
     uring_run_guard guard(this);
+    lock_type lock(dispatch_mutex_);
+    adopt_enclosing_work(guard.frame_);
     std::size_t n = 0;
     for (;;)
     {
-        std::size_t r = do_one(-1);
+        if (!lock.owns_lock())
+            lock.lock();
+        std::size_t r = do_one(lock, -1, guard.frame_);
         if (r)
         {
             if (n != (std::numeric_limits<std::size_t>::max)())
@@ -1222,8 +1345,6 @@ uring_scheduler::run()
         if (outstanding_work_.load(std::memory_order_acquire) == 0 ||
             stopped_.load(std::memory_order_acquire))
             break;
-        // do_one returned 0 but work still outstanding (e.g. timer
-        // expiry dispatched async work). Continue.
     }
     return n;
 }
@@ -1238,7 +1359,9 @@ uring_scheduler::run_one()
         return 0;
     }
     uring_run_guard guard(this);
-    return do_one(-1);
+    lock_type lock(dispatch_mutex_);
+    adopt_enclosing_work(guard.frame_);
+    return do_one(lock, -1, guard.frame_);
 }
 
 inline std::size_t
@@ -1251,7 +1374,9 @@ uring_scheduler::wait_one(long usec)
         return 0;
     }
     uring_run_guard guard(this);
-    return do_one(usec);
+    lock_type lock(dispatch_mutex_);
+    adopt_enclosing_work(guard.frame_);
+    return do_one(lock, usec, guard.frame_);
 }
 
 inline std::size_t
@@ -1264,9 +1389,15 @@ uring_scheduler::poll()
         return 0;
     }
     uring_run_guard guard(this);
+    lock_type lock(dispatch_mutex_);
+    adopt_enclosing_work(guard.frame_);
     std::size_t n = 0;
-    while (do_one(0))
+    for (;;)
     {
+        if (!lock.owns_lock())
+            lock.lock();
+        if (!do_one(lock, 0, guard.frame_))
+            break;
         if (n != (std::numeric_limits<std::size_t>::max)())
             ++n;
     }
@@ -1283,22 +1414,15 @@ uring_scheduler::poll_one()
         return 0;
     }
     uring_run_guard guard(this);
-    return do_one(0);
+    lock_type lock(dispatch_mutex_);
+    adopt_enclosing_work(guard.frame_);
+    return do_one(lock, 0, guard.frame_);
 }
 
 inline std::size_t
-uring_scheduler::do_one(long timeout_us)
+uring_scheduler::do_one(
+    lock_type& lock, long timeout_us, uring_scheduler_frame& frame)
 {
-    if (stopped_.load(std::memory_order_acquire))
-    {
-        // stop() sets the flag under the lock and still writes the
-        // eventfd; returning before it unlocks lets the caller destroy
-        // this scheduler under it.
-        lock_type lock(dispatch_mutex_);
-        return 0;
-    }
-
-    lock_type lock(dispatch_mutex_);
     for (;;)
     {
         if (stopped_.load(std::memory_order_acquire))
@@ -1320,28 +1444,33 @@ uring_scheduler::do_one(long timeout_us)
 
             // A peer takes the queued handlers while this thread is in
             // the ring.
-            if (more_handlers)
+            if (more_handlers && idle_waiters_ > 0)
                 cond_.notify_one();
-            task_running_ = true;
+            long const task_timeout_us = more_handlers ? 0 : timeout_us;
+            task_interrupted_          = task_timeout_us == 0;
+            task_running_              = true;
             lock.unlock();
 
             try
             {
                 // Queued handlers must not wait behind a kernel block.
-                run_task(more_handlers ? 0 : timeout_us);
+                run_task(task_timeout_us);
             }
             catch (...)
             {
                 // Restore state so followers don't wait for a leader
                 // that never returns.
                 lock.lock();
+                flush_task_work(frame);
                 task_running_ = false;
                 completed_ops_.push(&task_op_);
-                cond_.notify_all();
+                if (idle_waiters_ > 0)
+                    cond_.notify_all();
                 throw;
             }
 
             lock.lock();
+            flush_task_work(frame);
             task_running_     = false;
             bool const reaped = !completed_ops_.empty();
             completed_ops_.push(&task_op_);
@@ -1355,7 +1484,8 @@ uring_scheduler::do_one(long timeout_us)
             // meanwhile is woken to take the sentinel.
             if (timeout_us == 0 && !reaped)
             {
-                cond_.notify_one();
+                if (idle_waiters_ > 0)
+                    cond_.notify_one();
                 return 0;
             }
             continue;
@@ -1365,22 +1495,16 @@ uring_scheduler::do_one(long timeout_us)
         {
             // Hand off any remaining queued work to a follower so we
             // dispatch in parallel.
-            if (!completed_ops_.empty())
-                cond_.notify_one();
+            if (!one_thread_ && !completed_ops_.empty())
+                wake_one_locked();
             lock.unlock();
             {
-                struct finish_on_exit
-                {
-                    uring_scheduler* self;
-                    ~finish_on_exit()
-                    {
-                        self->work_finished();
-                    }
-                } on_exit{this};
+                work_cleanup on_exit{this, &lock, frame};
                 auto* op = static_cast<scheduler_op*>(item.release());
                 (*op)();
             }
-            lock.lock();
+            if (!lock.owns_lock())
+                lock.lock();
             continue;
         }
 
@@ -1388,20 +1512,13 @@ uring_scheduler::do_one(long timeout_us)
         {
             // Hand off any remaining queued work to a follower so we
             // dispatch in parallel.
-            if (!completed_ops_.empty())
-                cond_.notify_one();
+            if (!one_thread_ && !completed_ops_.empty())
+                wake_one_locked();
             lock.unlock();
             // Speculative follow-ups in the handler share this budget.
-            reset_inline_budget();
+            frame.inline_budget = frame.inline_budget_max;
             // A handler that throws has still consumed its work.
-            struct finish_on_exit
-            {
-                uring_scheduler* self;
-                ~finish_on_exit()
-                {
-                    self->work_finished();
-                }
-            } on_exit{this};
+            work_cleanup on_exit{this, &lock, frame};
             item.resume();
             return 1;
         }
@@ -1411,12 +1528,21 @@ uring_scheduler::do_one(long timeout_us)
 
         // LCOV_EXCL_START: follower path — entered only when another
         // thread holds the sentinel at the instant this thread finds
-        // the queue empty. That overlap is a race no deterministic
-        // test reliably forces (see the io_uring mt_scheduler
-        // regression test, which exercises MT run but does not pin
-        // this window).
+        // the queue empty.
         if (timeout_us == 0)
             return 0;
+        struct waiter_guard
+        {
+            std::size_t& count;
+            explicit waiter_guard(std::size_t& n) noexcept : count(n)
+            {
+                ++count;
+            }
+            ~waiter_guard() noexcept
+            {
+                --count;
+            }
+        } waiting{idle_waiters_};
         if (timeout_us < 0)
         {
             cond_.wait(lock);
@@ -1434,8 +1560,6 @@ uring_scheduler::do_one(long timeout_us)
 inline void
 uring_scheduler::run_task(long timeout_us)
 {
-    auto* tsvc = timers();
-
     if (timeout_us == 0)
     {
         lock_type ring_lock(ring_mutex_);
@@ -1456,6 +1580,20 @@ uring_scheduler::run_task(long timeout_us)
     }
     else
     {
+        blocking_wait_.store(true, std::memory_order_seq_cst);
+        struct clear_blocking_wait
+        {
+            std::atomic<bool>& flag;
+            ~clear_blocking_wait() noexcept
+            {
+                flag.store(false, std::memory_order_relaxed);
+            }
+        } on_block_exit{blocking_wait_};
+#if !BOOST_COROSIO_TSAN
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+
+        auto* tsvc = timers();
         __kernel_timespec ts{};
         __kernel_timespec* ts_ptr = nullptr;
         auto next_expiry =
@@ -1543,7 +1681,7 @@ uring_scheduler::run_task(long timeout_us)
                 make_err(-rc), "io_uring_wait_cqe_timeout");
     }
 
-    if (tsvc && !tsvc->empty())
+    if (auto* tsvc = timers(); tsvc && !tsvc->empty())
         tsvc->process_expired();
 }
 
@@ -1617,13 +1755,19 @@ uring_scheduler::process_completions()
             auto* iop = static_cast<uring_op*>(ud);
             // Nothing is left for a cancel to reach.
             if ((cqe->flags & IORING_CQE_F_MORE) == 0)
+            {
                 iop->sqe_set.store(false, std::memory_order_release);
-            (*iop->cqe_func)(iop, cqe->res, cqe->flags, local_ops);
-            // Decrement inflight on the terminal CQE only — multishot
-            // ops (acceptor) hold the SQE alive across F_MORE CQEs and
-            // free it only when F_MORE is cleared.
-            if ((cqe->flags & IORING_CQE_F_MORE) == 0)
                 ++inflight_dec;
+            }
+            if (!iop->cqe_func)
+            {
+                iop->res = cqe->res;
+                local_ops.push(iop);
+            }
+            else
+            {
+                (*iop->cqe_func)(iop, cqe->res, cqe->flags, local_ops);
+            }
         }
         ++consumed;
     }
@@ -1651,15 +1795,21 @@ uring_scheduler::process_completions()
         }
     }
 
-    // Caller holds ring_mutex_. Take dispatch_mutex_ briefly to
-    // splice locally-collected ops onto the global queue (lock order
-    // ring_mutex_ -> dispatch_mutex_).
+    // On a runner thread, append to private_queue so CQE callbacks that
+    // posted earlier in this loop stay ahead of local_ops in FIFO order
+    // and dispatch_mutex_ is not taken under ring_mutex_.
     if (!local_ops.empty())
     {
-        lock_type lock(dispatch_mutex_);
-        completed_ops_.splice(local_ops);
-        // Wake any follower waiting on cond_; it'll pop and dispatch.
-        cond_.notify_one();
+        if (auto* f = uring_find_frame(this))
+        {
+            f->private_queue.splice(local_ops);
+        }
+        else
+        {
+            lock_type lock(dispatch_mutex_);
+            completed_ops_.splice(local_ops);
+            wake_one_locked();
+        }
     }
 }
 
@@ -1687,7 +1837,6 @@ uring_scheduler::submit_sqes_op::do_handler(
 inline void
 uring_scheduler::submit_cancel_by_user_data(uring_op* target) noexcept
 {
-    lazy_init_ring();
     {
         lock_type lock(ring_mutex_);
         cancel_op_locked(target);
@@ -1770,7 +1919,6 @@ uring_scheduler::flush_after_cancel(int fd, Cancel&& cancel) noexcept
     // creates that state — the kernel raises SIGPIPE.
     scoped_sigpipe_block no_sigpipe;
 
-    lazy_init_ring();
     interrupt_reactor();
     lock_type lock(ring_mutex_);
     cancel();
@@ -1883,13 +2031,28 @@ uring_scheduler::neutralize_pending_locked(int fd) noexcept
         ::io_uring_prep_nop(sqe);
         ::io_uring_sqe_set_data(sqe, &cancel_sentinel_);
         op->sqe_set.store(false, std::memory_order_release);
-        (*op->cqe_func)(op, -ECANCELED, 0, local_ops);
+        if (!op->cqe_func)
+        {
+            op->res = -ECANCELED;
+            local_ops.push(op);
+        }
+        else
+        {
+            (*op->cqe_func)(op, -ECANCELED, 0, local_ops);
+        }
     }
     if (!local_ops.empty())
     {
-        lock_type lock(dispatch_mutex_);
-        completed_ops_.splice(local_ops);
-        cond_.notify_one();
+        if (auto* f = uring_find_frame(this))
+        {
+            f->private_queue.splice(local_ops);
+        }
+        else
+        {
+            lock_type lock(dispatch_mutex_);
+            completed_ops_.splice(local_ops);
+            wake_one_locked();
+        }
     }
 }
 

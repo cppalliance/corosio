@@ -92,11 +92,13 @@ class native_local_stream_socket : public local_stream_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().read_some(
-                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                std::move(cont), ex, buffers_, token, &this->ec_,
                 &this->bytes_);
         }
     };
@@ -116,11 +118,13 @@ class native_local_stream_socket : public local_stream_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().write_some(
-                std::move(cont), ex, buffers_, this->token_, &this->ec_,
+                std::move(cont), ex, buffers_, token, &this->ec_,
                 &this->bytes_);
         }
     };
@@ -137,11 +141,13 @@ class native_local_stream_socket : public local_stream_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().wait(
-                std::move(cont), ex, w_, this->token_, &this->ec_);
+                std::move(cont), ex, w_, token, &this->ec_);
         }
     };
 
@@ -159,11 +165,13 @@ class native_local_stream_socket : public local_stream_socket
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().connect(
-                std::move(cont), ex, endpoint_, this->token_, &this->ec_);
+                std::move(cont), ex, endpoint_, token, &this->ec_);
         }
     };
 

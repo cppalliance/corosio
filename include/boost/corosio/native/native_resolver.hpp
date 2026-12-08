@@ -79,12 +79,14 @@ class native_resolver : public resolver
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().resolve(
-                std::move(cont), ex, host_, service_, flags_, this->token_,
-                &this->ec_, &this->value_);
+                std::move(cont), ex, host_, service_, flags_, token, &this->ec_,
+                &this->value_);
         }
     };
 
@@ -107,12 +109,14 @@ class native_resolver : public resolver
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().resolve(
-                std::move(cont), ex, host_, {}, flags_, this->token_,
-                &this->ec_, &this->value_);
+                std::move(cont), ex, host_, {}, flags_, token, &this->ec_,
+                &this->value_);
         }
 
         [[nodiscard]] capy::results<std::vector<ip_address>>
@@ -156,11 +160,13 @@ class native_resolver : public resolver
         {
         }
 
-        std::coroutine_handle<>
-        dispatch(capy::coro_chain&& cont, capy::executor_ref ex) const
+        std::coroutine_handle<> dispatch(
+            capy::coro_chain&& cont,
+            capy::executor_ref ex,
+            std::stop_token const& token) const
         {
             return self_.get_impl().reverse_resolve(
-                std::move(cont), ex, ep_, flags_, this->token_, &this->ec_,
+                std::move(cont), ex, ep_, flags_, token, &this->ec_,
                 &this->value_);
         }
     };

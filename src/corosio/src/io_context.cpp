@@ -111,8 +111,8 @@ check_options([[maybe_unused]] io_context_options const& opts)
         throw std::invalid_argument("thread_pool_size must be at least 1");
 #endif
 #if BOOST_COROSIO_HAS_EPOLL || BOOST_COROSIO_HAS_KQUEUE || \
-    BOOST_COROSIO_HAS_SELECT
-    // The reactor narrows these to int.
+    BOOST_COROSIO_HAS_SELECT || BOOST_COROSIO_HAS_URING
+    // The scheduler narrows these to int.
     constexpr auto int_max =
         static_cast<unsigned>((std::numeric_limits<int>::max)());
 #if BOOST_COROSIO_HAS_EPOLL
@@ -123,7 +123,7 @@ check_options([[maybe_unused]] io_context_options const& opts)
         throw std::invalid_argument(
             "max_events_per_poll must be in "
             "[1, INT_MAX / sizeof(epoll_event)]");
-#else
+#elif BOOST_COROSIO_HAS_KQUEUE || BOOST_COROSIO_HAS_SELECT
     if (opts.max_events_per_poll < 1 || opts.max_events_per_poll > int_max)
         throw std::invalid_argument(
             "max_events_per_poll must be in [1, INT_MAX]");
@@ -238,6 +238,7 @@ apply_scheduler_options(
 #if BOOST_COROSIO_HAS_URING
     if (auto* uring_sched = dynamic_cast<detail::uring_scheduler*>(&sched))
     {
+        uring_sched->configure_inline_budget(opts.inline_budget_max);
         if (opts.enable_sqpoll)
             uring_sched->configure_sqpoll(
                 true, opts.sq_thread_idle_ms, opts.sq_thread_cpu);

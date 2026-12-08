@@ -9,7 +9,6 @@
 
 #include "fault.hpp"
 #include "fault_test_utils.hpp"
-#include "context.hpp"
 #include "test_suite.hpp"
 #include "test_utils.hpp"
 
@@ -221,11 +220,9 @@ struct select_faults
         }
     }
 
-    /* This backend coalesces nothing: every interrupt writes its own
-       byte to the self-pipe, so a failed write costs exactly that one
-       interrupt. The arms below are what holds that shape in place —
-       the eventfd and kqueue backends reach it by clearing a flag, and
-       a flag introduced here would have to clear one too.
+    /* A failed self-pipe write puts no byte in the pipe, so the
+       coalescing flag must disarm on error so the next interrupt
+       retries rather than coalescing into a missing byte.
     */
     void testInterruptWriteFails()
     {
@@ -254,6 +251,91 @@ struct select_faults
         capy::run_async(ioc.get_executor())(body());
         ioc.run();
         BOOST_TEST(done);
+    }
+
+    // On-loop registrations, parked ops, and timer arms skip self-pipe
+    // writes when no thread is in select(), and repeated direct interrupts
+    // coalesce into a single self-pipe write until run_task drains it.
+    void testInterruptElisionAndCoalescing()
+    {
+        io_context ioc(select);
+        std::stop_source keep;
+        capy::run_async(
+            ioc.get_executor(), keep.get_token())([]() -> capy::task<> {
+            std::ignore = co_await corosio::delay(std::chrono::hours(1));
+        }());
+        ioc.poll();
+
+        fault_scope writes(sys::write, EIO, 1u << 30);
+        tcp_socket s1(ioc), s2(ioc), s3(ioc), s4(ioc);
+        BOOST_TEST(!s1.open(family::v4));
+        BOOST_TEST(!s2.open(family::v4));
+        BOOST_TEST(!s3.open(family::v4));
+        BOOST_TEST(!s4.open(family::v4));
+        // No thread is in select(), so none of the registrations wrote.
+        BOOST_TEST_EQ(writes.count(), 0u);
+
+        // Two stop/restart/stop transitions before any select() pass
+        // coalesce into one self-pipe write; after poll() drains the
+        // pipe, the next stop() writes again.
+        ioc.stop();
+        ioc.restart();
+        ioc.stop();
+        BOOST_TEST_EQ(writes.count(), 1u);
+
+        ioc.restart();
+        ioc.poll();
+        ioc.stop();
+        BOOST_TEST_EQ(writes.count(), 2u);
+
+        ioc.restart();
+        keep.request_stop();
+        ioc.run();
+    }
+
+    // If the pre-select() drain sees EAGAIN because a concurrent interrupt
+    // set pipe_armed_ just before its ::write landed, clearing pipe_armed_
+    // must not leave that byte unread across later select() passes.
+    void testDelayedInterruptWriteDrainedAfterSelect()
+    {
+        io_context ioc(select);
+        auto [s1, s2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        std::stop_source read_stop;
+        char rbuf = 0;
+        capy::run_async(ioc.get_executor(), read_stop.get_token())(
+            [](tcp_socket& s, char* b) -> capy::task<> {
+                std::ignore =
+                    co_await s.read_some(capy::mutable_buffer(b, 1));
+            }(s1, &rbuf));
+        ioc.poll();
+
+        // Arm pipe_armed_ and put 1 byte into pipe_fds_[0].
+        ioc.stop();
+        ioc.restart();
+
+        // Fail the pre-select() ::read once with EAGAIN so pipe_armed_ is
+        // disarmed while the byte remains in the self-pipe.
+        {
+            fault_scope delay_byte(sys::read, EAGAIN, 1);
+            ioc.poll();
+            BOOST_TEST_EQ(delay_byte.count(), 1u);
+        }
+
+        // Subsequent bounded wait must block cleanly rather than spinning
+        // on an undrained self-pipe byte.
+        {
+            fault_scope selects(sys::select, EINTR, 1u << 30);
+            ioc.run_for(std::chrono::milliseconds(20));
+            BOOST_TEST_LE(selects.count(), 3u);
+        }
+
+        read_stop.request_stop();
+        ioc.restart();
+        ioc.run();
+        s1.close();
+        s2.close();
     }
 
     /* Descriptors this backend cannot represent.
@@ -470,6 +552,8 @@ struct select_faults
 #endif
         testRunLoopFaults();
         testInterruptWriteFails();
+        testInterruptElisionAndCoalescing();
+        testDelayedInterruptWriteDrainedAfterSelect();
         testConstructAboveFdSetsize();
         testAssignAboveFdSetsize();
         testOpenAboveFdSetsize();

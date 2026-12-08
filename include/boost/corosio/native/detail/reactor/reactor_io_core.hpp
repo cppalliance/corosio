@@ -10,13 +10,13 @@
 #ifndef BOOST_COROSIO_NATIVE_DETAIL_REACTOR_REACTOR_IO_CORE_HPP
 #define BOOST_COROSIO_NATIVE_DETAIL_REACTOR_REACTOR_IO_CORE_HPP
 
+#include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_op_base.hpp>
 
 #include <atomic>
 #include <cstring>
-#include <mutex>
 #include <system_error>
 #include <utility>
 
@@ -78,7 +78,7 @@ public:
 
         reactor_op_base* claimed = nullptr;
         {
-            std::lock_guard lock(desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
             if (*desc_op_ptr == &op)
             {
                 claimed = std::exchange(*desc_op_ptr, nullptr);
@@ -109,14 +109,14 @@ protected:
         {
             // A completion from an earlier registration may still read
             // these under the mutex.
-            std::lock_guard lock(desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
             desc_state_.fd = fd;
             self_ptr()->for_each_desc_entry(
                 [](auto&, reactor_op_base*& slot) { slot = nullptr; });
         }
         if (auto ec = svc_.scheduler().register_descriptor(fd, &desc_state_))
         {
-            std::lock_guard lock(desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
             desc_state_.fd                = -1;
             desc_state_.registered_events = 0;
             return ec;
@@ -136,7 +136,7 @@ protected:
         bool& ready_flag,
         bool is_write_direction = false) noexcept
     {
-        svc_.work_started();
+        svc_.scheduler().work_started_for_io();
         if (park_op(op, desc_slot, ready_flag, is_write_direction))
             return;
         // Posted after the descriptor lock is released: the scheduler
@@ -152,7 +152,7 @@ protected:
         reactor_op_base* claimed[max_claimed];
         int count = 0;
         {
-            std::lock_guard lock(desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
             self_ptr()->for_each_desc_entry(
                 [&](auto& op, reactor_op_base*& desc_slot) {
                     if (desc_slot == &op)
@@ -180,7 +180,7 @@ protected:
         int fd          = -1;
         bool registered = false;
         {
-            std::lock_guard lock(desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
             fd         = desc_state_.fd;
             registered = desc_state_.registered_events != 0;
         }
@@ -194,7 +194,7 @@ protected:
         reactor_op_base* claimed[max_claimed];
         int count = 0;
         {
-            std::lock_guard lock(desc_state_.mutex);
+            conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
             self_ptr()->for_each_desc_entry(
                 [&](auto& /*op*/, reactor_op_base*& desc_slot) {
                     if (auto* c = std::exchange(desc_slot, nullptr))
@@ -284,7 +284,7 @@ private:
         bool& ready_flag,
         bool is_write_direction) noexcept
     {
-        std::lock_guard lock(desc_state_.mutex);
+        conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
         if (ready_flag)
         {
             ready_flag = false;

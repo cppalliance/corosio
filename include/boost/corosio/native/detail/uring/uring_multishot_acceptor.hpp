@@ -18,6 +18,7 @@
 
 #include <liburing.h>
 
+#include <boost/corosio/detail/conditionally_enabled_mutex.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/native/detail/uring/uring_acceptor_ops.hpp>
 #include <boost/corosio/native/detail/uring/uring_buffer.hpp>
@@ -134,7 +135,8 @@ protected:
         }
     };
 
-    int fd_ = -1;
+    int fd_             = -1;
+    mutable int family_ = AF_UNSPEC;
     uring_scheduler* sched_;
     PeerService* peer_service_;
     /// Owning acceptor service; exposes the recycling pool to
@@ -142,7 +144,7 @@ protected:
     /// drives shutdown/destroy from its own side.
     AcceptorService* acceptor_svc_;
     Endpoint local_endpoint_{};
-    mutable std::mutex mutex_;
+    mutable conditionally_enabled_mutex mutex_;
     intrusive_list<ready_fd_node> ready_fds_;
     intrusive_list<accept_node> waiters_;
     /// Recycled accept nodes and ready-fd nodes (guarded by `mutex_`).
@@ -190,6 +192,7 @@ private:
         : sched_(&sched)
         , peer_service_(&peer_svc)
         , acceptor_svc_(&acceptor_svc)
+        , mutex_(!sched.scheduler_locking_disabled())
     {
     }
 
@@ -205,7 +208,7 @@ protected:
     {
         accept_node* n;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             n = free_nodes_.pop_front();
         }
         if (!n)
@@ -237,7 +240,7 @@ protected:
     {
         auto keep = std::move(n->object_ref_);
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             free_nodes_.push_front(n);
         }
     }
@@ -288,18 +291,6 @@ protected:
         return true;
     }
 
-    /// Hand the oldest queued connection to @p w, or report through
-    /// @p armed whether an arming is live and staying.
-    bool take_ready(accept_node* w, bool& armed) noexcept
-    {
-        std::lock_guard lk(mutex_);
-        if (take_ready_locked(w))
-            return true;
-        // A capped arming is ending and leaves the backlog alone.
-        armed = armed_ != nullptr && !capped_;
-        return false;
-    }
-
     /// Move every queued connection to @p out. @pre `mutex_` is held.
     void take_ready_locked(intrusive_list<ready_fd_node>& out) noexcept
     {
@@ -322,7 +313,7 @@ public:
     {
         intrusive_list<ready_fd_node> drained;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             take_ready_locked(drained);
         }
         discard_ready(drained);
@@ -335,7 +326,7 @@ public:
         if (stale.empty())
             return;
         stale.for_each([](ready_fd_node* r) { ::close(r->fd); });
-        std::lock_guard lk(mutex_);
+        conditionally_enabled_mutex::scoped_lock lk(mutex_);
         while (auto* r = stale.pop_front())
             free_ready_.push_front(r);
     }
@@ -354,7 +345,7 @@ public:
     {
         uring_multi_accept_op* arming;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             closing_ = true;
             arming   = std::exchange(armed_, nullptr);
         }
@@ -405,7 +396,23 @@ public:
 
     corosio::family family() const noexcept override
     {
-        return to_family(socket_family(fd_));
+        return to_family(native_family());
+    }
+
+    /// Return the acceptor's cached or probed native address family.
+    int native_family() const noexcept
+    {
+        if (fd_ < 0)
+            return AF_UNSPEC;
+        if (family_ == AF_UNSPEC)
+            family_ = socket_family(fd_);
+        return family_;
+    }
+
+    /// Cache the native address family when known.
+    void set_family(int family) noexcept
+    {
+        family_ = family;
     }
 
     native_handle_type release_socket() noexcept override
@@ -416,6 +423,7 @@ public:
             flush_listener();
         int fd          = fd_;
         fd_             = -1;
+        family_         = AF_UNSPEC;
         local_endpoint_ = Endpoint{};
         return fd;
     }
@@ -459,7 +467,7 @@ public:
     {
         intrusive_list<accept_node> claimed;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             // A waiter the stop callback already claimed belongs to it;
             // see fail_arm().
             intrusive_list<accept_node> keep;
@@ -484,8 +492,7 @@ public:
         {
             // The claim is also the completion status.
             w->stop_cb.reset();
-            sched_->post(w);
-            sched_->work_finished();
+            sched_->post_deferred(w);
         }
         static_cast<Derived*>(this)->cancel_wait_op();
     }
@@ -510,6 +517,7 @@ public:
         BOOST_COROSIO_ASSERT(waiters_.empty());
         BOOST_COROSIO_ASSERT(read_wait_ == nullptr);
         BOOST_COROSIO_ASSERT(armed_ == nullptr);
+        family_  = AF_UNSPEC;
         closing_ = false;
     }
 
@@ -528,7 +536,7 @@ public:
         intrusive_list<accept_node> drained;
         uring_multi_accept_op* arming;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             closing_ = true;
             arming   = std::exchange(armed_, nullptr);
             // Drain under the lock — the kernel cancel may not produce
@@ -549,8 +557,7 @@ public:
             // it the stored status is ours to set.
             w->stop_cb.reset();
             w->cancelled.store(true, std::memory_order_release);
-            sched_->post(w);
-            sched_->work_finished();
+            sched_->post_deferred(w);
         }
         return arming;
     }
@@ -578,7 +585,7 @@ public:
         bool ready   = false;
         bool aborted = false;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             if (closing_)
             {
                 aborted = true;
@@ -609,7 +616,7 @@ public:
         bool parked        = false;
         bool arm           = false;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             if (w->cancelled.load(std::memory_order_acquire) || closing_)
             {
                 was_cancelled = true;
@@ -680,7 +687,7 @@ public:
     */
     void adopt_listening_fd(int fd) noexcept
     {
-        std::lock_guard lk(mutex_);
+        conditionally_enabled_mutex::scoped_lock lk(mutex_);
         BOOST_COROSIO_ASSERT(armed_ == nullptr);
         BOOST_COROSIO_ASSERT(ready_fds_.empty());
         fd_      = fd;
@@ -690,7 +697,7 @@ public:
     /// Clear the shutdown latch a previous close or release left behind.
     void prepare_listen() noexcept
     {
-        std::lock_guard lk(mutex_);
+        conditionally_enabled_mutex::scoped_lock lk(mutex_);
         closing_ = false;
     }
 
@@ -706,7 +713,7 @@ public:
     {
         uring_multi_accept_op* op;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             op = free_ops_.pop_front();
         }
         if (!op)
@@ -743,7 +750,7 @@ public:
     {
         intrusive_list<accept_node> claimed;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             // Claim each waiter the way a delivery does. One the
             // canceller already claimed belongs to it: cancel_waiter
             // is waiting on this mutex to unlink the node itself, so
@@ -775,67 +782,115 @@ public:
             w->stop_cb.reset();
             w->err = err;
             w->cancelled.store(false, std::memory_order_release);
-            sched_->post(w);
-            sched_->work_finished(); // balance the waiter's work_started
+            sched_->post_deferred(w);
         }
     }
 
-    /// Pull a parked fd or queue a waiter — used by Derived::accept().
-    /// Either case ends with the calling coroutine suspending; the
-    /// caller returns `std::noop_coroutine()` unconditionally.
-    void dispatch_or_queue(
+    /// Complete inline when a connection is already ready and budget
+    /// allows, otherwise post or park a waiter node.
+    std::coroutine_handle<> dispatch_or_queue(
         capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token const& token,
         std::error_code* ec,
         io_object::implementation** impl_out)
     {
+        bool const stop_now = token.stop_possible() && token.stop_requested();
+        if (stop_now)
+        {
+            if (sched_->try_consume_inline_budget())
+            {
+                if (ec)
+                    *ec = capy::error::canceled;
+                return dispatch_coro(ex, std::move(cont));
+            }
+            auto* w   = acquire_node();
+            w->cont   = std::move(cont);
+            w->ex     = ex;
+            w->ec_out = ec;
+            w->cancelled.store(true, std::memory_order_release);
+            sched_->post(w);
+            return std::noop_coroutine();
+        }
+
+        // Connections already taken are older than any still in the
+        // backlog. While an arming is live a direct accept would only
+        // find the backlog empty.
+        int ready_fd = -1;
+        bool armed   = false;
+        {
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
+            if (auto* r = pop_ready_locked())
+            {
+                ready_fd = r->fd;
+                free_ready_.push_front(r);
+            }
+            else
+            {
+                // A capped arming is ending and leaves the backlog alone.
+                armed = armed_ != nullptr && !capped_;
+            }
+        }
+
+        int accept_err = 0;
+        if (ready_fd < 0 && !armed)
+        {
+            do
+            {
+                ready_fd = ::accept4(
+                    fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            }
+            while (ready_fd < 0 && errno == EINTR);
+            if (ready_fd < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+                accept_err = errno;
+        }
+
+        if (ready_fd >= 0 || accept_err != 0)
+        {
+            if (sched_->try_consume_inline_budget())
+            {
+                if (accept_err != 0)
+                {
+                    if (ec)
+                        *ec = make_err(accept_err);
+                }
+                else
+                {
+                    if (impl_out)
+                        *impl_out =
+                            Derived::adopt_thunk(peer_service_, ready_fd);
+                    else
+                        ::close(ready_fd);
+                    if (ec)
+                        *ec = {};
+                }
+                return dispatch_coro(ex, std::move(cont));
+            }
+
+            auto* w     = acquire_node();
+            w->cont     = std::move(cont);
+            w->ex       = ex;
+            w->ec_out   = ec;
+            w->impl_out = impl_out;
+            if (accept_err != 0)
+            {
+                w->err = accept_err;
+            }
+            else
+            {
+                w->peer_service = peer_service_;
+                w->adopt_fn     = &Derived::adopt_thunk;
+                w->accepted_fd  = ready_fd;
+            }
+            sched_->post(w);
+            return std::noop_coroutine();
+        }
+
         auto* w     = acquire_node();
         w->cont     = std::move(cont);
         w->ex       = ex;
         w->ec_out   = ec;
         w->impl_out = impl_out;
-
-        // Connections already taken are older than any still in the
-        // backlog. While an arming is live a direct accept would only
-        // find the backlog empty.
-        bool armed = false;
-        if (take_ready(w, armed))
-        {
-            // Post outside the lock — acceptor mutex_ must never be
-            // held while dispatch_mutex_ is acquired by sched_->post().
-            sched_->post(w);
-            return;
-        }
-        if (!armed)
-        {
-            int accepted_fd;
-            do
-            {
-                accepted_fd = ::accept4(
-                    fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
-            }
-            while (accepted_fd < 0 && errno == EINTR);
-            if (accepted_fd >= 0)
-            {
-                w->peer_service = peer_service_;
-                w->adopt_fn     = &Derived::adopt_thunk;
-                w->accepted_fd  = accepted_fd;
-                sched_->post(w);
-                return;
-            }
-            // accept4 returned <0 — only EAGAIN/EWOULDBLOCK should fall
-            // through to the parked/waiter path. Other errors (EBADF,
-            // etc.) surface through the existing scheduler-completion
-            // path so the user sees them via the node's ec_out: `err`
-            // set means do_handler delivers make_err(err).
-            if (errno != EAGAIN && errno != EWOULDBLOCK)
-            {
-                w->err = errno;
-                sched_->post(w);
-                return;
-            }
-        }
 
         // Arm the stop callback before the node is visible in
         // `waiters_` and outside `mutex_`: an already-stopped token
@@ -852,7 +907,7 @@ public:
         bool parked        = false;
         bool arm           = false;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             if (w->cancelled.load(std::memory_order_acquire) || closing_)
             {
                 // Canceller already fired (pre-stopped token), or the
@@ -876,18 +931,19 @@ public:
             // Nothing delivers to a parked accept but an arming.
             if (arm)
                 start_multishot();
-            return;
+            return std::noop_coroutine();
         }
 
         w->stop_cb.reset();
         w->cancelled.store(was_cancelled, std::memory_order_release);
         sched_->post(w);
+        return std::noop_coroutine();
     }
 
     void cancel_waiter(accept_node* w) noexcept
     {
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             if (closing_)
                 return; // drain_waiters_only will complete with closing_ set
             if (!w->queued)
@@ -911,8 +967,7 @@ public:
         // that reset from the handler thread while this callback
         // returns is the stop_callback destructor's documented
         // wait-or-self case.
-        sched_->post(w);
-        sched_->work_finished(); // balance the work_started() from accept()
+        sched_->post_deferred(w);
         sched_->cancel_posting_end();
     }
 
@@ -933,7 +988,7 @@ private:
         // is the op's, which the kernel may already have ended, so
         // the arming's state is set while admission holds the lock.
         auto r = uring_try_submit_op_if(*sched_, op, [&]() noexcept {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             if (!admit())
                 return false;
             capped_       = false;
@@ -945,7 +1000,7 @@ private:
         if (r == uring_guarded_submit::sq_full)
         {
             {
-                std::lock_guard lk(mutex_);
+                conditionally_enabled_mutex::scoped_lock lk(mutex_);
                 if (armed_ == op)
                     armed_ = nullptr;
             }
@@ -959,7 +1014,7 @@ private:
     void recycle_arming(uring_multi_accept_op* op) noexcept
     {
         auto keep = std::move(op->object_ref_);
-        std::lock_guard lk(mutex_);
+        conditionally_enabled_mutex::scoped_lock lk(mutex_);
         free_ops_.push_front(op);
     }
 
@@ -980,7 +1035,7 @@ private:
         auto* self = static_cast<Derived*>(self_ptr);
         bool rearm = false;
         {
-            std::lock_guard lk(self->mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(self->mutex_);
             if (self->armed_ == op)
             {
                 // Only an accept or wait still parked renews the
@@ -1018,7 +1073,7 @@ protected:
         intrusive_list<accept_node> closing_waiters;
         bool cap = false;
         {
-            std::lock_guard lk(mutex_);
+            conditionally_enabled_mutex::scoped_lock lk(mutex_);
             // A disowned arming's deliveries belong to a descriptor
             // this acceptor no longer has.
             bool const stale = (op != armed_);
@@ -1096,8 +1151,7 @@ protected:
         {
             claimed_peek->stop_cb.reset();
             claimed_peek->cancelled.store(false, std::memory_order_release);
-            sched_->post(claimed_peek);
-            sched_->work_finished(); // balance the parking work_started
+            sched_->post_deferred(claimed_peek);
         }
 
         if (matched)
@@ -1114,16 +1168,14 @@ protected:
                 matched->accepted_fd = new_fd;
             }
             matched->cancelled.store(false, std::memory_order_release);
-            sched_->post(matched);
-            sched_->work_finished(); // balance waiter's work_started
+            sched_->post_deferred(matched);
         }
 
         while (auto* w = closing_waiters.pop_front())
         {
             w->stop_cb.reset();
             w->cancelled.store(true, std::memory_order_release);
-            sched_->post(w);
-            sched_->work_finished(); // balance waiter's work_started
+            sched_->post_deferred(w);
         }
     }
 };
