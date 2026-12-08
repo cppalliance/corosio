@@ -292,9 +292,10 @@ win_wait_reactor::make_wakeup_pair() noexcept
     }
     ::closesocket(listener);
 
-    // The drain loop in run() calls recv() until it returns <= 0.
-    // With a blocking socket that second recv() would block instead
-    // of returning WSAEWOULDBLOCK, deadlocking the reactor thread.
+    // The drain loop in run() reads again after a full buffer. With a
+    // blocking socket that recv() would block on an empty channel
+    // instead of returning WSAEWOULDBLOCK, deadlocking the reactor
+    // thread.
     u_long non_blocking = 1;
     if (::ioctlsocket(wakeup_read_, FIONBIO, &non_blocking) == SOCKET_ERROR)
     {
@@ -572,11 +573,15 @@ win_wait_reactor::run()
         // Drain the wakeup socket so it stops reporting readable.
         if (pollfds[0].revents != 0)
         {
+            // wake_self sends only when it turns wake_pending_ on, so
+            // the channel holds a byte at a time and a short read has
+            // emptied it. A byte that lands after it makes the next
+            // poll return at once.
             char buf[64];
             for (;;)
             {
                 int r = ::recv(wakeup_read_, buf, sizeof(buf), 0);
-                if (r <= 0)
+                if (r < static_cast<int>(sizeof(buf)))
                     break;
             }
             wake_pending_.store(false, std::memory_order_release);

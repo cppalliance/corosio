@@ -505,6 +505,9 @@ win_tcp_acceptor::close_socket() noexcept
 
     if (socket_ != INVALID_SOCKET)
     {
+        // Cancel before closing: while the process holds a second
+        // handle to the socket, closesocket() leaves a pending AcceptEx
+        // in the kernel.
         ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
         ::closesocket(socket_);
         socket_ = INVALID_SOCKET;
