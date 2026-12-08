@@ -247,34 +247,7 @@ complete_accept_op(Op& op)
     coro_resume(&op);
 }
 
-/** Complete a datagram operation (send_to or recv_from).
-
-    For recv_from operations, writes the source endpoint from the
-    recorded sockaddr_storage into the caller's endpoint pointer.
-    Then resumes the caller via symmetric transfer.
-
-    @tparam Op The concrete datagram operation type.
-    @param op The operation to complete.
-*/
-template<typename Op>
-void
-complete_datagram_op(Op& op)
-{
-    op.stop_cb.reset();
-    if (op.socket_impl_)
-        if (auto* sched = op.socket_impl_->desc_state_.scheduler_)
-            sched->reset_inline_budget();
-
-    // No EOF: a zero-length datagram is valid (success with 0 bytes).
-    decode_results(
-        op.ec_out, op.bytes_out, op.cancelled.load(std::memory_order_acquire),
-        op.errn != 0 ? make_err(op.errn) : std::error_code{},
-        /*is_read=*/false, op.bytes_transferred, /*empty_buffer=*/false);
-
-    coro_resume(&op);
-}
-
-/** Complete a datagram operation with source endpoint capture.
+/** Complete a datagram operation with optional source endpoint capture.
 
     For recv_from operations, writes the source endpoint from the
     recorded sockaddr_storage into the caller's endpoint pointer.

@@ -65,18 +65,7 @@ class reactor_basic_socket
     template<class, class, class, class, class, class, class, class, class>
     friend class reactor_stream_socket;
 
-    template<
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class,
-        class>
+    template<class, class, class, class, class, class, class, class, class>
     friend class reactor_datagram_socket;
 
     using core_type = reactor_io_core<Derived, Service, DescState>;

@@ -55,18 +55,6 @@ struct reactor_dgram_recv_from_op final
 };
 
 template<class Traits, class Socket, class DummyAcc, class Endpoint>
-struct reactor_dgram_send_op final
-    : reactor_send_op<reactor_dgram_base_op<Traits, Socket, DummyAcc, Endpoint>>
-{};
-
-template<class Traits, class Socket, class DummyAcc, class Endpoint>
-struct reactor_dgram_recv_op final
-    : reactor_recv_op<reactor_dgram_base_op<Traits, Socket, DummyAcc, Endpoint>>
-{
-    void operator()() override;
-};
-
-template<class Traits, class Socket, class DummyAcc, class Endpoint>
 struct reactor_dgram_wait_op final
     : reactor_wait_op<reactor_dgram_base_op<Traits, Socket, DummyAcc, Endpoint>>
 {
@@ -104,14 +92,6 @@ void
 reactor_dgram_recv_from_op<Traits, Socket, DummyAcc, Endpoint>::operator()()
 {
     complete_datagram_op(*this, this->source_out);
-}
-
-template<class Traits, class Socket, class DummyAcc, class Endpoint>
-void
-reactor_dgram_recv_op<Traits, Socket, DummyAcc, Endpoint>::operator()()
-{
-    // Datagram completion: zero-length datagrams are valid, not EOF.
-    complete_datagram_op(*this);
 }
 
 template<class Traits, class Socket, class DummyAcc, class Endpoint>

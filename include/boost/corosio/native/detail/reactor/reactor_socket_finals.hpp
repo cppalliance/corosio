@@ -143,8 +143,6 @@ class reactor_dgram_socket_impl
           reactor_dgram_connect_op<Traits, Derived, AcceptorType, Endpoint>,
           reactor_dgram_send_to_op<Traits, Derived, AcceptorType, Endpoint>,
           reactor_dgram_recv_from_op<Traits, Derived, AcceptorType, Endpoint>,
-          reactor_dgram_send_op<Traits, Derived, AcceptorType, Endpoint>,
-          reactor_dgram_recv_op<Traits, Derived, AcceptorType, Endpoint>,
           reactor_dgram_wait_op<Traits, Derived, AcceptorType, Endpoint>,
           typename Traits::desc_state_type,
           ImplBase,
