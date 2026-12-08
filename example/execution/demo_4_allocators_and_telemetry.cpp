@@ -28,6 +28,7 @@
 #include <boost/capy/task.hpp>
 
 #include <exec/any_sender_of.hpp>
+#include <exec/function.hpp>
 
 #include <algorithm>
 #include <array>
@@ -476,7 +477,153 @@ void test_pmr_propagation_and_foreign_scheduler()
             std::string_view("foreign-ok").substr(0, nread));
     }
 
-    std::cout << "[Demo 4a] Stack-PMR get_allocator (0 heap allocs) + foreign sync_wait verified\n";
+    // 4a-4: exec::get_frame_allocator precedence + bidirectional bridge_env
+    {
+        corosio::io_context ioc;
+        auto [sp_ec, srv_sock, cli_sock] = corosio::test::make_socket_pair(ioc);
+        corosio_exec::check(!sp_ec);
+
+        std::array<std::byte, 8192> frame_arena{};
+        std::pmr::monotonic_buffer_resource mono_frame(
+            frame_arena.data(),
+            frame_arena.size(),
+            std::pmr::null_memory_resource());
+        corosio_exec::tracking_memory_resource tracker_frame(&mono_frame);
+        std::pmr::polymorphic_allocator<std::byte> frame_alloc(&tracker_frame);
+
+        std::array<std::byte, 4096> other_arena{};
+        std::pmr::monotonic_buffer_resource mono_other(
+            other_arena.data(),
+            other_arena.size(),
+            std::pmr::null_memory_resource());
+        corosio_exec::tracking_memory_resource tracker_other(&mono_other);
+        std::pmr::polymorphic_allocator<std::byte> other_alloc(&tracker_other);
+
+        // Warm process-wide recycling allocator outside scoped_new_audit.
+        capy::run_async(ioc.get_executor())(
+            [](corosio::tcp_socket& cli) -> capy::task<> {
+                std::string_view msg = "frame-alloc-ok!";
+                auto [wec, wn] = co_await capy::write(
+                    cli, capy::const_buffer(msg.data(), msg.size()));
+                corosio_exec::check(!wec && wn == msg.size());
+            }(cli_sock));
+        ioc.run();
+        ioc.restart();
+
+        char rx_buf[64]{};
+        std::size_t rx_n = 0;
+        std::size_t pipe_new_calls = 0;
+        {
+            scoped_new_audit audit;
+            auto out = corosio_exec::run_sender(
+                ioc,
+                ex::write_env(
+                    corosio_exec::defer_awaitable([&]() {
+                        return outer_socket_read(
+                            srv_sock, rx_buf, 15, rx_n);
+                    }),
+                    ex::env{
+                        ex::prop{exec::get_frame_allocator, frame_alloc},
+                        ex::prop{ex::get_allocator, other_alloc}}));
+            pipe_new_calls = audit.calls();
+            corosio_exec::check(out.succeeded && !out.has_error());
+        }
+
+        corosio_exec::check(rx_n == 15);
+        corosio_exec::check(
+            std::string_view(rx_buf, rx_n) == "frame-alloc-ok!");
+        corosio_exec::check(pipe_new_calls == 0);
+        corosio_exec::check(tracker_frame.allocs.load() >= 1);
+        corosio_exec::check(tracker_frame.live_blocks.load() == 0);
+        corosio_exec::check(
+            tracker_frame.allocs.load() == tracker_frame.deallocs.load());
+        corosio_exec::check(tracker_other.allocs.load() == 0);
+        ioc.restart();
+
+        // Bidirectional coroutine -> await_sender -> exec::function using the
+        // same stack PMR arena propagated via bridge_env::query(get_frame_allocator).
+        // Note: stdexec 307b83c5 requires listing get_frame_allocator_t in
+        // exec::queries<...> for exec::function to forward it (automated in
+        // P4223R2 R2 / stdexec 8a255777).
+        using fn_sigs_t = ex::completion_signatures<
+            ex::set_value_t(),
+            ex::set_error_t(std::error_code),
+            ex::set_error_t(std::exception_ptr),
+            ex::set_stopped_t()>;
+        using fn_queries_t = exec::queries<
+            capy::executor_ref(corosio_exec::get_context_executor_t) noexcept,
+            std::pmr::polymorphic_allocator<std::byte>(
+                exec::get_frame_allocator_t) noexcept>;
+        using fn_read_t = exec::function<
+            ex::sender_tag(
+                corosio::tcp_socket*,
+                capy::mutable_buffer,
+                std::size_t*),
+            fn_sigs_t,
+            fn_queries_t>;
+
+        capy::run_async(ioc.get_executor())(
+            [](corosio::tcp_socket& cli) -> capy::task<> {
+                std::string_view msg = "bridge-fn";
+                auto [wec, wn] = co_await capy::write(
+                    cli, capy::const_buffer(msg.data(), msg.size()));
+                corosio_exec::check(!wec && wn == msg.size());
+            }(cli_sock));
+        ioc.run();
+        ioc.restart();
+
+        char fn_buf[32]{};
+        std::size_t fn_n = 0;
+        std::size_t before_allocs = tracker_frame.allocs.load();
+        std::size_t bridge_new_calls = 0;
+
+        auto bridge_coro = [](
+                               corosio::tcp_socket& sock,
+                               char* buf,
+                               std::size_t& total_n) -> capy::task<> {
+            std::size_t chunk = 0;
+            while(total_n < 9)
+            {
+                fn_read_t fn_read(
+                    &sock,
+                    capy::mutable_buffer(buf + total_n, 9 - total_n),
+                    &chunk,
+                    [](corosio::tcp_socket* s,
+                       capy::mutable_buffer b,
+                       std::size_t* out_n) {
+                        return corosio_exec::async_read_some(*s, b, out_n);
+                    });
+                auto [rec] = co_await corosio_exec::await_sender(
+                    std::move(fn_read));
+                corosio_exec::check(!rec);
+                total_n += chunk;
+            }
+        };
+
+        {
+            scoped_new_audit audit;
+            auto out = corosio_exec::run_sender(
+                ioc,
+                ex::write_env(
+                    corosio_exec::defer_awaitable([&]() {
+                        return bridge_coro(srv_sock, fn_buf, fn_n);
+                    }),
+                    ex::prop{exec::get_frame_allocator, frame_alloc}));
+            bridge_new_calls = audit.calls();
+            corosio_exec::check(out.succeeded && !out.has_error());
+        }
+
+        corosio_exec::check(fn_n == 9);
+        corosio_exec::check(std::string_view(fn_buf, fn_n) == "bridge-fn");
+        corosio_exec::check(bridge_new_calls == 0);
+        corosio_exec::check(
+            tracker_frame.allocs.load() - before_allocs >= 2);
+        corosio_exec::check(tracker_frame.live_blocks.load() == 0);
+        corosio_exec::check(
+            tracker_frame.allocs.load() == tracker_frame.deallocs.load());
+    }
+
+    std::cout << "[Demo 4a] Stack-PMR get_frame_allocator + get_allocator (0 heap allocs) + foreign sync_wait verified\n";
 }
 
 // ---------------------------------------------------------------------------

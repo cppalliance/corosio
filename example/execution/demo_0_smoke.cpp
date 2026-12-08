@@ -15,6 +15,20 @@
 #include <exec/static_thread_pool.hpp>
 #include <stdexec/execution.hpp>
 
+#include <algorithm>
+#if defined(__has_include)
+# if __has_include(<exec/get_frame_allocator.hpp>)
+#  include <exec/get_frame_allocator.hpp>
+#  define BOOST_COROSIO_EXEC_SMOKE_HAS_FRAME_ALLOCATOR 1
+# elif __has_include(<exec/function.hpp>)
+#  include <exec/function.hpp>
+#  define BOOST_COROSIO_EXEC_SMOKE_HAS_FRAME_ALLOCATOR 1
+# endif
+#endif
+#ifndef BOOST_COROSIO_EXEC_SMOKE_HAS_FRAME_ALLOCATOR
+# define BOOST_COROSIO_EXEC_SMOKE_HAS_FRAME_ALLOCATOR 0
+#endif
+
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
@@ -104,6 +118,18 @@ int main()
             ex::prop{ex::get_allocator, alloc}));
     check(env_res.has_value());
     check(std::get<0>(*env_res));
+
+#if BOOST_COROSIO_EXEC_SMOKE_HAS_FRAME_ALLOCATOR
+    auto frame_env_res = ex::sync_wait(
+        ex::write_env(
+            ex::read_env(exec::get_frame_allocator)
+            | ex::then([&](auto a) noexcept {
+                return a.resource() == &mbr;
+            }),
+            ex::prop{exec::get_frame_allocator, alloc}));
+    check(frame_env_res.has_value());
+    check(std::get<0>(*frame_env_res));
+#endif
 
     std::cout << "[Smoke] stdexec + corosio::io_context + counting_scope verified\n";
     return 0;

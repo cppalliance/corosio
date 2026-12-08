@@ -37,6 +37,20 @@
 #include <exec/repeat_until.hpp>
 #include <stdexec/execution.hpp>
 
+#include <algorithm>
+#if defined(__has_include)
+# if __has_include(<exec/get_frame_allocator.hpp>)
+#  include <exec/get_frame_allocator.hpp>
+#  define BOOST_COROSIO_EXEC_HAS_FRAME_ALLOCATOR 1
+# elif __has_include(<exec/function.hpp>)
+#  include <exec/function.hpp>
+#  define BOOST_COROSIO_EXEC_HAS_FRAME_ALLOCATOR 1
+# endif
+#endif
+#ifndef BOOST_COROSIO_EXEC_HAS_FRAME_ALLOCATOR
+# define BOOST_COROSIO_EXEC_HAS_FRAME_ALLOCATOR 0
+#endif
+
 #include <atomic>
 #include <concepts>
 #include <coroutine>
@@ -904,11 +918,22 @@ struct awaitable_op_state
             }
 
             std::pmr::memory_resource* fa = nullptr;
-            if constexpr (requires { ex::get_allocator(renv); })
-            {
-                auto alloc = ex::get_allocator(renv);
-                if constexpr (is_polymorphic_allocator<decltype(alloc)>::value)
+            auto extract_mr = [&fa](auto const& alloc) noexcept {
+                using A = std::decay_t<decltype(alloc)>;
+                if constexpr (is_polymorphic_allocator<A>::value)
                     fa = alloc.resource();
+                else if constexpr (
+                    std::is_convertible_v<A, std::pmr::memory_resource*>)
+                    fa = alloc;
+            };
+#if BOOST_COROSIO_EXEC_HAS_FRAME_ALLOCATOR
+            if constexpr (requires { exec::get_frame_allocator(renv); })
+                extract_mr(exec::get_frame_allocator(renv));
+#endif
+            if(!fa)
+            {
+                if constexpr (requires { ex::get_allocator(renv); })
+                    extract_mr(ex::get_allocator(renv));
             }
             if(!fa)
                 fa = io_ex.context().get_frame_allocator();
@@ -1037,9 +1062,10 @@ auto as_sender(CtxAw&& aw)
 }
 
 // Deferred awaitable factory: constructs the ContextAwaitable inside start()
-// after the receiver environment's get_allocator has been installed into TLS,
-// so even the outermost capy::task coroutine frame allocates from that pmr
-// resource rather than eagerly before write_env / connect runs.
+// after the receiver environment's get_frame_allocator / get_allocator has been
+// installed into TLS, so even the outermost capy::task coroutine frame
+// allocates from that pmr resource rather than eagerly before write_env /
+// connect runs.
 template<class Fn>
 struct deferred_awaitable_sender
 {
@@ -1586,6 +1612,7 @@ struct bridge_env
 {
     executor_scheduler sched_{};
     std::stop_token st_{};
+    std::pmr::memory_resource* fa_ = nullptr;
 
     auto query(ex::get_start_scheduler_t const&) const noexcept
         -> executor_scheduler
@@ -1599,11 +1626,27 @@ struct bridge_env
         return sched_;
     }
 
+    auto query(get_context_executor_t const&) const noexcept
+        -> capy::executor_ref
+    {
+        return sched_.query(get_context_executor);
+    }
+
     auto query(ex::get_stop_token_t const&) const noexcept
         -> std::stop_token
     {
         return st_;
     }
+
+#if BOOST_COROSIO_EXEC_HAS_FRAME_ALLOCATOR
+    auto query(exec::get_frame_allocator_t const&) const noexcept
+        -> std::pmr::polymorphic_allocator<std::byte>
+    {
+        return fa_
+            ? std::pmr::polymorphic_allocator<std::byte>{fa_}
+            : std::pmr::polymorphic_allocator<std::byte>{};
+    }
+#endif
 };
 
 template<class Sender>
@@ -1659,7 +1702,10 @@ struct bridge_receiver
 
     auto get_env() const noexcept -> bridge_env
     {
-        return {executor_scheduler{env_->executor}, env_->stop_token};
+        auto* fa = env_->frame_allocator;
+        if(!fa)
+            fa = env_->executor.context().get_frame_allocator();
+        return {executor_scheduler{env_->executor}, env_->stop_token, fa};
     }
 
     void finish() noexcept
