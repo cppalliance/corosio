@@ -84,7 +84,8 @@ struct uring_multi_accept_op
         uring_multi_accept_op* op,
         bool live) noexcept = nullptr;
 
-    uring_multi_accept_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep)
+    uring_multi_accept_op() noexcept
+        : uring_op(uring_handler_tag<&do_handler>{}, &do_cqe)
     {
         uring_scheduler::mark_internal(*this);
     }
@@ -140,12 +141,10 @@ struct uring_multi_accept_op
 /** Synthesized accept op — manufactured by the acceptor for parked fds.
 
     When `async_accept` arrives and a ready fd is already parked, the
-    acceptor builds one of these, fills `accepted_fd` and peer storage
-    from the parked node, and posts it to the scheduler. This op never
-    interacts with the ring directly — it goes straight to handler
-    dispatch via `(*op)()`.
-
-    `do_cqe` is unused (this op never receives a kernel CQE).
+    acceptor fills `accepted_fd` and posts this op directly to the
+    scheduler. It bypasses the ring (never receiving a kernel accept
+    CQE) and dispatches straight to `do_handler` via its tagged
+    `work_node::resume` hook.
 */
 struct uring_accept_op : uring_op
 {
@@ -174,17 +173,12 @@ struct uring_accept_op : uring_op
     */
     void (*dispose)(uring_accept_op*) noexcept = &dispose_delete;
 
-    uring_accept_op() noexcept : uring_op(&do_handler, &do_cqe) {}
+    uring_accept_op() noexcept : uring_op(uring_handler_tag<&do_handler>{}) {}
 
     static void dispose_delete(uring_accept_op* op) noexcept
     {
         delete op;
     }
-
-    // LCOV_EXCL_START: never receives a CQE; present for vtable
-    // completeness.
-    static void do_cqe(uring_op*, int, unsigned, capy::work_queue&) noexcept {}
-    // LCOV_EXCL_STOP
 
     static void do_handler(
         void* owner,

@@ -1864,11 +1864,149 @@ struct uring_faults
         BOOST_TEST_EQ(accepts.count(), 1u);
     }
 
+    // Acceptor option calls use the cached family, and local stream
+    // connect/accept defer getsockname until local_endpoint() is read.
+    void testAcceptorFamilyAndLocalConnectDeferGetsockname()
+    {
+        io_context ioc(uring);
+        {
+            tcp_acceptor acc(ioc);
+            BOOST_TEST(!acc.open(family::v6));
+            fault_scope f(sys::getsockname, EBADF, 1u << 30);
+            test::must_ok(acc.set_option(socket_option::reuse_address(true)));
+            BOOST_TEST_EQ(f.count(), 0u);
+        }
+
+        auto path = temp_path("ura_lazy");
+        ::unlink(path.c_str());
+        local_stream_acceptor acc(ioc);
+        BOOST_TEST(!acc.open());
+        BOOST_TEST(!acc.bind(test::must(corosio::make_local_endpoint(path))));
+        BOOST_TEST(!acc.listen());
+
+        local_stream_socket client(ioc), server(ioc);
+        BOOST_TEST(!client.open());
+        std::error_code cec, aec;
+        std::size_t at_connect_accept = 1, at_read = 0, at_reread = 0;
+        local_endpoint server_local;
+        fault_scope f(sys::getsockname, EBADF, 1u << 30);
+        capy::run_async(ioc.get_executor())(
+            [](local_stream_acceptor& a, local_stream_socket& s,
+               std::error_code& ec) -> capy::task<> {
+                auto [e] = co_await a.accept(s);
+                ec       = e;
+            }(acc, server, aec));
+        capy::run_async(ioc.get_executor())(
+            [](local_stream_socket& c, local_endpoint ep,
+               std::error_code& ec) -> capy::task<> {
+                auto [e] = co_await c.connect(ep);
+                ec       = e;
+            }(client, acc.local_endpoint(), cec));
+        ioc.run();
+        at_connect_accept = f.count();
+        server_local      = server.local_endpoint();
+        at_read           = f.count();
+        std::ignore       = server.local_endpoint();
+        at_reread         = f.count();
+
+        BOOST_TEST(!cec);
+        BOOST_TEST(!aec);
+        BOOST_TEST_EQ(at_connect_accept, 0u);
+        BOOST_TEST_EQ(at_read, 1u);
+        BOOST_TEST_EQ(at_reread, 1u);
+        BOOST_TEST(!server_local.empty());
+        ::unlink(path.c_str());
+    }
+
+    // Even in locking_mode::safe, arming a timer from a running handler
+    // while no thread is blocked in wait_cqe_timeout skips eventfd writes.
+    void testSafeModeOnLoopTimerSkipsEventfdWrite()
+    {
+        io_context ioc(uring);
+        constexpr int arms = 50;
+        capy::run_async(ioc.get_executor())([]() -> capy::task<> {
+            for (int i = 0; i < arms; ++i)
+                std::ignore =
+                    co_await corosio::delay(std::chrono::microseconds(1));
+        }());
+        // Only stop() at the end of run() writes the wakeup eventfd;
+        // none of the 50 on-loop timer arms or expiries do.
+        fault_scope writes(sys::write, EIO, 1u << 30);
+        ioc.run();
+        BOOST_TEST_LE(writes.count(), 1u);
+    }
+
+    // Connections already buffered in ready_fds_ complete inline within
+    // the thread's inline budget without round-tripping through post().
+    void testBufferedAcceptCompletesInlineWithinBudget()
+    {
+        io_context ioc(uring);
+        tcp_acceptor acc(ioc, uring_loopback());
+        sockaddr_in sa{};
+        sa.sin_family      = AF_INET;
+        sa.sin_port        = htons(acc.local_endpoint().port());
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        auto connect_raw   = [&] {
+            int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            BOOST_TEST_EQ(
+                ::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0);
+            return fd;
+        };
+
+        // Arm the listener via one parked accept, then buffer two peers.
+        tcp_socket first(ioc);
+        capy::run_async(ioc.get_executor())(
+            [](tcp_acceptor& a, tcp_socket& p) -> capy::task<> {
+                std::ignore = co_await a.accept(p);
+            }(acc, first));
+        ioc.poll();
+        int c0 = connect_raw();
+        ioc.restart();
+        ioc.run();
+
+        int const before = open_fds();
+        int c1           = connect_raw();
+        int c2           = connect_raw();
+        for (int i = 0; i < 64 && open_fds() < before + 4; ++i)
+        {
+            capy::run_async(ioc.get_executor())(
+                []() -> capy::task<> { co_return; }());
+            ioc.restart();
+            ioc.poll();
+        }
+        BOOST_TEST_EQ(open_fds(), before + 4);
+
+        tcp_socket p1(ioc), p2(ioc);
+        int accepted = 0;
+        ioc.restart();
+        capy::run_async(ioc.get_executor())(
+            [](tcp_acceptor& a, tcp_socket& x, tcp_socket& y,
+               int& done) -> capy::task<> {
+                auto [e1] = co_await a.accept(x);
+                if (!e1)
+                    ++done;
+                auto [e2] = co_await a.accept(y);
+                if (!e2)
+                    ++done;
+            }(acc, p1, p2, accepted));
+
+        BOOST_TEST_EQ(ioc.run_one(), 1u);
+        BOOST_TEST_EQ(accepted, 2);
+
+        ioc.run();
+        ::close(c0);
+        ::close(c1);
+        ::close(c2);
+    }
+
     void run()
     {
         testRingInitSqExhaustion();
         testOpenedSocketsKnowFamily();
         testConnectDefersLocalEndpoint();
+        testAcceptorFamilyAndLocalConnectDeferGetsockname();
+        testSafeModeOnLoopTimerSkipsEventfdWrite();
+        testBufferedAcceptCompletesInlineWithinBudget();
         testDirectIoCalls();
         testIdleCloseSkipsRing();
         testArmedAcceptSkipsDirectAccept();

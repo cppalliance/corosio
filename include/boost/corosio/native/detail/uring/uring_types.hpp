@@ -145,10 +145,88 @@ public:
         std::error_code* ec,
         std::size_t* bytes) override
     {
+        bool const stop_now = token.stop_possible() && token.stop_requested();
+
+        capy::mutable_buffer single;
+        if (buffers.try_single(single))
+        {
+            bool const empty_buf = (single.size() == 0);
+            ssize_t n            = 0;
+            int err              = 0;
+            bool have_sync_res   = false;
+
+            if (fd_ < 0)
+            {
+                have_sync_res = true;
+                n             = -1;
+                err           = EBADF;
+            }
+            else if (stop_now || empty_buf)
+            {
+                have_sync_res = true;
+            }
+            else if (spec_.may_speculate_read())
+            {
+                n = uring_direct_read_one(fd_, single.data(), single.size());
+                if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                {
+                    have_sync_res = true;
+                    if (n < 0)
+                        err = errno;
+                    else
+                        spec_.on_read_success();
+                }
+                else
+                {
+                    spec_.on_read_exhausted();
+                }
+            }
+
+            if (have_sync_res)
+            {
+                if (sched_->try_consume_inline_budget())
+                {
+                    decode_results(
+                        ec, bytes, stop_now,
+                        err ? make_err(err) : std::error_code{},
+                        /*is_read=*/true,
+                        n < 0 ? 0u : static_cast<std::size_t>(n), empty_buf);
+                    return dispatch_coro(ex, std::move(cont));
+                }
+                rd_.prepare_single(
+                    std::move(cont), ex, ec, bytes, fd_, sched_,
+                    detail::object_ref(this), &spec_, single, token);
+                if (stop_now)
+                {
+                    rd_.cancelled.store(true, std::memory_order_release);
+                }
+                else
+                {
+                    if (err)
+                        rd_.empty_buffer = false;
+                    rd_.res = (n < 0) ? -err : static_cast<int>(n);
+                }
+                sched_->work_started_for_io();
+                sched_->post_deferred(&rd_);
+                return std::noop_coroutine();
+            }
+
+            rd_.prepare_single(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, single, token);
+            sched_->work_started_for_io();
+            if (rd_.cancelled.load(std::memory_order_acquire))
+            {
+                sched_->post_deferred(&rd_);
+                return std::noop_coroutine();
+            }
+            uring_submit_op(*sched_, &rd_);
+            return std::noop_coroutine();
+        }
+
         iovec iovecs[uring_max_iov];
-        int iovec_count = copy_to_iovec(buffers, iovecs);
-        bool stop_now   = token.stop_possible() && token.stop_requested();
-        bool empty_buf  = (iovec_count == 0);
+        int const iovec_count = copy_to_iovec(buffers, iovecs);
+        bool const empty_buf  = (iovec_count == 0);
 
         ssize_t n          = 0;
         int err            = 0;
@@ -171,10 +249,6 @@ public:
                 have_sync_res = true;
                 if (n < 0)
                     err = errno;
-                // Speculative read produced a definitive answer (data
-                // or non-EAGAIN error); reset the failure streak so a
-                // burst of past EAGAINs doesn't latch perma-off when
-                // the workload is in fact speculation-friendly.
                 if (n >= 0)
                     spec_.on_read_success();
             }
@@ -195,33 +269,31 @@ public:
                     empty_buf);
                 return dispatch_coro(ex, std::move(cont));
             }
-            rd_.prepare(
-                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
-                &spec_, buffers, token);
+            rd_.prepare_iov(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, iovecs, iovec_count, token);
             if (stop_now)
+            {
                 rd_.cancelled.store(true, std::memory_order_release);
+            }
             else
             {
                 if (err)
                     rd_.empty_buffer = false;
                 rd_.res = (n < 0) ? -err : static_cast<int>(n);
             }
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&rd_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&rd_);
             return std::noop_coroutine();
         }
 
-        rd_.prepare(
-            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
-            buffers, token);
-        sched_->work_started();
+        rd_.prepare_iov(
+            std::move(cont), ex, ec, bytes, fd_, sched_,
+            detail::object_ref(this), &spec_, iovecs, iovec_count, token);
+        sched_->work_started_for_io();
         if (rd_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&rd_);
+            sched_->post_deferred(&rd_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &rd_);
@@ -236,10 +308,88 @@ public:
         std::error_code* ec,
         std::size_t* bytes) override
     {
+        bool const stop_now = token.stop_possible() && token.stop_requested();
+
+        capy::mutable_buffer single;
+        if (buffers.try_single(single))
+        {
+            bool const empty_buf = (single.size() == 0);
+            ssize_t n            = 0;
+            int err              = 0;
+            bool have_sync_res   = false;
+
+            if (fd_ < 0)
+            {
+                have_sync_res = true;
+                n             = -1;
+                err           = EBADF;
+            }
+            else if (stop_now || empty_buf)
+            {
+                have_sync_res = true;
+            }
+            else if (
+                spec_.may_speculate_write() && !sched_->write_may_join_batch())
+            {
+                n = uring_direct_write_one(fd_, single.data(), single.size());
+                if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                {
+                    have_sync_res = true;
+                    if (n < 0)
+                        err = errno;
+                }
+                else
+                {
+                    spec_.on_write_exhausted();
+                }
+            }
+
+            if (have_sync_res)
+            {
+                if (sched_->try_consume_inline_budget())
+                {
+                    decode_results(
+                        ec, bytes, stop_now,
+                        err ? make_err(err) : std::error_code{},
+                        /*is_read=*/false,
+                        n < 0 ? 0u : static_cast<std::size_t>(n),
+                        /*empty_buffer=*/false);
+                    return dispatch_coro(ex, std::move(cont));
+                }
+                wr_.prepare_single(
+                    std::move(cont), ex, ec, bytes, fd_, sched_,
+                    detail::object_ref(this), &spec_, single, token);
+                if (stop_now)
+                {
+                    wr_.cancelled.store(true, std::memory_order_release);
+                }
+                else
+                {
+                    if (err)
+                        wr_.empty_buffer = false;
+                    wr_.res = (n < 0) ? -err : static_cast<int>(n);
+                }
+                sched_->work_started_for_io();
+                sched_->post_deferred(&wr_);
+                return std::noop_coroutine();
+            }
+
+            wr_.prepare_single(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, single, token);
+            sched_->work_started_for_io();
+            if (wr_.cancelled.load(std::memory_order_acquire))
+            {
+                sched_->post_deferred(&wr_);
+                return std::noop_coroutine();
+            }
+            uring_submit_op(*sched_, &wr_);
+            return std::noop_coroutine();
+        }
+
         iovec iovecs[uring_max_iov];
-        int iovec_count = copy_to_iovec(buffers, iovecs);
-        bool stop_now   = token.stop_possible() && token.stop_requested();
-        bool empty_buf  = (iovec_count == 0);
+        int const iovec_count = copy_to_iovec(buffers, iovecs);
+        bool const empty_buf  = (iovec_count == 0);
 
         ssize_t n          = 0;
         int err            = 0;
@@ -283,33 +433,31 @@ public:
                     /*empty_buffer=*/false);
                 return dispatch_coro(ex, std::move(cont));
             }
-            wr_.prepare(
-                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
-                &spec_, buffers, token);
+            wr_.prepare_iov(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, iovecs, iovec_count, token);
             if (stop_now)
+            {
                 wr_.cancelled.store(true, std::memory_order_release);
+            }
             else
             {
                 if (err)
                     wr_.empty_buffer = false;
                 wr_.res = (n < 0) ? -err : static_cast<int>(n);
             }
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&wr_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&wr_);
             return std::noop_coroutine();
         }
 
-        wr_.prepare(
-            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
-            buffers, token);
-        sched_->work_started();
+        wr_.prepare_iov(
+            std::move(cont), ex, ec, bytes, fd_, sched_,
+            detail::object_ref(this), &spec_, iovecs, iovec_count, token);
+        sched_->work_started_for_io();
         if (wr_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&wr_);
+            sched_->post_deferred(&wr_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &wr_);
@@ -341,11 +489,8 @@ public:
                 std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
                 &remote_endpoint_, nullptr, token);
             conn_.cancelled.store(true, std::memory_order_release);
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&conn_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&conn_);
             return std::noop_coroutine();
         }
 
@@ -356,11 +501,10 @@ public:
         conn_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
             &remote_endpoint_, nullptr, token);
-        sched_->work_started();
+        sched_->work_started_for_io();
         if (conn_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&conn_);
+            sched_->post_deferred(&conn_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &conn_);
@@ -390,11 +534,10 @@ public:
         wait_op_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
             token);
-        sched_->work_started();
+        sched_->work_started_for_io();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&wait_op_);
+            sched_->post_deferred(&wait_op_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &wait_op_);
@@ -759,7 +902,9 @@ public:
     /// Cancel this acceptor's readiness wait, if one is in flight.
     void cancel_wait_op() noexcept
     {
-        wait_op_.on_cancel();
+        wait_op_.request_cancel();
+        if (this->fd_ >= 0)
+            this->sched_->cancel_ops({&wait_op_});
     }
 
     std::coroutine_handle<> accept(
@@ -769,8 +914,8 @@ public:
         std::error_code* ec,
         io_object::implementation** impl_out) override
     {
-        base_type::dispatch_or_queue(std::move(cont), ex, token, ec, impl_out);
-        return std::noop_coroutine();
+        return base_type::dispatch_or_queue(
+            std::move(cont), ex, token, ec, impl_out);
     }
 
     std::coroutine_handle<> wait(
@@ -817,11 +962,10 @@ public:
         wait_op_.prepare(
             std::move(cont), ex, ec, this->fd_, this->sched_, detail::object_ref(this),
             POLLPRI | POLLERR | POLLHUP, token);
-        this->sched_->work_started();
+        this->sched_->work_started_for_io();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(this->sched_->dispatch_mutex());
-            this->sched_->push_completed_locked(&wait_op_);
+            this->sched_->post_deferred(&wait_op_);
             return std::noop_coroutine();
         }
         uring_submit_op(*this->sched_, &wait_op_);
@@ -918,6 +1062,7 @@ public:
             acc->flush_listener();
             ::close(acc->fd_);
             acc->fd_             = -1;
+            acc->set_family(AF_UNSPEC);
             acc->local_endpoint_ = endpoint{};
         }
     }
@@ -950,6 +1095,7 @@ public:
         }
         // LCOV_EXCL_STOP
         acc.fd_ = fd;
+        acc.set_family(family);
         // Match epoll/select: IPv6 acceptors default to dual-stack
         // (v6-only=false) so they accept both IPv4 and IPv6 connections.
         if (family == AF_INET6)
@@ -982,7 +1128,10 @@ public:
         socklen_t local_len = sizeof(local);
         if (::getsockname(
                 nfd, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
+        {
             acc.local_endpoint_ = sockaddr_to_endpoint(local);
+            acc.set_family(local.ss_family);
+        }
 
         return {};
     }
@@ -1125,10 +1274,88 @@ public:
         std::error_code* ec,
         std::size_t* bytes) override
     {
+        bool const stop_now = token.stop_possible() && token.stop_requested();
+
+        capy::mutable_buffer single;
+        if (buffers.try_single(single))
+        {
+            bool const empty_buf = (single.size() == 0);
+            ssize_t n            = 0;
+            int err              = 0;
+            bool have_sync_res   = false;
+
+            if (fd_ < 0)
+            {
+                have_sync_res = true;
+                n             = -1;
+                err           = EBADF;
+            }
+            else if (stop_now || empty_buf)
+            {
+                have_sync_res = true;
+            }
+            else if (spec_.may_speculate_read())
+            {
+                n = uring_direct_read_one(fd_, single.data(), single.size());
+                if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                {
+                    have_sync_res = true;
+                    if (n < 0)
+                        err = errno;
+                    else
+                        spec_.on_read_success();
+                }
+                else
+                {
+                    spec_.on_read_exhausted();
+                }
+            }
+
+            if (have_sync_res)
+            {
+                if (sched_->try_consume_inline_budget())
+                {
+                    decode_results(
+                        ec, bytes, stop_now,
+                        err ? make_err(err) : std::error_code{},
+                        /*is_read=*/true,
+                        n < 0 ? 0u : static_cast<std::size_t>(n), empty_buf);
+                    return dispatch_coro(ex, std::move(cont));
+                }
+                rd_.prepare_single(
+                    std::move(cont), ex, ec, bytes, fd_, sched_,
+                    detail::object_ref(this), &spec_, single, token);
+                if (stop_now)
+                {
+                    rd_.cancelled.store(true, std::memory_order_release);
+                }
+                else
+                {
+                    if (err)
+                        rd_.empty_buffer = false;
+                    rd_.res = (n < 0) ? -err : static_cast<int>(n);
+                }
+                sched_->work_started_for_io();
+                sched_->post_deferred(&rd_);
+                return std::noop_coroutine();
+            }
+
+            rd_.prepare_single(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, single, token);
+            sched_->work_started_for_io();
+            if (rd_.cancelled.load(std::memory_order_acquire))
+            {
+                sched_->post_deferred(&rd_);
+                return std::noop_coroutine();
+            }
+            uring_submit_op(*sched_, &rd_);
+            return std::noop_coroutine();
+        }
+
         iovec iovecs[uring_max_iov];
-        int iovec_count = copy_to_iovec(buffers, iovecs);
-        bool stop_now   = token.stop_possible() && token.stop_requested();
-        bool empty_buf  = (iovec_count == 0);
+        int const iovec_count = copy_to_iovec(buffers, iovecs);
+        bool const empty_buf  = (iovec_count == 0);
 
         ssize_t n          = 0;
         int err            = 0;
@@ -1151,10 +1378,6 @@ public:
                 have_sync_res = true;
                 if (n < 0)
                     err = errno;
-                // Speculative read produced a definitive answer (data
-                // or non-EAGAIN error); reset the failure streak so a
-                // burst of past EAGAINs doesn't latch perma-off when
-                // the workload is in fact speculation-friendly.
                 if (n >= 0)
                     spec_.on_read_success();
             }
@@ -1175,33 +1398,31 @@ public:
                     empty_buf);
                 return dispatch_coro(ex, std::move(cont));
             }
-            rd_.prepare(
-                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
-                &spec_, buffers, token);
+            rd_.prepare_iov(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, iovecs, iovec_count, token);
             if (stop_now)
+            {
                 rd_.cancelled.store(true, std::memory_order_release);
+            }
             else
             {
                 if (err)
                     rd_.empty_buffer = false;
                 rd_.res = (n < 0) ? -err : static_cast<int>(n);
             }
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&rd_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&rd_);
             return std::noop_coroutine();
         }
 
-        rd_.prepare(
-            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
-            buffers, token);
-        sched_->work_started();
+        rd_.prepare_iov(
+            std::move(cont), ex, ec, bytes, fd_, sched_,
+            detail::object_ref(this), &spec_, iovecs, iovec_count, token);
+        sched_->work_started_for_io();
         if (rd_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&rd_);
+            sched_->post_deferred(&rd_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &rd_);
@@ -1216,10 +1437,88 @@ public:
         std::error_code* ec,
         std::size_t* bytes) override
     {
+        bool const stop_now = token.stop_possible() && token.stop_requested();
+
+        capy::mutable_buffer single;
+        if (buffers.try_single(single))
+        {
+            bool const empty_buf = (single.size() == 0);
+            ssize_t n            = 0;
+            int err              = 0;
+            bool have_sync_res   = false;
+
+            if (fd_ < 0)
+            {
+                have_sync_res = true;
+                n             = -1;
+                err           = EBADF;
+            }
+            else if (stop_now || empty_buf)
+            {
+                have_sync_res = true;
+            }
+            else if (
+                spec_.may_speculate_write() && !sched_->write_may_join_batch())
+            {
+                n = uring_direct_write_one(fd_, single.data(), single.size());
+                if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
+                {
+                    have_sync_res = true;
+                    if (n < 0)
+                        err = errno;
+                }
+                else
+                {
+                    spec_.on_write_exhausted();
+                }
+            }
+
+            if (have_sync_res)
+            {
+                if (sched_->try_consume_inline_budget())
+                {
+                    decode_results(
+                        ec, bytes, stop_now,
+                        err ? make_err(err) : std::error_code{},
+                        /*is_read=*/false,
+                        n < 0 ? 0u : static_cast<std::size_t>(n),
+                        /*empty_buffer=*/false);
+                    return dispatch_coro(ex, std::move(cont));
+                }
+                wr_.prepare_single(
+                    std::move(cont), ex, ec, bytes, fd_, sched_,
+                    detail::object_ref(this), &spec_, single, token);
+                if (stop_now)
+                {
+                    wr_.cancelled.store(true, std::memory_order_release);
+                }
+                else
+                {
+                    if (err)
+                        wr_.empty_buffer = false;
+                    wr_.res = (n < 0) ? -err : static_cast<int>(n);
+                }
+                sched_->work_started_for_io();
+                sched_->post_deferred(&wr_);
+                return std::noop_coroutine();
+            }
+
+            wr_.prepare_single(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, single, token);
+            sched_->work_started_for_io();
+            if (wr_.cancelled.load(std::memory_order_acquire))
+            {
+                sched_->post_deferred(&wr_);
+                return std::noop_coroutine();
+            }
+            uring_submit_op(*sched_, &wr_);
+            return std::noop_coroutine();
+        }
+
         iovec iovecs[uring_max_iov];
-        int iovec_count = copy_to_iovec(buffers, iovecs);
-        bool stop_now   = token.stop_possible() && token.stop_requested();
-        bool empty_buf  = (iovec_count == 0);
+        int const iovec_count = copy_to_iovec(buffers, iovecs);
+        bool const empty_buf  = (iovec_count == 0);
 
         ssize_t n          = 0;
         int err            = 0;
@@ -1263,33 +1562,31 @@ public:
                     /*empty_buffer=*/false);
                 return dispatch_coro(ex, std::move(cont));
             }
-            wr_.prepare(
-                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
-                &spec_, buffers, token);
+            wr_.prepare_iov(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, iovecs, iovec_count, token);
             if (stop_now)
+            {
                 wr_.cancelled.store(true, std::memory_order_release);
+            }
             else
             {
                 if (err)
                     wr_.empty_buffer = false;
                 wr_.res = (n < 0) ? -err : static_cast<int>(n);
             }
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&wr_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&wr_);
             return std::noop_coroutine();
         }
 
-        wr_.prepare(
-            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
-            buffers, token);
-        sched_->work_started();
+        wr_.prepare_iov(
+            std::move(cont), ex, ec, bytes, fd_, sched_,
+            detail::object_ref(this), &spec_, iovecs, iovec_count, token);
+        sched_->work_started_for_io();
         if (wr_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&wr_);
+            sched_->post_deferred(&wr_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &wr_);
@@ -1318,28 +1615,25 @@ public:
             }
             conn_.addrlen = to_sockaddr(ep, conn_.addr);
             conn_.prepare(
-                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
-                &remote_endpoint_, &local_endpoint_, token);
+                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
+                ep, &remote_endpoint_, nullptr, token);
             conn_.cancelled.store(true, std::memory_order_release);
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&conn_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&conn_);
             return std::noop_coroutine();
         }
 
         // A speculative ::connect would leave the fd in EINPROGRESS and
         // a subsequent IORING_OP_CONNECT would see EALREADY — avoid.
-        conn_.addrlen = to_sockaddr(ep, conn_.addr);
+        conn_.addrlen         = to_sockaddr(ep, conn_.addr);
+        conn_.local_state_out = &local_endpoint_state_;
         conn_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
-            &remote_endpoint_, &local_endpoint_, token);
-        sched_->work_started();
+            &remote_endpoint_, nullptr, token);
+        sched_->work_started_for_io();
         if (conn_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&conn_);
+            sched_->post_deferred(&conn_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &conn_);
@@ -1369,11 +1663,10 @@ public:
         wait_op_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
             token);
-        sched_->work_started();
+        sched_->work_started_for_io();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&wait_op_);
+            sched_->post_deferred(&wait_op_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &wait_op_);
@@ -1405,7 +1698,7 @@ public:
         int fd           = fd_;
         fd_              = -1;
         family_          = AF_UNSPEC;
-        local_endpoint_  = corosio::local_endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = corosio::local_endpoint{};
         remote_endpoint_state_.store(
             endpoint_state::unresolved, std::memory_order_release);
@@ -1433,7 +1726,7 @@ public:
             fd_ = -1;
         }
         family_          = AF_UNSPEC;
-        local_endpoint_  = corosio::local_endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = corosio::local_endpoint{};
         remote_endpoint_state_.store(
             endpoint_state::unresolved, std::memory_order_release);
@@ -1453,7 +1746,7 @@ public:
         BOOST_COROSIO_ASSERT(fd_ == -1);
         // A connect completing on another thread while the socket closed
         // can still have written these.
-        local_endpoint_  = corosio::local_endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = corosio::local_endpoint{};
         remote_endpoint_state_.store(
             endpoint_state::unresolved, std::memory_order_relaxed);
@@ -1575,7 +1868,10 @@ public:
         socklen_t local_len = sizeof(local);
         if (::getsockname(
                 sock.fd_, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
-            sock.local_endpoint_ = sockaddr_to_local_endpoint(local, local_len);
+            sock.set_local_endpoint(
+                sockaddr_to_local_endpoint(local, local_len));
+        else
+            sock.set_local_endpoint(corosio::local_endpoint{});
 
         sockaddr_storage remote{};
         socklen_t remote_len = sizeof(remote);
@@ -1594,9 +1890,8 @@ public:
     /** Wrap an already-accepted fd as a new socket impl.
 
         Called by the acceptor service after `accept(2)` returns a
-        connected fd. Captures the local endpoint via `getsockname` and
-        marks the remote endpoint `lazy_pending` for `getpeername` on
-        first access.
+        connected fd. Marks both endpoints `lazy_pending` for
+        first-access resolution.
 
         @param fd Accepted file descriptor (must be non-blocking).
         @return Raw pointer to the registered impl.
@@ -1606,15 +1901,10 @@ public:
         auto* p    = this->acquire_impl();
         p->fd_     = fd;
         p->family_ = AF_UNIX;
+        p->mark_local_endpoint_lazy();
         p->remote_endpoint_state_.store(
             uring_local_stream_socket::endpoint_state::lazy_pending,
             std::memory_order_release);
-
-        sockaddr_storage local{};
-        socklen_t len = sizeof(local);
-        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &len) == 0)
-            p->local_endpoint_ = sockaddr_to_local_endpoint(local, len);
-
         return p;
     }
 };
@@ -1675,7 +1965,9 @@ public:
     /// Cancel this acceptor's readiness wait, if one is in flight.
     void cancel_wait_op() noexcept
     {
-        wait_op_.on_cancel();
+        wait_op_.request_cancel();
+        if (this->fd_ >= 0)
+            this->sched_->cancel_ops({&wait_op_});
     }
 
     std::coroutine_handle<> accept(
@@ -1685,8 +1977,8 @@ public:
         std::error_code* ec,
         io_object::implementation** impl_out) override
     {
-        base_type::dispatch_or_queue(std::move(cont), ex, token, ec, impl_out);
-        return std::noop_coroutine();
+        return base_type::dispatch_or_queue(
+            std::move(cont), ex, token, ec, impl_out);
     }
 
     std::coroutine_handle<> wait(
@@ -1733,11 +2025,10 @@ public:
         wait_op_.prepare(
             std::move(cont), ex, ec, this->fd_, this->sched_, detail::object_ref(this),
             POLLPRI | POLLERR | POLLHUP, token);
-        this->sched_->work_started();
+        this->sched_->work_started_for_io();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(this->sched_->dispatch_mutex());
-            this->sched_->push_completed_locked(&wait_op_);
+            this->sched_->post_deferred(&wait_op_);
             return std::noop_coroutine();
         }
         uring_submit_op(*this->sched_, &wait_op_);
@@ -1831,6 +2122,7 @@ public:
             acc->flush_listener();
             ::close(acc->fd_);
             acc->fd_             = -1;
+            acc->set_family(AF_UNSPEC);
             acc->local_endpoint_ = corosio::local_endpoint{};
         }
     }
@@ -1863,6 +2155,7 @@ public:
         }
         // LCOV_EXCL_STOP
         acc.fd_ = fd;
+        acc.set_family(AF_UNIX);
         return {};
     }
 
@@ -1883,6 +2176,7 @@ public:
             return ec;
 
         acc.adopt_listening_fd(nfd);
+        acc.set_family(AF_UNIX);
 
         acc.local_endpoint_ = corosio::local_endpoint{};
         sockaddr_storage local{};
@@ -2098,28 +2392,25 @@ public:
             }
             conn_.addrlen = to_sockaddr(ep, this->native_family(), conn_.addr);
             conn_.prepare(
-                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
-                &remote_endpoint_, &local_endpoint_, token);
+                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
+                ep, &remote_endpoint_, nullptr, token);
             conn_.cancelled.store(true, std::memory_order_release);
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&conn_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&conn_);
             return std::noop_coroutine();
         }
 
         // io_uring's IORING_OP_CONNECT re-invokes connect(2) internally;
         // a prior speculative ::connect would leave EINPROGRESS → EALREADY.
         conn_.addrlen = to_sockaddr(ep, this->native_family(), conn_.addr);
+        conn_.local_state_out = &local_endpoint_state_;
         conn_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
-            &remote_endpoint_, &local_endpoint_, token);
-        sched_->work_started();
+            &remote_endpoint_, nullptr, token);
+        sched_->work_started_for_io();
         if (conn_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&conn_);
+            sched_->post_deferred(&conn_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &conn_);
@@ -2149,11 +2440,10 @@ public:
         wait_op_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
             token);
-        sched_->work_started();
+        sched_->work_started_for_io();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&wait_op_);
+            sched_->post_deferred(&wait_op_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &wait_op_);
@@ -2185,7 +2475,7 @@ public:
         int fd           = fd_;
         fd_              = -1;
         family_          = AF_UNSPEC;
-        local_endpoint_  = endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = endpoint{};
         return fd;
     }
@@ -2212,7 +2502,7 @@ public:
             fd_ = -1;
         }
         family_          = AF_UNSPEC;
-        local_endpoint_  = endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = endpoint{};
     }
 
@@ -2234,7 +2524,7 @@ public:
         BOOST_COROSIO_ASSERT(fd_ == -1);
         // A connect completing on another thread while the socket closed
         // can still have written these.
-        local_endpoint_  = endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = endpoint{};
         BOOST_COROSIO_ASSERT(!conn_.stop_cb);
         BOOST_COROSIO_ASSERT(!send_.stop_cb);
@@ -2308,30 +2598,27 @@ private:
                     /*empty_buffer=*/false);
                 return dispatch_coro(ex, std::move(cont));
             }
-            send_.prepare(
-                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
-                &spec_, buffers, dest_len, dest_storage,
-                to_native_msg_flags(flags), token);
+            send_.prepare_iov(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, iovecs, iovec_count, dest_len,
+                dest_storage, to_native_msg_flags(flags), token);
             if (stop_now)
                 send_.cancelled.store(true, std::memory_order_release);
             else
                 send_.res = (n < 0) ? -err : static_cast<int>(n);
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&send_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&send_);
             return std::noop_coroutine();
         }
 
-        send_.prepare(
-            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
-            buffers, dest_len, dest_storage, to_native_msg_flags(flags), token);
-        sched_->work_started();
+        send_.prepare_iov(
+            std::move(cont), ex, ec, bytes, fd_, sched_,
+            detail::object_ref(this), &spec_, iovecs, iovec_count, dest_len,
+            dest_storage, to_native_msg_flags(flags), token);
+        sched_->work_started_for_io();
         if (send_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&send_);
+            sched_->post_deferred(&send_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &send_);
@@ -2400,42 +2687,38 @@ private:
                     *source_out = sockaddr_to_endpoint(src_storage);
                 return dispatch_coro(ex, std::move(cont));
             }
-            recv_.prepare(
-                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
-                &spec_, buffers, source_out,
-                want_source ? &write_ip_source : nullptr,
+            recv_.prepare_iov(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, iovecs, iovec_count,
+                source_out, want_source ? &write_ip_source : nullptr,
                 to_native_msg_flags(flags), token);
             if (stop_now)
+            {
                 recv_.cancelled.store(true, std::memory_order_release);
+            }
             else
             {
                 recv_.res = (n < 0) ? -err : static_cast<int>(n);
-                // Hand the speculative source over to do_handler's
-                // source_writer so it translates into source_out the same
-                // way the kernel-completed path would.
                 if (n >= 0 && want_source)
                 {
-                    recv_.source_storage = src_storage;
-                    recv_.source_len     = src_namelen;
+                    recv_.source_storage  = src_storage;
+                    recv_.msg.msg_namelen = src_namelen;
                 }
             }
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&recv_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&recv_);
             return std::noop_coroutine();
         }
 
-        recv_.prepare(
-            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
-            buffers, source_out, want_source ? &write_ip_source : nullptr,
+        recv_.prepare_iov(
+            std::move(cont), ex, ec, bytes, fd_, sched_,
+            detail::object_ref(this), &spec_, iovecs, iovec_count, source_out,
+            want_source ? &write_ip_source : nullptr,
             to_native_msg_flags(flags), token);
-        sched_->work_started();
+        sched_->work_started_for_io();
         if (recv_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&recv_);
+            sched_->post_deferred(&recv_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &recv_);
@@ -2548,7 +2831,7 @@ public:
 
         sock.fd_ = nfd;
 
-        sock.local_endpoint_  = endpoint{};
+        sock.reset_local_endpoint();
         sock.remote_endpoint_ = endpoint{};
 
         sockaddr_storage local{};
@@ -2556,8 +2839,8 @@ public:
         if (::getsockname(
                 sock.fd_, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
         {
-            sock.local_endpoint_ = sockaddr_to_endpoint(local);
-            sock.family_         = local.ss_family;
+            sock.set_local_endpoint(sockaddr_to_endpoint(local));
+            sock.family_ = local.ss_family;
         }
 
         sockaddr_storage remote{};
@@ -2589,7 +2872,9 @@ public:
         socklen_t local_len = sizeof(local);
         if (::getsockname(
                 sock.fd_, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
-            sock.local_endpoint_ = sockaddr_to_endpoint(local);
+            sock.set_local_endpoint(sockaddr_to_endpoint(local));
+        else
+            sock.set_local_endpoint(endpoint{});
         return {};
     }
 };
@@ -2743,28 +3028,25 @@ public:
             }
             conn_.addrlen = to_sockaddr(ep, conn_.addr);
             conn_.prepare(
-                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
-                &remote_endpoint_, &local_endpoint_, token);
+                std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
+                ep, &remote_endpoint_, nullptr, token);
             conn_.cancelled.store(true, std::memory_order_release);
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&conn_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&conn_);
             return std::noop_coroutine();
         }
 
         // io_uring's IORING_OP_CONNECT re-invokes connect(2) internally;
         // a prior speculative ::connect would leave EINPROGRESS → EALREADY.
-        conn_.addrlen = to_sockaddr(ep, conn_.addr);
+        conn_.addrlen         = to_sockaddr(ep, conn_.addr);
+        conn_.local_state_out = &local_endpoint_state_;
         conn_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), ep,
-            &remote_endpoint_, &local_endpoint_, token);
-        sched_->work_started();
+            &remote_endpoint_, nullptr, token);
+        sched_->work_started_for_io();
         if (conn_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&conn_);
+            sched_->post_deferred(&conn_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &conn_);
@@ -2794,11 +3076,10 @@ public:
         wait_op_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this), poll_flags,
             token);
-        sched_->work_started();
+        sched_->work_started_for_io();
         if (wait_op_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&wait_op_);
+            sched_->post_deferred(&wait_op_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &wait_op_);
@@ -2831,7 +3112,7 @@ public:
         int fd           = fd_;
         fd_              = -1;
         family_          = AF_UNSPEC;
-        local_endpoint_  = corosio::local_endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = corosio::local_endpoint{};
         return fd;
     }
@@ -2858,7 +3139,7 @@ public:
             fd_ = -1;
         }
         family_          = AF_UNSPEC;
-        local_endpoint_  = corosio::local_endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = corosio::local_endpoint{};
     }
 
@@ -2876,7 +3157,7 @@ public:
         BOOST_COROSIO_ASSERT(fd_ == -1);
         // A connect completing on another thread while the socket closed
         // can still have written these.
-        local_endpoint_  = corosio::local_endpoint{};
+        this->reset_local_endpoint();
         remote_endpoint_ = corosio::local_endpoint{};
         BOOST_COROSIO_ASSERT(!conn_.stop_cb);
         BOOST_COROSIO_ASSERT(!send_.stop_cb);
@@ -2904,7 +3185,10 @@ public:
         socklen_t local_len = sizeof(local);
         if (::getsockname(
                 fd_, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
-            local_endpoint_ = sockaddr_to_local_endpoint(local, local_len);
+            this->set_local_endpoint(
+                sockaddr_to_local_endpoint(local, local_len));
+        else
+            this->set_local_endpoint(corosio::local_endpoint{});
         return {};
     }
     // LCOV_EXCL_STOP
@@ -2968,30 +3252,27 @@ private:
                     /*empty_buffer=*/false);
                 return dispatch_coro(ex, std::move(cont));
             }
-            send_.prepare(
-                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
-                &spec_, buffers, dest_len, dest_storage,
-                to_native_msg_flags(flags), token);
+            send_.prepare_iov(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, iovecs, iovec_count, dest_len,
+                dest_storage, to_native_msg_flags(flags), token);
             if (stop_now)
                 send_.cancelled.store(true, std::memory_order_release);
             else
                 send_.res = (n < 0) ? -err : static_cast<int>(n);
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&send_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&send_);
             return std::noop_coroutine();
         }
 
-        send_.prepare(
-            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
-            buffers, dest_len, dest_storage, to_native_msg_flags(flags), token);
-        sched_->work_started();
+        send_.prepare_iov(
+            std::move(cont), ex, ec, bytes, fd_, sched_,
+            detail::object_ref(this), &spec_, iovecs, iovec_count, dest_len,
+            dest_storage, to_native_msg_flags(flags), token);
+        sched_->work_started_for_io();
         if (send_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&send_);
+            sched_->post_deferred(&send_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &send_);
@@ -3061,42 +3342,38 @@ private:
                         sockaddr_to_local_endpoint(src_storage, src_namelen);
                 return dispatch_coro(ex, std::move(cont));
             }
-            recv_.prepare(
-                std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this),
-                &spec_, buffers, source_out,
-                want_source ? &write_local_source : nullptr,
+            recv_.prepare_iov(
+                std::move(cont), ex, ec, bytes, fd_, sched_,
+                detail::object_ref(this), &spec_, iovecs, iovec_count,
+                source_out, want_source ? &write_local_source : nullptr,
                 to_native_msg_flags(flags), token);
             if (stop_now)
+            {
                 recv_.cancelled.store(true, std::memory_order_release);
+            }
             else
             {
                 recv_.res = (n < 0) ? -err : static_cast<int>(n);
-                // Hand the speculative source over to do_handler's
-                // source_writer so it translates into source_out the same
-                // way the kernel-completed path would.
                 if (n >= 0 && want_source)
                 {
-                    recv_.source_storage = src_storage;
-                    recv_.source_len     = src_namelen;
+                    recv_.source_storage  = src_storage;
+                    recv_.msg.msg_namelen = src_namelen;
                 }
             }
-            sched_->work_started();
-            {
-                uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-                sched_->push_completed_locked(&recv_);
-            }
+            sched_->work_started_for_io();
+            sched_->post_deferred(&recv_);
             return std::noop_coroutine();
         }
 
-        recv_.prepare(
-            std::move(cont), ex, ec, bytes, fd_, sched_, detail::object_ref(this), &spec_,
-            buffers, source_out, want_source ? &write_local_source : nullptr,
+        recv_.prepare_iov(
+            std::move(cont), ex, ec, bytes, fd_, sched_,
+            detail::object_ref(this), &spec_, iovecs, iovec_count, source_out,
+            want_source ? &write_local_source : nullptr,
             to_native_msg_flags(flags), token);
-        sched_->work_started();
+        sched_->work_started_for_io();
         if (recv_.cancelled.load(std::memory_order_acquire))
         {
-            uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-            sched_->push_completed_locked(&recv_);
+            sched_->post_deferred(&recv_);
             return std::noop_coroutine();
         }
         uring_submit_op(*sched_, &recv_);
@@ -3212,7 +3489,10 @@ public:
         socklen_t local_len = sizeof(local);
         if (::getsockname(
                 sock.fd_, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
-            sock.local_endpoint_ = sockaddr_to_local_endpoint(local, local_len);
+            sock.set_local_endpoint(
+                sockaddr_to_local_endpoint(local, local_len));
+        else
+            sock.set_local_endpoint(corosio::local_endpoint{});
 
         sockaddr_storage remote{};
         socklen_t remote_len = sizeof(remote);
@@ -3245,7 +3525,10 @@ public:
         socklen_t local_len = sizeof(local);
         if (::getsockname(
                 sock.fd_, reinterpret_cast<sockaddr*>(&local), &local_len) == 0)
-            sock.local_endpoint_ = sockaddr_to_local_endpoint(local, local_len);
+            sock.set_local_endpoint(
+                sockaddr_to_local_endpoint(local, local_len));
+        else
+            sock.set_local_endpoint(corosio::local_endpoint{});
         return {};
     }
 };

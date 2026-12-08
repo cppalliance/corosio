@@ -291,22 +291,20 @@ uring_stream_file::read_some(
     rd_.prepare(
         std::move(cont), ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
         detail::object_ref(this), buffers, token);
-    sched_->work_started();
+    sched_->work_started_for_io();
 
     // Closed-object contract outranks the zero-length no-op.
     if (fd_ < 0)
     {
         rd_.empty_buffer = false;
         rd_.res          = -EBADF;
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(&rd_);
+        sched_->post_deferred(&rd_);
         return std::noop_coroutine();
     }
 
     if (rd_.empty_buffer || rd_.cancelled.load(std::memory_order_acquire))
     {
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(&rd_);
+        sched_->post_deferred(&rd_);
         return std::noop_coroutine();
     }
 
@@ -326,22 +324,20 @@ uring_stream_file::write_some(
     wr_.prepare(
         std::move(cont), ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
         detail::object_ref(this), buffers, token);
-    sched_->work_started();
+    sched_->work_started_for_io();
 
     // Closed-object contract outranks the zero-length no-op.
     if (fd_ < 0)
     {
         wr_.empty_buffer = false;
         wr_.res          = -EBADF;
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(&wr_);
+        sched_->post_deferred(&wr_);
         return std::noop_coroutine();
     }
 
     if (wr_.empty_buffer || wr_.cancelled.load(std::memory_order_acquire))
     {
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(&wr_);
+        sched_->post_deferred(&wr_);
         return std::noop_coroutine();
     }
 

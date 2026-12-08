@@ -27,17 +27,6 @@
 
 namespace boost::corosio::detail {
 
-/** Scatter-gather file read via `IORING_OP_READV`.
-
-    Stream files pass `offset == -1` so the kernel uses (and updates)
-    the fd's `f_pos`, matching POSIX `read(2)` semantics. Random-
-    access files pass an explicit caller-supplied offset.
-
-    @par Handler dispatch
-    `do_cqe` captures `res`/`cqe_flags` and queues self into `local`;
-    `do_handler` runs from the scheduler queue and resumes the
-    coroutine.
-*/
 /// Shared state and submission logic for file read ops. Concrete
 /// subclasses pick a `do_handler` that matches their storage model:
 /// `uring_file_read_op` for embedded slots (stream_file), and
@@ -52,8 +41,9 @@ struct uring_file_read_op_base : uring_op
     std::int64_t offset = -1; // -1 means kernel f_pos
 
 protected:
-    explicit uring_file_read_op_base(func_type handler) noexcept
-        : uring_op(handler, &do_cqe, &do_prep)
+    template<func_type Fn>
+    explicit uring_file_read_op_base(uring_handler_tag<Fn> tag) noexcept
+        : uring_op(tag)
     {
         is_read = true;
     }
@@ -86,7 +76,6 @@ public:
         sched_       = scheduler;
         object_ref_  = std::move(impl);
         res          = 0;
-        cqe_flags    = 0;
         iovec_count  = copy_to_iovec(buffers, iovecs);
         empty_buffer = (iovec_count == 0);
         start(token);
@@ -98,19 +87,6 @@ public:
         ::io_uring_prep_readv(
             sqe, self->fd, self->iovecs, self->iovec_count,
             static_cast<__u64>(self->offset));
-    }
-
-    static void
-    do_cqe(
-        uring_op* base,
-        int res,
-        unsigned flags,
-        capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_file_read_op_base*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        local.push(self);
     }
 
     /// Fill ec_out and bytes_out from the completion.
@@ -128,7 +104,10 @@ public:
 /// the impl owns this slot.
 struct uring_file_read_op : uring_file_read_op_base
 {
-    uring_file_read_op() noexcept : uring_file_read_op_base(&do_handler) {}
+    uring_file_read_op() noexcept
+        : uring_file_read_op_base(uring_handler_tag<&do_handler>{})
+    {
+    }
 
     static void do_handler(
         void* owner,
@@ -139,9 +118,6 @@ struct uring_file_read_op : uring_file_read_op_base
         auto* self = static_cast<uring_file_read_op*>(base);
         if (coro_drain_if_shutdown(owner, self))
             return;
-
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
 
         uring_set_result(self, /*is_read=*/true, self->empty_buffer);
         if (self->bytes_out)
@@ -157,7 +133,7 @@ struct uring_file_read_op : uring_file_read_op_base
 struct uring_random_access_read_op : uring_file_read_op_base
 {
     uring_random_access_read_op() noexcept
-        : uring_file_read_op_base(&do_handler)
+        : uring_file_read_op_base(uring_handler_tag<&do_handler>{})
     {
     }
 
@@ -206,8 +182,9 @@ struct uring_file_write_op_base : uring_op
     std::int64_t offset = -1;
 
 protected:
-    explicit uring_file_write_op_base(func_type handler) noexcept
-        : uring_op(handler, &do_cqe, &do_prep)
+    template<func_type Fn>
+    explicit uring_file_write_op_base(uring_handler_tag<Fn> tag) noexcept
+        : uring_op(tag)
     {
     }
 
@@ -237,7 +214,6 @@ public:
         sched_       = scheduler;
         object_ref_  = std::move(impl);
         res          = 0;
-        cqe_flags    = 0;
         iovec_count  = copy_to_iovec(buffers, iovecs);
         empty_buffer = (iovec_count == 0);
         start(token);
@@ -249,19 +225,6 @@ public:
         ::io_uring_prep_writev(
             sqe, self->fd, self->iovecs, self->iovec_count,
             static_cast<__u64>(self->offset));
-    }
-
-    static void
-    do_cqe(
-        uring_op* base,
-        int res,
-        unsigned flags,
-        capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_file_write_op_base*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        local.push(self);
     }
 
     /// Fill ec_out and bytes_out from the completion.
@@ -277,7 +240,10 @@ public:
 /// Embedded file write op for stream_file.
 struct uring_file_write_op : uring_file_write_op_base
 {
-    uring_file_write_op() noexcept : uring_file_write_op_base(&do_handler) {}
+    uring_file_write_op() noexcept
+        : uring_file_write_op_base(uring_handler_tag<&do_handler>{})
+    {
+    }
 
     static void do_handler(
         void* owner,
@@ -288,9 +254,6 @@ struct uring_file_write_op : uring_file_write_op_base
         auto* self = static_cast<uring_file_write_op*>(base);
         if (coro_drain_if_shutdown(owner, self))
             return;
-
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
 
         uring_set_result(self, /*is_read=*/false, self->empty_buffer);
         if (self->bytes_out)
@@ -304,7 +267,7 @@ struct uring_file_write_op : uring_file_write_op_base
 struct uring_random_access_write_op : uring_file_write_op_base
 {
     uring_random_access_write_op() noexcept
-        : uring_file_write_op_base(&do_handler)
+        : uring_file_write_op_base(uring_handler_tag<&do_handler>{})
     {
     }
 

@@ -94,7 +94,7 @@ class BOOST_COROSIO_DECL uring_random_access_file final
 
         pooled_op() noexcept
         {
-            this->func_ = &do_pooled_handler;
+            this->template bind_handler<&do_pooled_handler>();
         }
 
         static void do_pooled_handler(
@@ -378,15 +378,14 @@ uring_random_access_file::read_some_at(
         std::move(cont), ex, ec, bytes, fd_,
         static_cast<std::int64_t>(user_offset), sched_,
         detail::object_ref(this), buffers, token);
-    sched_->work_started();
+    sched_->work_started_for_io();
 
     // Closed-object contract outranks the zero-length no-op.
     if (fd_ < 0)
     {
         op->empty_buffer = false;
         op->res          = -EBADF;
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(op);
+        sched_->post_deferred(op);
         return std::noop_coroutine();
     }
 
@@ -395,16 +394,14 @@ uring_random_access_file::read_some_at(
     {
         op->empty_buffer = false;
         op->res          = -EINVAL;
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(op);
+        sched_->post_deferred(op);
         return std::noop_coroutine();
     }
 
     if (op->empty_buffer ||
         op->cancelled.load(std::memory_order_acquire))
     {
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(op);
+        sched_->post_deferred(op);
         return std::noop_coroutine();
     }
 
@@ -427,15 +424,14 @@ uring_random_access_file::write_some_at(
         std::move(cont), ex, ec, bytes, fd_,
         static_cast<std::int64_t>(user_offset), sched_,
         detail::object_ref(this), buffers, token);
-    sched_->work_started();
+    sched_->work_started_for_io();
 
     // Closed-object contract outranks the zero-length no-op.
     if (fd_ < 0)
     {
         op->empty_buffer = false;
         op->res          = -EBADF;
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(op);
+        sched_->post_deferred(op);
         return std::noop_coroutine();
     }
 
@@ -444,16 +440,14 @@ uring_random_access_file::write_some_at(
     {
         op->empty_buffer = false;
         op->res          = -EINVAL;
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(op);
+        sched_->post_deferred(op);
         return std::noop_coroutine();
     }
 
     if (op->empty_buffer ||
         op->cancelled.load(std::memory_order_acquire))
     {
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(op);
+        sched_->post_deferred(op);
         return std::noop_coroutine();
     }
 

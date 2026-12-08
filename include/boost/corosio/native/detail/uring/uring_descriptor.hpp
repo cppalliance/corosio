@@ -116,9 +116,9 @@ struct uring_descriptor_read_op final : uring_file_read_op_base
     /// Set by do_prep when the op was abandoned before its SQE was built.
     bool abandoned = false;
 
-    uring_descriptor_read_op() noexcept : uring_file_read_op_base(&do_handler)
+    uring_descriptor_read_op() noexcept
+        : uring_file_read_op_base(uring_handler_tag<&do_handler>{})
     {
-        prep_func = &do_prep;
     }
 
     static void do_prep(uring_op* base, ::io_uring_sqe* sqe) noexcept
@@ -157,9 +157,9 @@ struct uring_descriptor_write_op final : uring_file_write_op_base
     /// Set by do_prep when the op was abandoned before its SQE was built.
     bool abandoned = false;
 
-    uring_descriptor_write_op() noexcept : uring_file_write_op_base(&do_handler)
+    uring_descriptor_write_op() noexcept
+        : uring_file_write_op_base(uring_handler_tag<&do_handler>{})
     {
-        prep_func = &do_prep;
     }
 
     static void do_prep(uring_op* base, ::io_uring_sqe* sqe) noexcept
@@ -291,20 +291,20 @@ public:
             std::move(cont), ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
             detail::object_ref(this), buffers, token);
         arm_slot(rd_);
-        sched_->work_started();
+        sched_->work_started_for_io();
 
         // Closed-object contract outranks the zero-length no-op.
         if (fd_ < 0)
         {
             rd_.empty_buffer = false;
             rd_.res          = -EBADF;
-            push_completed(&rd_);
+            sched_->post_deferred(&rd_);
             return std::noop_coroutine();
         }
 
         if (rd_.empty_buffer || rd_.cancelled.load(std::memory_order_acquire))
         {
-            push_completed(&rd_);
+            sched_->post_deferred(&rd_);
             return std::noop_coroutine();
         }
 
@@ -324,19 +324,19 @@ public:
             std::move(cont), ex, ec, bytes, fd_, /*file_offset=*/-1, sched_,
             detail::object_ref(this), buffers, token);
         arm_slot(wr_);
-        sched_->work_started();
+        sched_->work_started_for_io();
 
         if (fd_ < 0)
         {
             wr_.empty_buffer = false;
             wr_.res          = -EBADF;
-            push_completed(&wr_);
+            sched_->post_deferred(&wr_);
             return std::noop_coroutine();
         }
 
         if (wr_.empty_buffer || wr_.cancelled.load(std::memory_order_acquire))
         {
-            push_completed(&wr_);
+            sched_->post_deferred(&wr_);
             return std::noop_coroutine();
         }
 
@@ -376,12 +376,12 @@ public:
         op->prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
             poll_flags, token);
-        sched_->work_started();
+        sched_->work_started_for_io();
 
         if (fd_ < 0)
         {
             op->res = -EBADF;
-            push_completed(op);
+            sched_->post_deferred(op);
             return std::noop_coroutine();
         }
 
@@ -390,13 +390,13 @@ public:
         if (w == wait_type::error && !pollable_)
         {
             op->res = -EOPNOTSUPP;
-            push_completed(op);
+            sched_->post_deferred(op);
             return std::noop_coroutine();
         }
 
         if (op->cancelled.load(std::memory_order_acquire))
         {
-            push_completed(op);
+            sched_->post_deferred(op);
             return std::noop_coroutine();
         }
 
@@ -508,13 +508,6 @@ private:
         op.abandoned = false;
         op.epoch     = epoch_.load(std::memory_order_acquire);
     }
-
-    /// Queue an already-counted op for the next dispatch cycle.
-    void push_completed(scheduler_op* op) noexcept
-    {
-        uring_scheduler::lock_type lock(sched_->dispatch_mutex());
-        sched_->push_completed_locked(op);
-    }
 };
 
 // --- Deferred implementations (need uring_descriptor complete) ---
@@ -595,9 +588,6 @@ uring_descriptor_read_op::do_handler(
     if (coro_drain_if_shutdown(owner, self))
         return;
 
-    if (self->sched_)
-        self->sched_->reset_inline_budget();
-
     uring_set_result(self, /*is_read=*/true, self->empty_buffer);
     if (self->bytes_out)
         *self->bytes_out =
@@ -618,9 +608,6 @@ uring_descriptor_write_op::do_handler(
 
     if (coro_drain_if_shutdown(owner, self))
         return;
-
-    if (self->sched_)
-        self->sched_->reset_inline_budget();
 
     uring_set_result(self, /*is_read=*/false, self->empty_buffer);
     if (self->bytes_out)

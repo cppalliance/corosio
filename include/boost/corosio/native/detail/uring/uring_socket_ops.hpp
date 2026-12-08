@@ -41,6 +41,32 @@
 
 namespace boost::corosio::detail {
 
+/** Read directly from a socket using a single flat buffer. */
+inline ssize_t
+uring_direct_read_one(int fd, void* data, std::size_t len) noexcept
+{
+    ssize_t n;
+    do
+    {
+        n = ::recv(fd, data, len, 0);
+    }
+    while (n < 0 && errno == EINTR);
+    return n;
+}
+
+/** Write directly to a socket using a single flat buffer. */
+inline ssize_t
+uring_direct_write_one(int fd, void const* data, std::size_t len) noexcept
+{
+    ssize_t n;
+    do
+    {
+        n = ::send(fd, data, len, MSG_NOSIGNAL);
+    }
+    while (n < 0 && errno == EINTR);
+    return n;
+}
+
 /** Read directly from a socket, retrying on `EINTR`.
 
     A single buffer uses `recv`, which skips the VFS layer and the
@@ -162,9 +188,76 @@ struct uring_read_op : uring_op
     int fd                                = -1;
     detail::speculative_state* spec_state = nullptr;
 
-    uring_read_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep)
+    uring_read_op() noexcept : uring_op(uring_handler_tag<&do_handler>{})
     {
         is_read = true;
+    }
+
+    /** Reset and initialize with an already-extracted single buffer. */
+    void prepare_single(
+        capy::coro_chain&& awaiting,
+        capy::executor_ref executor,
+        std::error_code* ec,
+        std::size_t* bytes,
+        int file_descriptor,
+        uring_scheduler* scheduler,
+        detail::object_ref impl,
+        detail::speculative_state* spec,
+        capy::mutable_buffer single,
+        std::stop_token const& token) noexcept
+    {
+        cont        = std::move(awaiting);
+        ex          = executor;
+        ec_out      = ec;
+        bytes_out   = bytes;
+        fd          = file_descriptor;
+        sched_      = scheduler;
+        object_ref_ = std::move(impl);
+        spec_state  = spec;
+        res         = 0;
+        if (single.size() != 0)
+        {
+            iovecs[0].iov_base = single.data();
+            iovecs[0].iov_len  = single.size();
+            iovec_count        = 1;
+            empty_buffer       = false;
+        }
+        else
+        {
+            iovec_count  = 0;
+            empty_buffer = true;
+        }
+        start(token);
+    }
+
+    /** Reset and initialize with pre-built `iovec` entries. */
+    void prepare_iov(
+        capy::coro_chain&& awaiting,
+        capy::executor_ref executor,
+        std::error_code* ec,
+        std::size_t* bytes,
+        int file_descriptor,
+        uring_scheduler* scheduler,
+        detail::object_ref impl,
+        detail::speculative_state* spec,
+        iovec const* src_iov,
+        int src_count,
+        std::stop_token const& token) noexcept
+    {
+        cont        = std::move(awaiting);
+        ex          = executor;
+        ec_out      = ec;
+        bytes_out   = bytes;
+        fd          = file_descriptor;
+        sched_      = scheduler;
+        object_ref_ = std::move(impl);
+        spec_state  = spec;
+        res         = 0;
+        iovec_count = src_count;
+        for (int i = 0; i < src_count; ++i)
+            iovecs[i] = src_iov[i];
+        empty_buffer = (src_count == 0);
+        start(token);
     }
 
     /** Reset and initialize for a new submission.
@@ -196,7 +289,6 @@ struct uring_read_op : uring_op
         object_ref_  = std::move(impl);
         spec_state   = spec;
         res          = 0;
-        cqe_flags    = 0;
         iovec_count  = copy_to_iovec(buffers, iovecs);
         empty_buffer = (iovec_count == 0);
         start(token);
@@ -222,15 +314,6 @@ struct uring_read_op : uring_op
         }
     }
 
-    static void
-    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_read_op*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        local.push(self);
-    }
-
     static void do_handler(
         void* owner,
         scheduler_op* base,
@@ -240,9 +323,6 @@ struct uring_read_op : uring_op
         auto* self = static_cast<uring_read_op*>(base);
         if (coro_drain_if_shutdown(owner, self))
             return;
-
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
 
         uring_set_result(self, true, self->empty_buffer);
 
@@ -270,7 +350,80 @@ struct uring_write_op : uring_op
     msghdr msg{};
     detail::speculative_state* spec_state = nullptr;
 
-    uring_write_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep) {}
+    uring_write_op() noexcept : uring_op(uring_handler_tag<&do_handler>{}) {}
+
+    /** Reset and initialize with an already-extracted single buffer. */
+    void prepare_single(
+        capy::coro_chain&& awaiting,
+        capy::executor_ref executor,
+        std::error_code* ec,
+        std::size_t* bytes,
+        int file_descriptor,
+        uring_scheduler* scheduler,
+        detail::object_ref impl,
+        detail::speculative_state* spec,
+        capy::mutable_buffer single,
+        std::stop_token const& token) noexcept
+    {
+        cont        = std::move(awaiting);
+        ex          = executor;
+        ec_out      = ec;
+        bytes_out   = bytes;
+        fd          = file_descriptor;
+        sched_      = scheduler;
+        object_ref_ = std::move(impl);
+        spec_state  = spec;
+        res         = 0;
+        if (single.size() != 0)
+        {
+            iovecs[0].iov_base = single.data();
+            iovecs[0].iov_len  = single.size();
+            iovec_count        = 1;
+            empty_buffer       = false;
+        }
+        else
+        {
+            iovec_count  = 0;
+            empty_buffer = true;
+        }
+        start(token);
+    }
+
+    /** Reset and initialize with pre-built `iovec` entries. */
+    void prepare_iov(
+        capy::coro_chain&& awaiting,
+        capy::executor_ref executor,
+        std::error_code* ec,
+        std::size_t* bytes,
+        int file_descriptor,
+        uring_scheduler* scheduler,
+        detail::object_ref impl,
+        detail::speculative_state* spec,
+        iovec const* src_iov,
+        int src_count,
+        std::stop_token const& token) noexcept
+    {
+        cont        = std::move(awaiting);
+        ex          = executor;
+        ec_out      = ec;
+        bytes_out   = bytes;
+        fd          = file_descriptor;
+        sched_      = scheduler;
+        object_ref_ = std::move(impl);
+        spec_state  = spec;
+        res         = 0;
+        iovec_count = src_count;
+        for (int i = 0; i < src_count; ++i)
+            iovecs[i] = src_iov[i];
+        empty_buffer = (src_count == 0);
+        if (src_count > 1)
+        {
+            msg            = {};
+            msg.msg_iov    = iovecs;
+            msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(src_count);
+        }
+        start(token);
+    }
 
     /** Reset and initialize for a new submission. See uring_read_op::prepare. */
     void prepare(
@@ -294,10 +447,9 @@ struct uring_write_op : uring_op
         object_ref_  = std::move(impl);
         spec_state   = spec;
         res          = 0;
-        cqe_flags    = 0;
         iovec_count  = copy_to_iovec(buffers, iovecs);
         empty_buffer = (iovec_count == 0);
-        if (!empty_buffer)
+        if (iovec_count > 1)
         {
             msg            = {};
             msg.msg_iov    = iovecs;
@@ -324,15 +476,6 @@ struct uring_write_op : uring_op
         }
     }
 
-    static void
-    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_write_op*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        local.push(self);
-    }
-
     static void do_handler(
         void* owner,
         scheduler_op* base,
@@ -342,9 +485,6 @@ struct uring_write_op : uring_op
         auto* self = static_cast<uring_write_op*>(base);
         if (coro_drain_if_shutdown(owner, self))
             return;
-
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
 
         uring_set_result(self, false, self->empty_buffer);
 
@@ -376,7 +516,7 @@ struct uring_connect_op : uring_op
     // local endpoint on demand, sparing each connect a `getsockname`.
     std::atomic<uring_endpoint_state>* local_state_out = nullptr;
 
-    uring_connect_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep) {}
+    uring_connect_op() noexcept : uring_op(uring_handler_tag<&do_handler>{}) {}
 
     /** Reset and initialize for a new submission.
 
@@ -406,7 +546,6 @@ struct uring_connect_op : uring_op
         sched_              = scheduler;
         object_ref_         = std::move(impl);
         res                 = 0;
-        cqe_flags           = 0;
         target_endpoint     = target;
         remote_endpoint_out = remote_out;
         local_endpoint_out  = local_out;
@@ -422,15 +561,6 @@ struct uring_connect_op : uring_op
             self->addrlen);
     }
 
-    static void
-    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_connect_op*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        local.push(self);
-    }
-
     static void do_handler(
         void* owner,
         scheduler_op* base,
@@ -440,9 +570,6 @@ struct uring_connect_op : uring_op
         auto* self = static_cast<uring_connect_op*>(base);
         if (coro_drain_if_shutdown(owner, self))
             return;
-
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
 
         uring_set_result(self, false, false);
 
@@ -478,23 +605,29 @@ struct uring_connect_op : uring_op
     @return True when this submitter must post the scheduler's
         `submit_sqes_op` to flush the batch.
 */
+template<class Op>
 inline bool
-uring_link_sqe(
-    uring_scheduler& sched, uring_op* op, ::io_uring_sqe* sqe) noexcept
+uring_link_sqe(uring_scheduler& sched, Op* op, ::io_uring_sqe* sqe) noexcept
 {
-    op->prep_func(op, sqe);
-    ::io_uring_sqe_set_data(sqe, op);
+    Op::do_prep(op, sqe);
+    ::io_uring_sqe_set_data(sqe, static_cast<uring_op*>(op));
     // Count this op against the in-flight gate in do_one: it
     // expects exactly one F_MORE-less CQE per submitted SQE
     // (multishot ops decrement only on the terminal CQE).
     sched.inflight_inc();
-    // Paired with uring_op::on_cancel: of a stop and this link, the
-    // later one sees the other and queues the cancel. A stop that came
-    // after the initiator's own check would otherwise find no SQE to
-    // cancel and leave the op armed.
-    op->sqe_set.store(true, std::memory_order_seq_cst);
-    if (op->cancelled.load(std::memory_order_seq_cst))
-        sched.cancel_op_locked(op);
+    // Paired with uring_op::on_cancel when a stop_callback is armed:
+    // of a stop and this link, the later one sees the other and queues
+    // the cancel. Without stop_cb, on_cancel cannot fire concurrently.
+    if (op->stop_cb)
+    {
+        op->sqe_set.store(true, std::memory_order_seq_cst);
+        if (op->cancelled.load(std::memory_order_seq_cst))
+            sched.cancel_op_locked(op);
+    }
+    else
+    {
+        op->sqe_set.store(true, std::memory_order_release);
+    }
     // First submitter in a batch wins the CAS and will post
     // submit_sqes_op; others piggyback on the same flush.
     return !sched.submit_op_posted_exchange(true);
@@ -514,7 +647,6 @@ uring_link_sqe(
     with `EAGAIN` and queues it so its handler dispatches on the next
     `do_one` cycle, exactly as if the kernel had returned that error.
 
-    @pre `op->prep_func != nullptr`.
     @pre A `work_started()` backs this op, so the `work_finished()` the
         scheduler spends on everything it dispatches is owed.
 
@@ -526,39 +658,26 @@ uring_link_sqe(
 
     @see uring_try_submit_op_if
 */
+template<class Op>
 inline void
-uring_submit_op(uring_scheduler& sched, uring_op* op) noexcept
+uring_submit_op(uring_scheduler& sched, Op* op) noexcept
 {
-    sched.lazy_init_ring();
+    typename uring_scheduler::lock_type ring_lock(sched.ring_mutex());
 
+    ::io_uring_sqe* sqe = sched.acquire_sqe();
+    if (!sqe)
     {
-        typename uring_scheduler::lock_type ring_lock(sched.ring_mutex());
-
-        ::io_uring_sqe* sqe = sched.acquire_sqe();
-        if (!sqe)
-        {
-            // SQ stayed full after one flush — synchronous failure path.
-            // Report EAGAIN the way a CQE would, because every handler
-            // re-derives its result from `res`: a code written straight
-            // to ec_out is overwritten on the way out, and a res left at
-            // zero reads as end-of-file, a zero-byte write, or a
-            // successful connect that never happened. Queue the op as
-            // completed so do_one dispatches the handler; the caller's
-            // work_started() pays for the work_finished() do_one spends
-            // on it. (CAS path is not entered here.)
-            op->res = -EAGAIN;
-            typename uring_scheduler::lock_type lock(sched.dispatch_mutex());
-            sched.push_completed_locked(op);
-            return;
-        }
-
-        // Posted under the ring lock: once it is released, the scheduler
-        // can complete this op and, if it belongs to another context,
-        // finish and be destroyed. Flush is deferred to submit_sqes_op;
-        // post() owns the wake.
-        if (uring_link_sqe(sched, op, sqe))
-            sched.post(&sched.submit_op_ref());
+        op->res = -EAGAIN;
+        sched.post_deferred(op);
+        return;
     }
+
+    // Posted under the ring lock: once it is released, the scheduler
+    // can complete this op and, if it belongs to another context,
+    // finish and be destroyed. Flush is deferred to submit_sqes_op;
+    // post() owns the wake.
+    if (uring_link_sqe(sched, op, sqe))
+        sched.post(&sched.submit_op_ref());
 }
 
 /// Outcome of @ref uring_try_submit_op_if.
@@ -579,9 +698,8 @@ enum class uring_guarded_submit
     runs before the check, which then sees the owner's closing state,
     or follows this op's SQE in the submission queue and cancels it.
 
-    @pre `op->prep_func != nullptr`. No `work_started()` backs this
-        submission, so a full SQ is reported to the caller rather than
-        queued as the op's completion.
+    @pre No `work_started()` backs this submission, so a full SQ is
+        reported to the caller rather than queued as the op's completion.
 
     @param sched The scheduler owning the ring.
     @param op The operation to submit.
@@ -592,13 +710,10 @@ enum class uring_guarded_submit
 
     @return What happened to the op.
 */
-template<class Admit>
+template<class Op, class Admit>
 [[nodiscard]] uring_guarded_submit
-uring_try_submit_op_if(
-    uring_scheduler& sched, uring_op* op, Admit admit) noexcept
+uring_try_submit_op_if(uring_scheduler& sched, Op* op, Admit admit) noexcept
 {
-    sched.lazy_init_ring();
-
     {
         typename uring_scheduler::lock_type ring_lock(sched.ring_mutex());
         if (!admit())
@@ -633,7 +748,7 @@ struct uring_wait_op : uring_op
     int fd         = -1;
     int poll_flags = 0;
 
-    uring_wait_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep) {}
+    uring_wait_op() noexcept : uring_op(uring_handler_tag<&do_handler>{}) {}
 
     /** Reset and initialize for a new submission. */
     void prepare(
@@ -655,7 +770,6 @@ struct uring_wait_op : uring_op
         object_ref_ = std::move(impl);
         poll_flags  = flags;
         res         = 0;
-        cqe_flags   = 0;
         start(token);
     }
 
@@ -663,15 +777,6 @@ struct uring_wait_op : uring_op
     {
         auto* self = static_cast<uring_wait_op*>(base);
         ::io_uring_prep_poll_add(sqe, self->fd, self->poll_flags);
-    }
-
-    static void
-    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_wait_op*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        local.push(self);
     }
 
     static void do_handler(
@@ -683,9 +788,6 @@ struct uring_wait_op : uring_op
         auto* self = static_cast<uring_wait_op*>(base);
         if (coro_drain_if_shutdown(owner, self))
             return;
-
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
 
         // A readiness wait (POLLIN/POLLOUT) reports readiness: POLLERR
         // and POLLHUP mean the next read or write will not block, and
@@ -756,8 +858,10 @@ struct uring_local_connect_op : uring_op
     corosio::local_endpoint target_endpoint{};
     corosio::local_endpoint* remote_endpoint_out = nullptr;
     corosio::local_endpoint* local_endpoint_out  = nullptr;
+    std::atomic<uring_endpoint_state>* local_state_out = nullptr;
 
-    uring_local_connect_op() noexcept : uring_op(&do_handler, &do_cqe, &do_prep)
+    uring_local_connect_op() noexcept
+        : uring_op(uring_handler_tag<&do_handler>{})
     {
     }
 
@@ -785,7 +889,6 @@ struct uring_local_connect_op : uring_op
         sched_              = scheduler;
         object_ref_         = std::move(impl);
         res                 = 0;
-        cqe_flags           = 0;
         target_endpoint     = target;
         remote_endpoint_out = remote_out;
         local_endpoint_out  = local_out;
@@ -800,15 +903,6 @@ struct uring_local_connect_op : uring_op
             self->addrlen);
     }
 
-    static void
-    do_cqe(uring_op* base, int res, unsigned flags, capy::work_queue& local) noexcept
-    {
-        auto* self      = static_cast<uring_local_connect_op*>(base);
-        self->res       = res;
-        self->cqe_flags = flags;
-        local.push(self);
-    }
-
     static void do_handler(
         void* owner,
         scheduler_op* base,
@@ -819,9 +913,6 @@ struct uring_local_connect_op : uring_op
         if (coro_drain_if_shutdown(owner, self))
             return;
 
-        if (self->sched_)
-            self->sched_->reset_inline_budget();
-
         uring_set_result(self, false, false);
 
         // Write endpoints only on success; a close cancels the op.
@@ -830,6 +921,10 @@ struct uring_local_connect_op : uring_op
         {
             if (self->remote_endpoint_out)
                 *self->remote_endpoint_out = self->target_endpoint;
+            if (self->local_state_out)
+                self->local_state_out->store(
+                    uring_endpoint_state::lazy_pending,
+                    std::memory_order_release);
             if (self->local_endpoint_out && self->fd >= 0)
             {
                 sockaddr_storage local{};
