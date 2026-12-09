@@ -251,8 +251,9 @@ select_scheduler::register_descriptor(
         desc->ready_events_.store(0, std::memory_order_release);
         // object_ref_ is not touched: a queued invocation from an
         // earlier registration still owns the reference in it.
-        desc->read_ready  = false;
-        desc->write_ready = false;
+        desc->read_ready     = false;
+        desc->write_ready    = false;
+        desc->urgent_pending = false;
     }
 
     {
@@ -426,12 +427,17 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         int const fd     = active_fds_[i];
         auto* const desc = desc_by_fd_[fd];
         conditionally_enabled_mutex::scoped_lock desc_lock(desc->mutex);
-        std::uint32_t const want =
+        std::uint32_t const io =
             ((desc->read_op || desc->wait_read_op) ? reactor_event_read : 0) |
             ((desc->write_op || desc->connect_op || desc->wait_write_op)
                  ? reactor_event_write
-                 : 0) |
-            (desc->wait_error_op ? reactor_event_error : 0);
+                 : 0);
+        // Urgent data stays exceptional until a read passes it; past
+        // the first report only a wait for errors still watches it.
+        std::uint32_t const want = io |
+            ((desc->wait_error_op || (io && !desc->urgent_pending))
+                 ? reactor_event_error
+                 : 0);
         if (want != 0)
         {
             snapshot[snapshot_count].fd   = fd;
@@ -461,7 +467,8 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
             FD_SET(fd, &read_fds);
         if (snapshot[i].want & reactor_event_write)
             FD_SET(fd, &write_fds);
-        FD_SET(fd, &except_fds);
+        if (snapshot[i].want & reactor_event_error)
+            FD_SET(fd, &except_fds);
         if (fd > nfds)
             nfds = fd;
     }
