@@ -273,8 +273,13 @@ public:
 
     /** Create the acceptor socket without binding or listening.
 
-        Creates a TCP socket with dual-stack enabled for IPv6.
-        Does not set SO_REUSEADDR. Call `set_option` explicitly
+        Creates a TCP socket with dual-stack enabled for IPv6, on
+        every platform. An acceptor bound to `[::]` also accepts IPv4
+        connections, which arrive as IPv4-mapped addresses
+        (`::ffff:a.b.c.d`). Firewall rules or allow lists written for
+        IPv6 alone do not cover them. Set
+        `socket_option::v6_only(true)` before binding to accept IPv6
+        only. Does not set SO_REUSEADDR. Call `set_option` explicitly
         if needed.
 
         If the acceptor is already open, this function is a no-op.
