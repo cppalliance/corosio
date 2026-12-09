@@ -61,7 +61,9 @@ enum class locking_mode
           IOCP, whose resolver does not use the thread pool.
         - POSIX file I/O returns `operation_not_supported`.
         - `win_object_handle::assign()` returns `operation_not_supported`.
-        - Signal sets should not be shared across contexts. */
+        - Signal sets should not be shared across contexts. At most one
+          context in the process may hold signal sets, since delivery to
+          the others would be posted from a foreign thread. */
     unsafe
 };
 

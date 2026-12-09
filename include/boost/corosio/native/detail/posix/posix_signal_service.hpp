@@ -34,6 +34,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -203,9 +204,9 @@ public:
 
     /** Cancel an in-flight wait on behalf of a stop token.
 
-        Identical to @ref cancel_wait except that it does not set the
-        sticky `cancelled_` latch: a stop token scopes to one operation,
-        so a request arriving after the wait completed must do nothing.
+        Like @ref cancel_wait, but it records the request for a wait not
+        yet parked and leaves the stop callback armed: it runs inside
+        that callback, whose destructor would wait for it.
     */
     void cancel_wait_token(posix_signal& impl) noexcept;
 
@@ -343,15 +344,11 @@ flags_compatible(signal_set::flags_t existing, signal_set::flags_t requested)
 // Returns the failing call's errno and leaves the fds at -1 if creation
 // fails: an exhausted descriptor table and a rejected fcntl are different
 // problems to the caller of add().
-[[nodiscard]] inline std::error_code
-open_signal_pipe(signal_state* state)
+inline int
+make_signal_pipe(int (&fds)[2]) noexcept
 {
-    if (state->read_fd >= 0)
-        return {};
-
-    int fds[2];
     if (::pipe(fds) < 0)
-        return make_err(errno);
+        return errno;
 
     for (int i = 0; i < 2; ++i)
     {
@@ -359,12 +356,71 @@ open_signal_pipe(signal_state* state)
         if (fl == -1 || ::fcntl(fds[i], F_SETFL, fl | O_NONBLOCK) == -1 ||
             ::fcntl(fds[i], F_SETFD, FD_CLOEXEC) == -1)
         {
-            auto ec = make_err(errno);
+            int const err = errno;
             ::close(fds[0]);
             ::close(fds[1]);
-            return ec;
+            return err;
         }
     }
+    return 0;
+}
+
+// A forked child inherits the handler and both pipe ends, so a signal
+// sent to the child would be written into the pipe the parent drains,
+// and the parent would report a signal it never received. Give the
+// child a pipe of its own, moved onto the inherited descriptor numbers
+// so nothing in the child is left holding a closed descriptor. Runs in
+// the child, where only this thread exists, so state->mutex is not
+// taken (another thread may have held it at the fork); every call here
+// is async-signal-safe.
+extern "C" inline void
+signal_pipe_after_fork_child()
+{
+    signal_state* state = get_signal_state();
+    if (state->write_fd < 0)
+        return;
+    int fds[2];
+    if (make_signal_pipe(fds) != 0)
+    {
+        if (state->read_fd >= 0)
+            ::close(state->read_fd);
+        ::close(state->write_fd);
+        state->read_fd  = -1;
+        state->write_fd = -1;
+        return;
+    }
+    // dup2 clears close-on-exec; O_NONBLOCK lives on the pipe itself.
+    if (::dup2(fds[1], state->write_fd) >= 0)
+        ::fcntl(state->write_fd, F_SETFD, FD_CLOEXEC);
+    else
+    {
+        ::close(state->write_fd);
+        state->write_fd = -1;
+    }
+    ::close(fds[1]);
+    if (state->read_fd < 0)
+        state->read_fd = fds[0];
+    else
+    {
+        if (::dup2(fds[0], state->read_fd) >= 0)
+            ::fcntl(state->read_fd, F_SETFD, FD_CLOEXEC);
+        ::close(fds[0]);
+    }
+}
+
+[[nodiscard]] inline std::error_code
+open_signal_pipe(signal_state* state)
+{
+    if (state->read_fd >= 0)
+        return {};
+
+    int fds[2];
+    if (int err = make_signal_pipe(fds))
+        return make_err(err);
+
+    static bool const fork_handler =
+        ::pthread_atfork(nullptr, nullptr, &signal_pipe_after_fork_child) == 0;
+    std::ignore = fork_handler;
 
     state->read_fd  = fds[0];
     state->write_fd = fds[1];
@@ -890,7 +946,6 @@ posix_signal_service::cancel_wait(posix_signal& impl) noexcept
 
     {
         std::lock_guard lock(mutex_);
-        impl.cancelled_ = true;
         if (impl.waiting_)
         {
             was_waiting   = true;
@@ -961,17 +1016,7 @@ posix_signal_service::start_wait(posix_signal& impl, signal_op* op)
     {
         std::lock_guard lock(mutex_);
 
-        // Check if cancel() was called before this wait started
-        if (impl.cancelled_)
-        {
-            impl.cancelled_ = false;
-            was_cancelled   = true;
-            if (op->ec_out)
-                *op->ec_out = make_error_code(capy::error::canceled);
-            if (op->signal_out)
-                *op->signal_out = 0;
-        }
-        else if (impl.token_cancelled_)
+        if (impl.token_cancelled_)
         {
             // A stop request that arrived between wait() arming the callback
             // and this lock: complete now rather than parking forever.

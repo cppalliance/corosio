@@ -97,7 +97,8 @@ public:
 
         Forces the completion of any pending asynchronous wait
         operations. Each cancelled operation completes with an error
-        code that compares equal to `capy::cond::canceled`.
+        code that compares equal to `capy::cond::canceled`. A wait
+        started afterwards is not affected.
 
         Cancellation does not alter the set of registered signals.
     */

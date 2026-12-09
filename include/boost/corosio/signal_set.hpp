@@ -66,7 +66,26 @@ namespace boost::corosio {
     @par Semantics
     Wraps platform signal handling (`sigaction` on POSIX, C runtime
     signal() on Windows). Operations dispatch to OS signal APIs
-    via the `io_context` reactor.
+    via the `io_context` reactor. When the last set in the process
+    lets go of a signal, its disposition is reset to `SIG_DFL`. It is
+    not restored to whatever it was before the first registration.
+
+    Signals reach the sets of every context in the process through
+    one process-wide channel. Whichever context's thread drains it
+    first completes the waits on the other contexts. With
+    @ref locking_mode::unsafe that is a post from a foreign thread.
+    If any context uses that tier, at most one context in the process
+    may hold signal sets.
+
+    A child created by `fork()` gets a channel of its own: signals
+    sent to the child are not reported to the parent's sets. Wait
+    for signals in the child on a context created after the fork;
+    a context created before it shares kernel polling state with
+    the parent.
+
+    Registering a synchronous fault signal (SIGSEGV, SIGBUS, SIGILL,
+    SIGFPE) does not survive the fault: the handler returns to the
+    faulting instruction, which faults again.
 
     @par Supported Signals
     On Windows, the following signals are supported:
