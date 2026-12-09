@@ -17,6 +17,7 @@
 #include "stream_tests.hpp"
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
+#include <boost/corosio/timeout.hpp>
 #include <boost/corosio/tls_stream.hpp>
 #include <boost/corosio/test/mocket.hpp>
 #include <boost/capy/ex/async_event.hpp>
@@ -1100,6 +1101,99 @@ testAlpnAccessorEmpty(StreamFactory make_stream)
     BOOST_TEST(stream.alpn_protocol().empty());
     m1.close();
     m2.close();
+}
+
+/** Data written after shutdown() follows our close_notify, so the
+    peer would discard it; the write must fail instead of succeed.
+*/
+template<typename StreamFactory>
+void
+testWriteAfterShutdownFails(StreamFactory make_stream)
+{
+    io_context ioc;
+    auto [s1, s2]   = must(corosio::test::make_socket_pair(ioc));
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    auto client     = make_stream(s1, client_ctx);
+    auto server     = make_stream(s2, server_ctx);
+    std::error_code wec;
+    std::size_t wn   = 1;
+    auto client_task = [&]() -> capy::task<> {
+        auto [hec] = co_await client.handshake(tls_role::client);
+        if (!BOOST_TEST(!hec))
+            co_return;
+        // The peer never answers, so the deadline ends the shutdown
+        // after our close_notify went out.
+        std::ignore =
+            co_await timeout(client.shutdown(), std::chrono::milliseconds(50));
+        auto [ec, n] =
+            co_await client.write_some(capy::const_buffer("late", 4));
+        wec = ec;
+        wn  = n;
+        s1.close();
+    };
+    auto server_task = [&]() -> capy::task<> {
+        std::ignore = co_await server.handshake(tls_role::server);
+        char buf[16];
+        std::ignore = co_await timeout(
+            server.read_some(capy::mutable_buffer(buf, sizeof(buf))),
+            std::chrono::milliseconds(500));
+    };
+    capy::run_async(ioc.get_executor())(client_task());
+    capy::run_async(ioc.get_executor())(server_task());
+    ioc.run();
+    BOOST_TEST(wec == std::errc::broken_pipe);
+    BOOST_TEST_EQ(wn, 0u);
+}
+
+/** A server whose handshake failed has authenticated no peer, so its
+    session must carry no data even where the TLS library could
+    already encrypt it.
+*/
+template<typename StreamFactory>
+void
+testIoAfterFailedHandshakeFails(StreamFactory make_stream)
+{
+    io_context ioc;
+    auto [s1, s2]   = must(corosio::test::make_socket_pair(ioc));
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    require_ok(server_ctx.add_certificate_authority(root_ca_cert_pem));
+    require_ok(server_ctx.set_verify_mode(tls_verify_mode::require_peer));
+    auto client = make_stream(s1, client_ctx);
+    auto server = make_stream(s2, server_ctx);
+
+    std::error_code hec;
+    std::error_code wec;
+    std::error_code rec;
+    auto server_task = [&]() -> capy::task<> {
+        auto [ec] = co_await server.handshake(tls_role::server);
+        hec       = ec;
+        auto [w, wn] =
+            co_await server.write_some(capy::const_buffer("SECRET", 6));
+        std::ignore = wn;
+        wec         = w;
+        char buf[16];
+        auto [r, rn] =
+            co_await server.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+        std::ignore = rn;
+        rec         = r;
+        s2.close();
+    };
+    auto client_task = [&]() -> capy::task<> {
+        std::ignore = co_await client.handshake(tls_role::client);
+        char buf[16];
+        std::ignore = co_await timeout(
+            client.read_some(capy::mutable_buffer(buf, sizeof(buf))),
+            std::chrono::milliseconds(500));
+        s1.close();
+    };
+    capy::run_async(ioc.get_executor())(server_task());
+    capy::run_async(ioc.get_executor())(client_task());
+    ioc.run();
+    BOOST_TEST(!!hec);
+    BOOST_TEST(wec == hec);
+    BOOST_TEST(rec == hec);
 }
 
 /** The servername callback is a server-side hook; a client-role

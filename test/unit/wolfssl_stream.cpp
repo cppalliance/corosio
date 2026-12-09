@@ -180,6 +180,8 @@ struct wolfssl_stream_test
         test::testSniCallback(make_stream);
         test::testSniCallbackNotOnClient(make_stream);
         test::testMovedFromContextFailsHandshake(make_stream);
+        test::testWriteAfterShutdownFails(make_stream);
+        test::testIoAfterFailedHandshakeFails(make_stream);
         test::testHostnamePersistence(make_stream);
         test::testHostnameRedirect(make_stream);
         test::testHostnameClear(make_stream);
