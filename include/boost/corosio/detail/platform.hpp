@@ -98,4 +98,11 @@
 #define BOOST_COROSIO_TSAN 0
 #endif
 
+// Size of sockaddr_un::sun_path, which bounds a local endpoint's path.
+#if defined(__linux__) || defined(_WIN32)
+#define BOOST_COROSIO_SUN_PATH_SIZE 108
+#else
+#define BOOST_COROSIO_SUN_PATH_SIZE 104
+#endif
+
 #endif // BOOST_COROSIO_DETAIL_PLATFORM_HPP

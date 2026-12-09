@@ -45,7 +45,12 @@ enum class bind_option
 {
     /// Bind without touching the socket path.
     none,
-    /// Unlink the socket path before binding (ignored for abstract paths).
+    /** Remove a socket file left at the path before binding.
+
+        Only a socket file is removed; any other file at the path is
+        kept, and the bind then fails as in use. Ignored for abstract
+        paths.
+    */
     unlink_existing
 };
 

@@ -11,6 +11,7 @@
 #define BOOST_COROSIO_LOCAL_ENDPOINT_HPP
 
 #include <boost/corosio/detail/config.hpp>
+#include <boost/corosio/detail/platform.hpp>
 
 #include <boost/capy/results.hpp>
 
@@ -54,15 +55,20 @@ class BOOST_COROSIO_DECL local_endpoint
     friend BOOST_COROSIO_DECL capy::results<local_endpoint>
     make_local_endpoint(std::string_view path) noexcept;
 
-    // sun_path is 108 on Linux, 104 on macOS/FreeBSD. Use the
-    // minimum so local_endpoint is portable across all three.
-    char path_[104]{};
+public:
+    /** Maximum length of a stored path or abstract name, in bytes.
+
+        One less than the platform's `sun_path`, leaving room for a
+        terminator: 107 on Linux and Windows, 103 on macOS and the BSDs.
+    */
+    static constexpr std::size_t max_path_length =
+        BOOST_COROSIO_SUN_PATH_SIZE - 1;
+
+private:
+    char path_[max_path_length]{};
     std::uint8_t len_ = 0;
 
 public:
-    /// Maximum path length for a Unix domain socket (excluding null terminator).
-    static constexpr std::size_t max_path_length = 103;
-
     /// Default constructor. Creates an empty (unbound) endpoint.
     local_endpoint() noexcept = default;
 
