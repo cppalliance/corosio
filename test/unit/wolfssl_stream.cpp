@@ -182,6 +182,7 @@ struct wolfssl_stream_test
         test::testMovedFromContextFailsHandshake(make_stream);
         test::testWriteAfterShutdownFails(make_stream);
         test::testIoAfterFailedHandshakeFails(make_stream);
+        test::testPeerIntermediatesNotTrustedLater(make_stream);
         test::testHostnamePersistence(make_stream);
         test::testHostnameRedirect(make_stream);
         test::testHostnameClear(make_stream);

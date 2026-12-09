@@ -26,9 +26,18 @@
 #include <wolfssl/wolfcrypt/asn_public.h>
 #include <wolfssl/wolfcrypt/pkcs12.h>
 
+// wolfSSL_CertManagerUnloadIntermediateCerts, which keeps CAs a peer sent
+// from being trusted by later sessions, first appeared in 5.7.0.
+#if LIBWOLFSSL_VERSION_HEX < 0x05007000
+#error "corosio's WolfSSL backend requires WolfSSL 5.7.0 or later"
+#endif
+
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace boost::corosio {
@@ -287,6 +296,23 @@ public:
     // from the immutable protocol list. Installed per-session (client offer
     // / server candidates); caching it avoids rebuilding per connection.
     std::string alpn_list_;
+
+    // WolfSSL adds every CA certificate a peer sends, once it verifies,
+    // to the context's certificate manager, where later sessions would
+    // trust it without its validity dates and skip revocation checks
+    // for it. Handshake steps hold this shared; dropping the learned
+    // CAs holds it exclusively, so no step loses the intermediates it
+    // added before verifying the leaf.
+    std::shared_mutex chain_ca_mutex_;
+
+    void forget_peer_cas() noexcept
+    {
+        std::unique_lock lock(chain_ca_mutex_);
+        for (WOLFSSL_CTX* ctx : {client_ctx_, server_ctx_})
+            if (ctx)
+                std::ignore = wolfSSL_CertManagerUnloadIntermediateCerts(
+                    wolfSSL_CTX_GetCertManager(ctx));
+    }
 
     void apply_common_settings(WOLFSSL_CTX* ctx, tls_context_data const& cd)
     {
@@ -826,6 +852,7 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
             ? std::error_code(native->setup_error_, wolfssl_category())
             : std::make_error_code(std::errc::invalid_argument);
 
+    native_ = native;
     WOLFSSL_CTX* native_ctx =
         (role == tls_role::client) ? native->client_ctx_ : native->server_ctx_;
 
@@ -1032,11 +1059,19 @@ engine::perform(engine_op op, void* data, std::size_t len)
     switch (op)
     {
     case engine_op::handshake_client:
-        ret = wolfSSL_connect(ssl_);
-        break;
     case engine_op::handshake_server:
-        ret = wolfSSL_accept(ssl_);
+    {
+        {
+            std::shared_lock lock(native_->chain_ca_mutex_);
+            ret = op == engine_op::handshake_client ? wolfSSL_connect(ssl_)
+                                                    : wolfSSL_accept(ssl_);
+        }
+        int const herr =
+            ret == WOLFSSL_SUCCESS ? 0 : wolfSSL_get_error(ssl_, ret);
+        if (herr != WOLFSSL_ERROR_WANT_READ && herr != WOLFSSL_ERROR_WANT_WRITE)
+            native_->forget_peer_cas();
         break;
+    }
     case engine_op::read:
         if (shutdown_dropped_data_)
             return {

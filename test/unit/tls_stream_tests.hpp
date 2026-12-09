@@ -1196,6 +1196,37 @@ testIoAfterFailedHandshakeFails(StreamFactory make_stream)
     BOOST_TEST(rec == hec);
 }
 
+/** Intermediates a peer sends verify that peer only. A later
+    connection on the same context that presents its leaf alone must
+    not verify against an intermediate learned from an earlier peer.
+*/
+template<typename StreamFactory>
+void
+testPeerIntermediatesNotTrustedLater(StreamFactory make_stream)
+{
+    auto leaf_only_server = [] {
+        tls_context ctx;
+        require_ok(
+            ctx.use_certificate(chain_server_cert_pem, tls_file_format::pem));
+        require_ok(
+            ctx.use_private_key(chain_server_key_pem, tls_file_format::pem));
+        require_ok(ctx.set_verify_mode(tls_verify_mode::none));
+        return ctx;
+    };
+    auto client_ctx = make_rootonly_client_context();
+    {
+        io_context ioc;
+        run_tls_test(
+            ioc, client_ctx, make_fullchain_server_context(), make_stream,
+            make_stream);
+    }
+    {
+        io_context ioc;
+        run_tls_test_fail(
+            ioc, client_ctx, leaf_only_server(), make_stream, make_stream);
+    }
+}
+
 /** The servername callback is a server-side hook; a client-role
     handshake on a context carrying one never consults it.
 */

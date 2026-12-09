@@ -744,6 +744,7 @@ struct openssl_stream_test
         test::testMovedFromContextFailsHandshake(make_stream);
         test::testWriteAfterShutdownFails(make_stream);
         test::testIoAfterFailedHandshakeFails(make_stream);
+        test::testPeerIntermediatesNotTrustedLater(make_stream);
         test::testMtls(make_stream);
         test::testMoveSemantics(make_stream);
         test::testAbruptClose(make_stream);

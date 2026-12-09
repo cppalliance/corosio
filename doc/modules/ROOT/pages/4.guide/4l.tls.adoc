@@ -57,7 +57,8 @@ revocation (`add_crl()` / `add_crl_file()` with
 
 [NOTE]
 ====
-On WolfSSL, some features depend on how the library was built:
+The WolfSSL backend requires WolfSSL 5.7.0 or later. Some features depend on
+how the library was built:
 
 * `set_default_verify_paths()` needs `WOLFSSL_SYS_CA_CERTS`
   (`--enable-sys-ca-certs`, on by default) to load the system store;

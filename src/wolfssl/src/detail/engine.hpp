@@ -33,6 +33,8 @@ namespace boost::corosio {
 
 namespace detail {
 
+class wolfssl_native_context;
+
 // Backend scope: both backends spell their engine `engine`, and both
 // libraries (plus their unit tests) link into one binary, so each
 // class needs a distinct qualified name.
@@ -61,6 +63,9 @@ namespace wolfssl {
 class BOOST_COROSIO_DECL engine
 {
     WOLFSSL* ssl_ = nullptr;
+
+    // The cached native context the session was made from.
+    wolfssl_native_context* native_ = nullptr;
 
     // Input staging consumed by the recv callback and output staging
     // filled by the send callback. Wire bytes must be consumed and
