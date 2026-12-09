@@ -56,12 +56,12 @@ clamp_to_ns(std::chrono::duration<Rep, Period> dur) noexcept
 // A non-io_context executor cannot supply a timer service, and
 // await_suspend is driven through a noexcept wrapper, so translate
 // the service-lookup failure into a clear terminate.
-inline void
+inline timer&
 emplace_delay_timer(std::optional<timer>& t, capy::execution_context& ctx)
 {
     try
     {
-        t.emplace(ctx);
+        return t.emplace(ctx);
     }
     catch (std::logic_error const&)
     {
@@ -172,15 +172,14 @@ public:
                           : dur_.count() <= 0)
             return h;
 
-        detail::emplace_delay_timer(timer_, env->executor.context());
+        auto& t = detail::emplace_delay_timer(timer_, env->executor.context());
 
         if (has_deadline_)
-            timer_->expires_at(deadline_);
+            t.expires_at(deadline_);
         else
-            timer_->expires_after(dur_);
+            t.expires_after(dur_);
 
-        wait_.emplace(timer_->wait());
-        return wait_->await_suspend(h, env);
+        return wait_.emplace(t.wait()).await_suspend(h, env);
     }
 
     /// Return empty on expiry, `error::canceled` if stop won.
@@ -306,9 +305,9 @@ public:
         if (now >= deadline_)
             return h;
 
-        detail::emplace_delay_timer(timer_, env->executor.context());
+        auto& t = detail::emplace_delay_timer(timer_, env->executor.context());
 
-        timer_->expires_after(next_wait(now));
+        t.expires_after(next_wait(now));
 
         w_.bind(h, *env);
         w_.on_fire_     = &on_fire;
@@ -316,7 +315,7 @@ public:
         // Never the elapsed fast path: a capped expiry that elapses
         // before publication must still reach on_fire, not complete
         // the clock wait early.
-        return timer_->publish_wait(w_);
+        return t.publish_wait(w_);
     }
 
     /// Return empty on deadline, `error::canceled` if stop won.
