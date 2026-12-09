@@ -22,6 +22,7 @@
 #include <boost/corosio/detail/object_pool.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
+#include <boost/corosio/native/detail/iocp/win_open_file.hpp>
 #include <boost/corosio/native/detail/iocp/win_stream_file.hpp>
 #include <boost/corosio/native/detail/iocp/win_scheduler.hpp>
 #include <boost/corosio/native/detail/iocp/win_completion_key.hpp>
@@ -386,14 +387,11 @@ win_file_service::open_file(
         disposition = TRUNCATE_EXISTING;
 
     // Build flags — FILE_FLAG_OVERLAPPED is required for IOCP
-    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
-        FILE_FLAG_SEQUENTIAL_SCAN;
+    DWORD flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN;
     if (mode & file_base::sync_all_on_write)
         flags |= FILE_FLAG_WRITE_THROUGH;
 
-    HANDLE h = ::CreateFileW(
-        path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-        disposition, flags, nullptr);
+    HANDLE h = win_open_file(path, access, disposition, flags);
 
     if (h == INVALID_HANDLE_VALUE)
         return make_err(::GetLastError());

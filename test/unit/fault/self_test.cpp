@@ -1272,6 +1272,12 @@ struct self_test
                        nullptr) == INVALID_HANDLE_VALUE &&
                 err_is(test_err);
         });
+        expect(sys::CreateFile2, "CreateFile2", [&] {
+            return ::CreateFile2(
+                       L"nul", GENERIC_READ, 0, OPEN_EXISTING, nullptr) ==
+                INVALID_HANDLE_VALUE &&
+                err_is(test_err);
+        });
         expect(sys::ReadFile, "ReadFile", [&] {
             return ::ReadFile(port, buf, sizeof(buf), &bytes, nullptr) ==
                 FALSE &&

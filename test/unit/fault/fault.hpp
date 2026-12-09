@@ -148,6 +148,7 @@ enum class sys
     CancelIoEx,
     CloseHandle,
     CreateFileW,
+    CreateFile2,
     ReadFile,
     WriteFile,
     SetFilePointerEx,

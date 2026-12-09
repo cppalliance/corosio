@@ -432,8 +432,12 @@ posix_stream_file::assign(native_handle_type handle) noexcept
     if (auto ec = validate_file_fd(handle))
         return ec;
 
-    fd_     = handle;
-    offset_ = 0;
+    // I/O is positional, so continue from the descriptor's position
+    // rather than overwrite what precedes it. A device without one
+    // (ESPIPE) starts at zero.
+    auto pos = file_lseek(handle, 0, SEEK_CUR);
+    fd_      = handle;
+    offset_  = pos < 0 ? 0 : static_cast<std::uint64_t>(pos);
     gate_.open(handle);
     return {};
 }

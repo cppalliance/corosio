@@ -173,6 +173,10 @@ using proc_t = void (*)();
       (LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,      \
        DWORD disp, DWORD flags, HANDLE tmpl),                                  \
       (name, access, share, sa, disp, flags, tmpl))                            \
+    X(CreateFile2, HANDLE, INVALID_HANDLE_VALUE, WINAPI,                       \
+      (LPCWSTR name, DWORD access, DWORD share, DWORD disp,                    \
+       LPCREATEFILE2_EXTENDED_PARAMETERS ext),                                 \
+      (name, access, share, disp, ext))                                        \
     X(SetFilePointerEx, BOOL, FALSE, WINAPI,                                   \
       (HANDLE h, LARGE_INTEGER dist, PLARGE_INTEGER out, DWORD method),        \
       (h, dist, out, method))                                                  \

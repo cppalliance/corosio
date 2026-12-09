@@ -53,15 +53,30 @@ std::error_code
 make_pair_fds(int type, int& a_fd, int& b_fd) noexcept
 {
     int fds[2];
+#ifdef SOCK_CLOEXEC
+    type |= SOCK_CLOEXEC;
+#endif
     if (::socketpair(AF_UNIX, type, 0, fds) != 0)
         return detail::make_err(errno);
 
     // assign() is documented "adopt-only" and will not mutate the fd;
-    // set O_NONBLOCK before transferring ownership.
+    // set O_NONBLOCK, close-on-exec and (where writes would otherwise
+    // raise SIGPIPE) SO_NOSIGPIPE before transferring ownership.
     for (int i = 0; i < 2; ++i)
     {
         int flags = ::fcntl(fds[i], F_GETFL, 0);
-        if (flags < 0 || ::fcntl(fds[i], F_SETFL, flags | O_NONBLOCK) < 0)
+        bool ok =
+            flags >= 0 && ::fcntl(fds[i], F_SETFL, flags | O_NONBLOCK) == 0;
+#ifndef SOCK_CLOEXEC
+        ok = ok && ::fcntl(fds[i], F_SETFD, FD_CLOEXEC) == 0;
+#endif
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        ok      = ok &&
+            ::setsockopt(fds[i], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) ==
+                0;
+#endif
+        if (!ok)
         {
             auto ec = detail::make_err(errno);
             ::close(fds[0]);

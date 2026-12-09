@@ -45,6 +45,7 @@
 #include <optional>
 #include <stop_token>
 #include <system_error>
+#include <tuple>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -387,6 +388,11 @@ posix_stream_file::release() noexcept
             std::make_error_code(std::errc::device_or_resource_busy),
             invalid_native_handle};
     bump_generation();
+    // Hand the descriptor back positioned where this stream stopped.
+    if (offset_ <=
+        static_cast<std::uint64_t>((std::numeric_limits<file_off_t>::max)()))
+        std::ignore =
+            file_lseek(fd_, static_cast<file_off_t>(offset_), SEEK_SET);
     int fd  = fd_;
     fd_     = -1;
     offset_ = 0;

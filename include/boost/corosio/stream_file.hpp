@@ -272,7 +272,8 @@ public:
     /** Release ownership of the native handle.
 
         On success the file object becomes not-open, and the caller
-        is responsible for closing the returned handle.
+        is responsible for closing the returned handle. The handle's
+        file position is left where this stream stopped.
 
         `release()` cancels pending operations first. It reports
         `errc::device_or_resource_busy` if one is still in flight on
@@ -296,7 +297,8 @@ public:
 
         The object must be closed. To replace a held file, `close()`
         or `release()` it first. On success the object takes
-        ownership of @p handle. Handles created elsewhere may be
+        ownership of @p handle and continues from its current file
+        position. Handles created elsewhere may be
         unsuitable for asynchronous I/O. `assign()` reports most such
         failures through the returned error code.
 
