@@ -1010,6 +1010,7 @@ engine::reset()
     in_len_                = 0;
     out_len_               = 0;
     received_close_notify_ = false;
+    shutdown_dropped_data_ = false;
 }
 
 void
@@ -1037,6 +1038,10 @@ engine::perform(engine_op op, void* data, std::size_t len)
         ret = wolfSSL_accept(ssl_);
         break;
     case engine_op::read:
+        if (shutdown_dropped_data_)
+            return {
+                engine_want::done,
+                std::error_code(APP_DATA_READY, wolfssl_category()), 0};
         ret = wolfSSL_read(ssl_, data, static_cast<int>(len));
         break;
     case engine_op::write:
@@ -1103,6 +1108,7 @@ engine::perform(engine_op op, void* data, std::size_t len)
                        wolfSSL_read(ssl_, sink, sizeof(sink)) > 0)
                 {
                 }
+                shutdown_dropped_data_ = true;
                 return {
                     pending_output() > 0 ? engine_want::output_then_done
                                          : engine_want::done,

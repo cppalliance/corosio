@@ -87,6 +87,10 @@ class BOOST_COROSIO_DECL engine
     // internal outputBuffer.
     bool in_write_ = false;
 
+    // shutdown() discarded application data the peer sent; a later
+    // read must not end in a clean end of stream with a hole in it.
+    bool shutdown_dropped_data_ = false;
+
     static int recv_callback(WOLFSSL*, char* buf, int sz, void* ctx);
     static int send_callback(WOLFSSL*, char* buf, int sz, void* ctx);
 
