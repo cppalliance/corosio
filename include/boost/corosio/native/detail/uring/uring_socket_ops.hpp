@@ -128,6 +128,12 @@ using uring_endpoint_state = socket_endpoint_state;
 /// per-op memory.
 inline constexpr std::size_t uring_max_iov = 16;
 
+/// Largest length passed to a single-buffer recv or send: the SQE
+/// length is 32 bits, so a buffer of k * 4 GiB would otherwise reach
+/// the kernel as 0 (a false EOF). The kernel transfers at most this
+/// much per call anyway.
+inline constexpr std::size_t uring_max_single_len = 0x7ffff000;
+
 /** Fill an `iovec` array from a buffer sequence without type-punning.
 
     `buffer_param::copy_to` writes `capy::mutable_buffer` objects. Those
@@ -305,7 +311,7 @@ struct uring_read_op : uring_op
         {
             ::io_uring_prep_recv(
                 sqe, self->fd, self->iovecs[0].iov_base,
-                self->iovecs[0].iov_len, 0);
+                (std::min)(self->iovecs[0].iov_len, uring_max_single_len), 0);
         }
         else
         {
@@ -468,7 +474,8 @@ struct uring_write_op : uring_op
         {
             ::io_uring_prep_send(
                 sqe, self->fd, self->iovecs[0].iov_base,
-                self->iovecs[0].iov_len, MSG_NOSIGNAL);
+                (std::min)(self->iovecs[0].iov_len, uring_max_single_len),
+                MSG_NOSIGNAL);
         }
         else
         {

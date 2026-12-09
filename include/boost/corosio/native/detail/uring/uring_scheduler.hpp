@@ -2000,7 +2000,13 @@ uring_scheduler::acquire_sqe() noexcept
     ::io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
     if (!sqe)
     {
-        ::io_uring_submit(&ring_);
+        // Under SQPOLL a submit only publishes the entries; slots free
+        // as the kernel thread consumes them, so wait for that rather
+        // than fail an ordinary op with EAGAIN.
+        if (ring_.flags & IORING_SETUP_SQPOLL)
+            submit_issued();
+        else
+            ::io_uring_submit(&ring_);
         sqe = ::io_uring_get_sqe(&ring_);
     }
     return sqe;
