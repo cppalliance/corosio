@@ -50,7 +50,7 @@ reactor_acceptor_impl<
         capy::executor_ref ex,
         std::stop_token token,
         std::error_code* ec,
-        io_object::implementation** impl_out)
+        io_object::implementation* peer)
 {
     sockaddr_storage peer_storage{};
     socklen_t peer_addrlen = 0;
@@ -70,7 +70,7 @@ reactor_acceptor_impl<
         {
             if (setup_accepted_socket<SocketFinal>(
                     static_cast<Derived*>(this), accepted, peer_storage,
-                    peer_addrlen, impl_out, ec))
+                    peer_addrlen, peer, ec))
             {
                 *ec = {};
             }
@@ -78,19 +78,17 @@ reactor_acceptor_impl<
             {
                 if (accepted >= 0)
                     ::close(accepted);
-                if (impl_out)
-                    *impl_out = nullptr;
             }
             return dispatch_coro(ex, std::move(cont));
         }
 
         auto& op = this->acc_;
         op.reset();
-        op.cont     = std::move(cont);
-        op.ex       = ex;
-        op.ec_out   = ec;
-        op.impl_out = impl_out;
-        op.fd       = this->fd_;
+        op.cont      = std::move(cont);
+        op.ex        = ex;
+        op.ec_out    = ec;
+        op.peer_impl = peer;
+        op.fd        = this->fd_;
         op.start(token, static_cast<Derived*>(this));
         op.accepted_fd  = accepted;
         op.peer_storage = peer_storage;
@@ -104,11 +102,11 @@ reactor_acceptor_impl<
     int const accept_err = errno;
     auto& op             = this->acc_;
     op.reset();
-    op.cont     = std::move(cont);
-    op.ex       = ex;
-    op.ec_out   = ec;
-    op.impl_out = impl_out;
-    op.fd       = this->fd_;
+    op.cont      = std::move(cont);
+    op.ex        = ex;
+    op.ec_out    = ec;
+    op.peer_impl = peer;
+    op.fd        = this->fd_;
     op.start(token, static_cast<Derived*>(this));
 
     if (accept_err == EAGAIN || accept_err == EWOULDBLOCK)

@@ -97,7 +97,7 @@ class native_tcp_acceptor : public tcp_acceptor
     {
         native_tcp_acceptor& acc_;
         tcp_socket& peer_;
-        mutable io_object::implementation* peer_impl_ = nullptr;
+        mutable handle peer_h_;
 
         native_accept_awaitable(
             native_tcp_acceptor& acc, tcp_socket& peer) noexcept
@@ -106,18 +106,10 @@ class native_tcp_acceptor : public tcp_acceptor
         {
         }
 
-        // A peer accepted for an awaiter that never resumed is closed
-        // here, or nothing would own it.
-        ~native_accept_awaitable()
-        {
-            if (peer_impl_)
-                discard_peer(acc_, peer_impl_);
-        }
-
         [[nodiscard]] capy::results<> await_resume() const noexcept
         {
             if (!this->ec_)
-                acc_.reset_peer_impl(peer_, std::exchange(peer_impl_, nullptr));
+                give_peer(peer_, peer_h_);
             return {this->ec_};
         }
 
@@ -127,7 +119,7 @@ class native_tcp_acceptor : public tcp_acceptor
             std::stop_token const& token) const
         {
             return acc_.get_impl().accept(
-                std::move(cont), ex, token, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, peer_h_.get());
         }
     };
 
@@ -135,7 +127,7 @@ class native_tcp_acceptor : public tcp_acceptor
         : detail::void_op_base<native_accept_value_awaitable>
     {
         native_tcp_acceptor& acc_;
-        mutable io_object::implementation* peer_impl_ = nullptr;
+        mutable handle peer_h_;
 
         explicit native_accept_value_awaitable(
             native_tcp_acceptor& acc) noexcept
@@ -143,17 +135,9 @@ class native_tcp_acceptor : public tcp_acceptor
         {
         }
 
-        // A peer accepted for an awaiter that never resumed is closed
-        // here, or nothing would own it.
-        ~native_accept_value_awaitable()
-        {
-            if (peer_impl_)
-                discard_peer(acc_, peer_impl_);
-        }
-
         [[nodiscard]] capy::results<tcp_socket> await_resume() noexcept
         {
-            return take_peer(acc_, this->ec_, peer_impl_);
+            return take_peer(this->ec_, peer_h_);
         }
 
         std::coroutine_handle<> dispatch(
@@ -162,7 +146,7 @@ class native_tcp_acceptor : public tcp_acceptor
             std::stop_token const& token) const
         {
             return acc_.get_impl().accept(
-                std::move(cont), ex, token, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, peer_h_.get());
         }
     };
 
@@ -264,6 +248,9 @@ public:
         Calls the backend implementation directly, bypassing virtual
         dispatch. Otherwise identical to @ref tcp_acceptor::accept.
 
+        @throws std::bad_alloc If the accepted socket cannot be
+            allocated; nothing is accepted.
+
         @param peer The socket to receive the accepted connection.
 
         @return An awaitable yielding `results<>`.
@@ -279,6 +266,8 @@ public:
         native_accept_awaitable aw(*this, peer);
         if (!is_open())
             aw.ec_ = make_error_code(std::errc::bad_file_descriptor);
+        else
+            aw.peer_h_ = make_peer(*this);
         return aw;
     }
 
@@ -286,6 +275,9 @@ public:
 
         Calls the backend implementation directly, bypassing virtual
         dispatch. Otherwise identical to @ref tcp_acceptor::accept().
+
+        @throws std::bad_alloc If the accepted socket cannot be
+            allocated; nothing is accepted.
 
         @return An awaitable yielding `results<tcp_socket>`.
 
@@ -302,6 +294,8 @@ public:
         native_accept_value_awaitable aw(*this);
         if (!is_open())
             aw.ec_ = make_error_code(std::errc::bad_file_descriptor);
+        else
+            aw.peer_h_ = make_peer(*this);
         return aw;
     }
 

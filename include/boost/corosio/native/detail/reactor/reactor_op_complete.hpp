@@ -131,20 +131,20 @@ complete_connect_op(Op& op)
     coro_resume(&op);
 }
 
-/** Construct and register a peer socket from an accepted fd.
+/** Install an accepted fd in the caller's peer socket.
 
-    Creates a new socket impl via the acceptor's associated
-    socket service, registers it with the scheduler, and caches
-    the local and remote endpoints.
+    Hands the fd to @p peer, a closed socket impl the awaiter built
+    before suspending, registers it with the scheduler, and caches
+    the local and remote endpoints. Nothing is allocated.
 
     @tparam SocketImpl The concrete socket implementation type.
     @tparam AcceptorImpl The concrete acceptor implementation type.
     @param acceptor_impl The acceptor that accepted the connection.
     @param accepted_fd The accepted file descriptor. Cleared to -1
         once the socket impl owns it, which includes the registration
-        failure that destroys the impl and closes the fd with it.
+        failure that closes the fd and leaves @p peer closed.
     @param peer_storage The peer address from accept().
-    @param impl_out Output pointer for the new socket impl.
+    @param peer The caller's closed socket impl that receives the fd.
     @param ec_out Output pointer for any error.
     @return True on success, false on failure.
 */
@@ -155,7 +155,7 @@ setup_accepted_socket(
     int& accepted_fd,
     sockaddr_storage const& peer_storage,
     socklen_t peer_addrlen,
-    io_object::implementation** impl_out,
+    io_object::implementation* peer,
     std::error_code* ec_out)
 {
     auto* socket_svc = acceptor_impl->service().stream_service();
@@ -165,7 +165,7 @@ setup_accepted_socket(
         return false;
     }
 
-    auto& impl = static_cast<SocketImpl&>(*socket_svc->construct());
+    auto& impl = static_cast<SocketImpl&>(*peer);
     impl.set_socket(
         accepted_fd,
         peer_addrlen > 0 ? peer_storage.ss_family
@@ -181,9 +181,10 @@ setup_accepted_socket(
     if (auto ec = socket_svc->scheduler().register_descriptor(
             accepted_fd, &impl.desc_state_))
     {
-        // destroy() closes the fd the impl already owns.
+        // The peer stays the caller's: close the fd it now holds and
+        // leave it closed.
         accepted_fd = -1;
-        socket_svc->destroy(&impl);
+        impl.close_socket();
         *ec_out = ec;
         return false;
     }
@@ -193,8 +194,6 @@ setup_accepted_socket(
         acceptor_impl->local_endpoint(),
         from_sockaddr_as(peer_storage, peer_addrlen, ep_type{}));
 
-    if (impl_out)
-        *impl_out = &impl;
     accepted_fd = -1;
     return true;
 }
@@ -229,7 +228,7 @@ complete_accept_op(Op& op)
     {
         if (!setup_accepted_socket<SocketImpl>(
                 op.acceptor_impl_, op.accepted_fd, op.peer_storage,
-                op.peer_addrlen, op.impl_out, op.ec_out))
+                op.peer_addrlen, op.peer_impl, op.ec_out))
             success = false;
     }
 
@@ -240,8 +239,6 @@ complete_accept_op(Op& op)
             ::close(op.accepted_fd);
             op.accepted_fd = -1;
         }
-        if (op.impl_out)
-            *op.impl_out = nullptr;
     }
 
     coro_resume(&op);

@@ -181,6 +181,11 @@ struct endpoint_name
     executor, not through the executor of the context that owns the
     resolver.
 
+    @par Exception Safety
+    The results are built when the awaiting coroutine resumes, so a
+    lookup whose results cannot be stored throws `std::bad_alloc` from
+    the `co_await`.
+
     @par Thread Safety
     Distinct objects: Safe.@n
     Shared objects: Unsafe. A resolver must not have concurrent resolve
@@ -190,6 +195,24 @@ struct endpoint_name
     Wraps platform DNS resolution (`getaddrinfo`/`getnameinfo`).
     Operations dispatch to OS resolver APIs via the `io_context`
     thread pool.
+
+    On POSIX a lookup blocks one pool thread until the system resolver
+    answers, and cancellation cannot interrupt it. A cancelled or
+    timed-out resolve completes when that lookup returns. Other
+    resolves and file I/O queue behind it while every pool thread is
+    busy. The pool has one thread unless
+    @ref io_context_options::thread_pool_size says otherwise, so a
+    single slow lookup (say, of a peer-supplied host name) stalls them
+    all. Size the pool for the lookups that may be outstanding at
+    once. A lookup cancelled while it is still queued never runs.
+
+    An empty host with a service resolves to the loopback address, or
+    to the wildcard address with `resolve_flags::passive`. A lookup
+    with neither a host nor a service fails. With
+    `resolve_flags::numeric_host` the host is parsed by the system,
+    which on many platforms also accepts shorthand such as `127.1` or
+    `0x7f.1`. Use `make_ip_address` to accept only the standard
+    textual forms.
 
     @par Example
     @par !example resolver
@@ -226,8 +249,17 @@ class BOOST_COROSIO_DECL resolver : public io_object
             std::stop_token const& token) const
         {
             return r_.get().resolve(
-                std::move(cont), ex, host_, service_, flags_, token, &ec_,
-                &value_);
+                std::move(cont), ex, host_, service_, flags_, token, &ec_);
+        }
+
+    public:
+        // The lookup's results are converted here, where running out of
+        // memory reaches the awaiter.
+        [[nodiscard]] capy::results<std::vector<endpoint>> await_resume() const
+        {
+            if (!this->ec_)
+                this->value_ = r_.get().take_results();
+            return {this->ec_, std::move(this->value_)};
         }
     };
 
@@ -259,7 +291,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
             // An empty service reaches the system resolver as null,
             // which is the host-only query
             return r_.get().resolve(
-                std::move(cont), ex, host_, {}, flags_, token, &ec_, &value_);
+                std::move(cont), ex, host_, {}, flags_, token, &ec_);
         }
 
     public:
@@ -268,6 +300,8 @@ class BOOST_COROSIO_DECL resolver : public io_object
         [[nodiscard]] capy::results<std::vector<ip_address>>
         await_resume() const
         {
+            if (!ec_)
+                value_ = r_.get().take_results();
             std::vector<ip_address> addrs;
             addrs.reserve(value_.size());
             for (auto const& entry : value_)
@@ -318,7 +352,17 @@ class BOOST_COROSIO_DECL resolver : public io_object
             std::stop_token const& token) const
         {
             return r_.get().reverse_resolve(
-                std::move(cont), ex, ep_, flags_, token, &ec_, &value_);
+                std::move(cont), ex, ep_, flags_, token, &ec_);
+        }
+
+    public:
+        // The lookup's results are converted here, where running out of
+        // memory reaches the awaiter.
+        [[nodiscard]] capy::results<endpoint_name> await_resume() const
+        {
+            if (!this->ec_)
+                this->value_ = r_.get().take_name();
+            return {this->ec_, std::move(this->value_)};
         }
     };
 
@@ -538,7 +582,6 @@ public:
             @param flags Flags controlling the lookup.
             @param token Stop token for cancellation.
             @param ec Output error code.
-            @param results Output resolver results.
 
             @return Coroutine handle to resume immediately.
         */
@@ -549,8 +592,17 @@ public:
             std::string_view service,
             resolve_flags flags,
             std::stop_token token,
-            std::error_code* ec,
-            std::vector<endpoint>* results) = 0;
+            std::error_code* ec) = 0;
+
+        /** Return the endpoints of the resolve that just succeeded.
+
+            Called once, from the resumed coroutine. The lookup keeps
+            its native results until then, so nothing is allocated
+            where a failure could not reach the caller.
+
+            @throws std::bad_alloc If memory is exhausted.
+        */
+        virtual std::vector<endpoint> take_results() = 0;
 
         /** Initiate an asynchronous reverse DNS resolution.
 
@@ -560,7 +612,6 @@ public:
             @param flags Flags controlling the lookup.
             @param token Stop token for cancellation.
             @param ec Output error code.
-            @param result Output reverse-resolution result.
 
             @return Coroutine handle to resume immediately.
         */
@@ -570,8 +621,15 @@ public:
             endpoint const& ep,
             reverse_flags flags,
             std::stop_token token,
-            std::error_code* ec,
-            endpoint_name* result) = 0;
+            std::error_code* ec) = 0;
+
+        /** Return the name found by the reverse resolve that just succeeded.
+
+            Called once, from the resumed coroutine.
+
+            @throws std::bad_alloc If memory is exhausted.
+        */
+        virtual endpoint_name take_name() = 0;
 
         /// Cancel pending resolve operations.
         virtual void cancel() noexcept = 0;

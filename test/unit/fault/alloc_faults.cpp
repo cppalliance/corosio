@@ -18,6 +18,7 @@
 
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
+#include <boost/corosio/resolver.hpp>
 #include <boost/corosio/stream_file.hpp>
 #include <boost/corosio/family.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
@@ -55,6 +56,8 @@
 #include "test_suite.hpp"
 
 #if !defined(_WIN32)
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -65,6 +68,25 @@ namespace {
 
 using test::fault::fault_scope;
 using test::fault::sys;
+
+// Valgrind (and some sanitizers) replace operator new with their own,
+// which shadows this harness's replacement, so a `cpp_new` arm can never
+// fire there. Probe with the armed nothrow form, through a volatile
+// pointer so the allocation cannot be elided: a non-null result means
+// the replacement is bypassed.
+bool
+cpp_new_armable()
+{
+    void* (*volatile op_new_nt)(std::size_t, std::nothrow_t const&) =
+        static_cast<void* (*)(std::size_t, std::nothrow_t const&)>(
+            &::operator new);
+    fault_scope probe(sys::cpp_new, 0);
+    void* p = op_new_nt(1, std::nothrow);
+    if (!p)
+        return true;
+    ::operator delete(p);
+    return false;
+}
 
 #if !defined(_WIN32)
 
@@ -117,6 +139,9 @@ struct alloc_fault_test
 {
     void testArmFailsAllocation()
     {
+        if (!cpp_new_armable())
+            return;
+
         // Through volatile function pointers: an optimizer may elide a
         // plain unused `new` outright (allocation elision), leaving the
         // arm live to detonate on some later allocation.
@@ -125,20 +150,6 @@ struct alloc_fault_test
         void* (*volatile op_new_nt)(std::size_t, std::nothrow_t const&) =
             static_cast<void* (*)(std::size_t, std::nothrow_t const&)>(
                 &::operator new);
-
-        // Valgrind (and some sanitizers) replace operator new with their
-        // own, which shadows this harness's replacement, so the arm can
-        // never fire. Probe once with the armed nothrow form: a non-null
-        // result means the replacement is bypassed, and the arm-firing
-        // assertions below would spuriously fail — skip them.
-        {
-            fault_scope probe(sys::cpp_new, 0);
-            if (void* p = op_new_nt(1, std::nothrow))
-            {
-                ::operator delete(p);
-                return;
-            }
-        }
 
         {
             fault_scope f(sys::cpp_new, 0);
@@ -376,6 +387,105 @@ struct alloc_fault_test
         });
     }
 
+    // The accepted socket's storage is allocated before the accept
+    // suspends, so running out of memory reaches the awaiter as
+    // bad_alloc and leaves the connection queued for the next accept;
+    // the completion has nothing left to allocate. One context per
+    // backend, so each sees its first socket allocation.
+    void testAcceptOutOfMemory()
+    {
+        if (!cpp_new_armable())
+            return;
+
+        auto one = [](auto backend) {
+            io_context ioc(backend);
+            tcp_acceptor acc(ioc, endpoint(ipv4_address::loopback(), 0));
+            int c = ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in sa{};
+            sa.sin_family      = AF_INET;
+            sa.sin_port        = htons(acc.local_endpoint().port());
+            sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            BOOST_TEST(
+                ::connect(c, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) ==
+                0);
+
+            bool threw    = false;
+            bool accepted = false;
+            tcp_socket peer(ioc);
+            capy::run_async(ioc.get_executor())(
+                [](tcp_acceptor& a, tcp_socket& p, bool& threw_out,
+                   bool& accepted_out) -> capy::task<> {
+                    {
+                        fault_scope arm(sys::cpp_new, 0);
+                        try
+                        {
+                            auto [ec]   = co_await a.accept(p);
+                            std::ignore = ec;
+                        }
+                        catch (std::bad_alloc const&)
+                        {
+                            threw_out = true;
+                        }
+                    }
+                    auto [ec]    = co_await a.accept(p);
+                    accepted_out = !ec && p.is_open();
+                }(acc, peer, threw, accepted));
+            ioc.run();
+            BOOST_TEST(threw);
+            BOOST_TEST(accepted);
+            ::close(c);
+        };
+#if BOOST_COROSIO_HAS_EPOLL
+        one(epoll);
+#endif
+#if BOOST_COROSIO_HAS_SELECT
+        one(select);
+#endif
+#if BOOST_COROSIO_HAS_KQUEUE
+        one(kqueue);
+#endif
+#if BOOST_COROSIO_HAS_URING
+        one(uring);
+#endif
+    }
+
+    // A lookup's results are converted when the awaiter resumes, so
+    // running out of memory there reaches it as bad_alloc instead of
+    // terminating on the pool thread or failing the lookup.
+    void testResolveOutOfMemory()
+    {
+        if (!cpp_new_armable())
+            return;
+
+        io_context ioc;
+        resolver r(ioc);
+        bool threw = false;
+        capy::run_async(ioc.get_executor())(
+            [](resolver& res, bool& threw_out) -> capy::task<> {
+                // Starts the pool's thread before anything is armed.
+                auto [wec, warm] = co_await res.resolve(
+                    "127.0.0.1", "80", resolve_flags::numeric_host);
+                std::ignore = warm;
+                BOOST_TEST(!wec);
+
+                auto aw =
+                    res.resolve("127.0.0.1", "80", resolve_flags::numeric_host);
+                fault_scope arm(sys::cpp_new, 0);
+                try
+                {
+                    auto [ec, eps] = co_await std::move(aw);
+                    std::ignore    = ec;
+                    std::ignore    = eps;
+                }
+                catch (std::bad_alloc const&)
+                {
+                    threw_out = true;
+                }
+            }(r, threw));
+        ioc.run();
+        BOOST_TEST(threw);
+    }
+
 #endif // !_WIN32
 
     void run()
@@ -386,6 +496,8 @@ struct alloc_fault_test
         testSelectRegisterRecovery();
         testPoolSpawnRecovery();
         testServerLaunchRecovery();
+        testAcceptOutOfMemory();
+        testResolveOutOfMemory();
 #endif
     }
 };

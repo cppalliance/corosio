@@ -104,7 +104,7 @@ class native_local_stream_acceptor : public local_stream_acceptor
     {
         native_local_stream_acceptor& acc_;
         local_stream_socket& peer_;
-        mutable io_object::implementation* peer_impl_ = nullptr;
+        mutable handle peer_h_;
 
         native_accept_awaitable(
             native_local_stream_acceptor& acc,
@@ -114,18 +114,10 @@ class native_local_stream_acceptor : public local_stream_acceptor
         {
         }
 
-        // A peer accepted for an awaiter that never resumed is closed
-        // here, or nothing would own it.
-        ~native_accept_awaitable()
-        {
-            if (peer_impl_)
-                discard_peer(acc_, peer_impl_);
-        }
-
         [[nodiscard]] capy::results<> await_resume() const noexcept
         {
             if (!this->ec_)
-                acc_.reset_peer_impl(peer_, std::exchange(peer_impl_, nullptr));
+                give_peer(peer_, peer_h_);
             return {this->ec_};
         }
 
@@ -135,7 +127,7 @@ class native_local_stream_acceptor : public local_stream_acceptor
             std::stop_token const& token) const
         {
             return acc_.get_impl().accept(
-                std::move(cont), ex, token, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, peer_h_.get());
         }
     };
 
@@ -143,7 +135,7 @@ class native_local_stream_acceptor : public local_stream_acceptor
         : detail::void_op_base<native_move_accept_awaitable>
     {
         native_local_stream_acceptor& acc_;
-        mutable io_object::implementation* peer_impl_ = nullptr;
+        mutable handle peer_h_;
 
         explicit native_move_accept_awaitable(
             native_local_stream_acceptor& acc) noexcept
@@ -151,28 +143,14 @@ class native_local_stream_acceptor : public local_stream_acceptor
         {
         }
 
-        // A peer accepted for an awaiter that never resumed is closed
-        // here, or nothing would own it.
-        ~native_move_accept_awaitable()
-        {
-            if (peer_impl_)
-                discard_peer(acc_, peer_impl_);
-        }
-
         [[nodiscard]] capy::results<native_local_stream_socket<Backend>>
         await_resume() const noexcept
         {
-            if (this->ec_ || !peer_impl_)
+            if (this->ec_ || !peer_h_)
                 return {this->ec_, native_local_stream_socket<Backend>()};
-
-            using peer_service_type =
-                typename native_local_stream_socket<Backend>::service_type;
-            auto& ctx = acc_.context();
             return {
                 this->ec_,
-                native_local_stream_socket<Backend>(handle(
-                    ctx, ctx.template use_service<peer_service_type>(),
-                    std::exchange(peer_impl_, nullptr)))};
+                native_local_stream_socket<Backend>(std::move(peer_h_))};
         }
 
         std::coroutine_handle<> dispatch(
@@ -181,7 +159,7 @@ class native_local_stream_acceptor : public local_stream_acceptor
             std::stop_token const& token) const
         {
             return acc_.get_impl().accept(
-                std::move(cont), ex, token, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, peer_h_.get());
         }
     };
 
@@ -270,6 +248,9 @@ public:
         Calls the backend implementation directly, bypassing virtual
         dispatch. Otherwise identical to @ref local_stream_acceptor::accept.
 
+        @throws std::bad_alloc If the accepted socket cannot be
+            allocated; nothing is accepted.
+
         @param peer The socket to receive the accepted connection.
 
         @return An awaitable yielding `results<>`.
@@ -285,6 +266,8 @@ public:
         native_accept_awaitable aw(*this, peer);
         if (!is_open())
             aw.ec_ = make_error_code(std::errc::bad_file_descriptor);
+        else
+            aw.peer_h_ = make_peer(*this);
         return aw;
     }
 
@@ -294,6 +277,9 @@ public:
         dispatch. The accepted peer is returned as a
         @ref native_local_stream_socket so that subsequent I/O on it
         is also devirtualized.
+
+        @throws std::bad_alloc If the accepted socket cannot be
+            allocated; nothing is accepted.
 
         @return An awaitable yielding
             `results<native_local_stream_socket<Backend>>`.
@@ -311,6 +297,8 @@ public:
         native_move_accept_awaitable aw(*this);
         if (!is_open())
             aw.ec_ = make_error_code(std::errc::bad_file_descriptor);
+        else
+            aw.peer_h_ = make_peer(*this);
         return aw;
     }
 

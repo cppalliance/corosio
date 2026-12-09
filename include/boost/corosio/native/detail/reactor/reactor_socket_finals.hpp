@@ -229,7 +229,7 @@ public:
         capy::executor_ref,
         std::stop_token,
         std::error_code*,
-        io_object::implementation**) override;
+        io_object::implementation*) override;
 };
 
 } // namespace boost::corosio::detail

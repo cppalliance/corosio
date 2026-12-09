@@ -22,6 +22,7 @@
 #include <boost/corosio/detail/thread_pool.hpp>
 
 #include <atomic>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -288,11 +289,7 @@ resolve_op::do_complete(
 
     if (!owner)
     {
-        if (op->results)
-        {
-            ::FreeAddrInfoExW(op->results);
-            op->results = nullptr;
-        }
+        op->free_results();
         // The abandon may unwind the frame at once, destroying the
         // implementation this op is embedded in, so nothing may touch
         // it afterwards.
@@ -309,42 +306,23 @@ resolve_op::do_complete(
     auto c               = std::move(op->cont);
     auto e               = op->ex;
 
+    bool const is_cancelled = op->cancelled.load(std::memory_order_acquire);
+
+    if (op->ec_out)
     {
-        struct work_and_results_guard
-        {
-            win_resolver_service& svc;
-            resolve_op* op;
-
-            ~work_and_results_guard() noexcept
-            {
-                if (op->results)
-                {
-                    ::FreeAddrInfoExW(op->results);
-                    op->results = nullptr;
-                }
-                svc.work_finished();
-            }
-        } guard{svc, op};
-
-        bool const is_cancelled =
-            op->cancelled.load(std::memory_order_acquire);
-
-        if (op->ec_out)
-        {
-            if (is_cancelled)
-                *op->ec_out = capy::error::canceled;
-            else if (op->dwError != 0)
-                *op->ec_out = make_err(op->dwError);
-            else
-                *op->ec_out = {};
-        }
-
-        if (op->out && !is_cancelled && op->dwError == 0 && op->results)
-        {
-            *op->out = resolver_detail::convert_results(op->results);
-        }
+        if (is_cancelled)
+            *op->ec_out = capy::error::canceled;
+        else if (op->dwError != 0)
+            *op->ec_out = make_err(op->dwError);
+        else
+            *op->ec_out = {};
     }
 
+    // A successful list is kept for the awaiter's take_results().
+    if (is_cancelled || op->dwError != 0)
+        op->free_results();
+
+    svc.work_finished();
     dispatch_coro(e, std::move(c)).resume();
 }
 
@@ -389,13 +367,6 @@ reverse_resolve_op::do_complete(
             *op->ec_out = {};
     }
 
-    if (op->result_out && !op->cancelled.load(std::memory_order_acquire) &&
-        op->gai_error == 0)
-    {
-        *op->result_out = endpoint_name{
-            std::move(op->stored_host), std::move(op->stored_service)};
-    }
-
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
     auto prevent_destroy = std::move(op->object_ref_);
@@ -420,15 +391,15 @@ win_resolver::resolve(
     std::string_view service,
     resolve_flags flags,
     std::stop_token token,
-    std::error_code* ec,
-    std::vector<endpoint>* out)
+    std::error_code* ec)
 {
     auto& op = op_;
     op.reset();
+    // GetAddrInfoExW writes a new list over the pointer.
+    op.free_results();
     op.cont      = std::move(cont);
     op.ex        = d;
     op.ec_out    = ec;
-    op.out       = out;
     op.impl      = this;
     op.host      = host;
     op.service   = service;
@@ -515,18 +486,16 @@ win_resolver::reverse_resolve(
     endpoint const& ep,
     reverse_flags flags,
     std::stop_token token,
-    std::error_code* ec,
-    endpoint_name* result_out)
+    std::error_code* ec)
 {
     auto& op = reverse_op_;
     op.reset();
-    op.cont       = std::move(cont);
-    op.ex         = d;
-    op.ec_out     = ec;
-    op.result_out = result_out;
-    op.impl       = this;
-    op.ep         = ep;
-    op.flags      = flags;
+    op.cont   = std::move(cont);
+    op.ex     = d;
+    op.ec_out = ec;
+    op.impl   = this;
+    op.ep     = ep;
+    op.flags  = flags;
     op.start(token);
 
     // Keep io_context alive while resolution is pending
@@ -581,6 +550,25 @@ win_resolver::cancel_lookup() noexcept
         ::GetAddrInfoExCancel(&h);
 }
 
+inline std::vector<endpoint>
+win_resolver::take_results()
+{
+    // Freed whether or not the conversion throws.
+    std::unique_ptr<ADDRINFOEXW, decltype(&::FreeAddrInfoExW)> ai(
+        std::exchange(op_.results, nullptr), &::FreeAddrInfoExW);
+    if (!ai)
+        return {};
+    return resolver_detail::convert_results(ai.get());
+}
+
+inline endpoint_name
+win_resolver::take_name()
+{
+    return endpoint_name{
+        resolver_detail::from_wide(reverse_op_.host),
+        resolver_detail::from_wide(reverse_op_.service)};
+}
+
 inline void
 win_resolver::do_reverse_resolve_work(pool_work_item* w) noexcept
 {
@@ -603,23 +591,15 @@ win_resolver::do_reverse_resolve_work(pool_work_item* w) noexcept
         ss_len = sizeof(sockaddr_in6);
     }
 
-    wchar_t host[NI_MAXHOST];
-    wchar_t service[NI_MAXSERV];
-
+    auto& op   = self->reverse_op_;
     int result = ::GetNameInfoW(
-        reinterpret_cast<sockaddr*>(&ss), ss_len, host, NI_MAXHOST, service,
-        NI_MAXSERV,
-        resolver_detail::flags_to_ni_flags(self->reverse_op_.flags));
+        reinterpret_cast<sockaddr*>(&ss), ss_len, op.host, NI_MAXHOST,
+        op.service, NI_MAXSERV, resolver_detail::flags_to_ni_flags(op.flags));
 
     if (!self->reverse_op_.cancelled.load(std::memory_order_acquire))
     {
         if (result == 0)
-        {
-            self->reverse_op_.stored_host = resolver_detail::from_wide(host);
-            self->reverse_op_.stored_service =
-                resolver_detail::from_wide(service);
             self->reverse_op_.gai_error = 0;
-        }
         else
         {
             self->reverse_op_.gai_error = result;

@@ -42,11 +42,11 @@ class win_local_stream_acceptor;
 */
 struct local_stream_accept_op : overlapped_op
 {
-    SOCKET accepted_socket                = INVALID_SOCKET;
+    SOCKET accepted_socket = INVALID_SOCKET;
+    // The caller's closed impl, borrowed until the accept completes.
     win_local_stream_socket* peer_wrapper = nullptr;
     win_local_stream_acceptor& acceptor;
-    SOCKET listen_socket                 = INVALID_SOCKET;
-    io_object::implementation** impl_out = nullptr;
+    SOCKET listen_socket = INVALID_SOCKET;
     // 2 * (sizeof(un_sa_t) + 16) = 2 * (110 + 16) = 252
     char addr_buf[2 * (sizeof(un_sa_t) + 16)];
 
@@ -121,7 +121,7 @@ public:
         capy::executor_ref d,
         std::stop_token token,
         std::error_code* ec,
-        io_object::implementation** impl_out) override;
+        io_object::implementation* peer) override;
 
     std::coroutine_handle<> wait(
         capy::coro_chain&& cont,

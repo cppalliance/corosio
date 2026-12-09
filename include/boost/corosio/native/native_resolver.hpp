@@ -85,8 +85,17 @@ class native_resolver : public resolver
             std::stop_token const& token) const
         {
             return self_.get_impl().resolve(
-                std::move(cont), ex, host_, service_, flags_, token, &this->ec_,
-                &this->value_);
+                std::move(cont), ex, host_, service_, flags_, token,
+                &this->ec_);
+        }
+
+        // The lookup's results are converted here, where running out of
+        // memory reaches the awaiter.
+        [[nodiscard]] capy::results<std::vector<endpoint>> await_resume() const
+        {
+            if (!this->ec_)
+                this->value_ = self_.get_impl().take_results();
+            return {this->ec_, std::move(this->value_)};
         }
     };
 
@@ -115,13 +124,14 @@ class native_resolver : public resolver
             std::stop_token const& token) const
         {
             return self_.get_impl().resolve(
-                std::move(cont), ex, host_, {}, flags_, token, &this->ec_,
-                &this->value_);
+                std::move(cont), ex, host_, {}, flags_, token, &this->ec_);
         }
 
         [[nodiscard]] capy::results<std::vector<ip_address>>
         await_resume() const
         {
+            if (!this->ec_)
+                this->value_ = self_.get_impl().take_results();
             std::vector<ip_address> addrs;
             addrs.reserve(this->value_.size());
             for (auto const& entry : this->value_)
@@ -166,8 +176,14 @@ class native_resolver : public resolver
             std::stop_token const& token) const
         {
             return self_.get_impl().reverse_resolve(
-                std::move(cont), ex, ep_, flags_, token, &this->ec_,
-                &this->value_);
+                std::move(cont), ex, ep_, flags_, token, &this->ec_);
+        }
+
+        [[nodiscard]] capy::results<endpoint_name> await_resume() const
+        {
+            if (!this->ec_)
+                this->value_ = self_.get_impl().take_name();
+            return {this->ec_, std::move(this->value_)};
         }
     };
 

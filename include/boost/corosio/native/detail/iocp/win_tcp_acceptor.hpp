@@ -40,12 +40,12 @@ class win_tcp_acceptor;
 /** Accept operation state. */
 struct accept_op : overlapped_op
 {
-    SOCKET accepted_socket       = INVALID_SOCKET;
-    int accepted_family          = AF_UNSPEC;
+    SOCKET accepted_socket = INVALID_SOCKET;
+    int accepted_family    = AF_UNSPEC;
+    // The caller's closed impl, borrowed until the accept completes.
     win_tcp_socket* peer_wrapper = nullptr;
     win_tcp_acceptor& acceptor;
-    SOCKET listen_socket                 = INVALID_SOCKET;
-    io_object::implementation** impl_out = nullptr;
+    SOCKET listen_socket = INVALID_SOCKET;
     char addr_buf[2 * (sizeof(sockaddr_in6) + 16)];
 
     static void do_complete(
@@ -128,7 +128,7 @@ public:
         capy::executor_ref d,
         std::stop_token token,
         std::error_code* ec,
-        io_object::implementation** impl_out) override;
+        io_object::implementation* peer) override;
 
     std::coroutine_handle<> wait(
         capy::coro_chain&& cont,

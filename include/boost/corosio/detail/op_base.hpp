@@ -75,7 +75,7 @@ public:
 };
 
 /* CRTP base for awaitables that return results<Value> for a
-   moved-out result object (e.g. the resolver's result lists).
+   moved-out result object.
 
    Derived classes must provide:
 
@@ -84,8 +84,10 @@ public:
          capy::executor_ref ex,
          std::stop_token const& token) const;
 
-   which forwards to the backend implementation method, passing
-   token, &ec_, and &value_ as the cancellation/output parameters.
+   which forwards to the backend implementation method, passing token
+   and &ec_, and either &value_ for the backend to fill (as the signal
+   set does) or nothing, with the derived await_resume filling value_
+   instead (as the resolver does).
 */
 template<class Derived, class Value>
 class value_op_base

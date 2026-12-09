@@ -108,8 +108,7 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         friend detail::void_op_base<move_accept_awaitable>;
 
         local_stream_acceptor& acc_;
-        mutable io_object::implementation* peer_impl_ = nullptr;
-
+        mutable handle peer_h_;
 
         explicit move_accept_awaitable(local_stream_acceptor& acc) noexcept
             : acc_(acc)
@@ -122,22 +121,14 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
             std::stop_token const& token) const
         {
             return acc_.get().accept(
-                std::move(cont), ex, token, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, peer_h_.get());
         }
 
     public:
-        // A peer accepted for an awaiter that never resumed is closed
-        // here, or nothing would own it.
-        ~move_accept_awaitable()
-        {
-            if (peer_impl_)
-                discard_peer(acc_, peer_impl_);
-        }
-
         [[nodiscard]] capy::results<local_stream_socket>
         await_resume() const noexcept
         {
-            return take_peer(acc_, this->ec_, peer_impl_);
+            return take_peer(this->ec_, peer_h_);
         }
     };
 
@@ -149,8 +140,7 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
 
         local_stream_acceptor& acc_;
         local_stream_socket& peer_;
-        mutable io_object::implementation* peer_impl_ = nullptr;
-
+        mutable handle peer_h_;
 
         accept_awaitable(
             local_stream_acceptor& acc, local_stream_socket& peer) noexcept
@@ -165,22 +155,14 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
             std::stop_token const& token) const
         {
             return acc_.get().accept(
-                std::move(cont), ex, token, &this->ec_, &peer_impl_);
+                std::move(cont), ex, token, &this->ec_, peer_h_.get());
         }
 
     public:
-        // A peer accepted for an awaiter that never resumed is closed
-        // here, or nothing would own it.
-        ~accept_awaitable()
-        {
-            if (peer_impl_)
-                discard_peer(acc_, peer_impl_);
-        }
-
         [[nodiscard]] capy::results<> await_resume() const noexcept
         {
-            if (!this->ec_ && peer_impl_)
-                peer_.h_.reset(std::exchange(peer_impl_, nullptr));
+            if (!this->ec_ && peer_h_)
+                peer_.h_ = std::move(peer_h_);
             return {this->ec_};
         }
     };
@@ -354,6 +336,9 @@ public:
         @p peer is reset to the accepted connection. Only one
         accept may be in flight at a time.
 
+        @throws std::bad_alloc If the accepted socket cannot be
+            allocated; nothing is accepted.
+
         @param peer The socket to receive the accepted connection.
 
         @par Cancellation
@@ -370,6 +355,8 @@ public:
         accept_awaitable aw(*this, peer);
         if (!is_open())
             aw.ec_ = make_error_code(std::errc::bad_file_descriptor);
+        else
+            aw.peer_h_ = make_peer(*this);
         return aw;
     }
 
@@ -413,6 +400,9 @@ public:
         On cancellation, yields `capy::cond::canceled` with
         a default-constructed socket.
 
+        @throws std::bad_alloc If the accepted socket cannot be
+            allocated; nothing is accepted.
+
         @return An awaitable that completes with
             results<`local_stream_socket`>.
 
@@ -426,6 +416,8 @@ public:
         move_accept_awaitable aw(*this);
         if (!is_open())
             aw.ec_ = make_error_code(std::errc::bad_file_descriptor);
+        else
+            aw.peer_h_ = make_peer(*this);
         return aw;
     }
 
@@ -570,15 +562,15 @@ public:
         /** Initiate an asynchronous accept.
 
             On completion the backend sets @p *ec and, on
-            success, stores a pointer to the new socket
-            implementation in @p *impl_out.
+            success, installs the connection in @p peer.
 
             @param cont Continuation to resume on completion; it lives in
                 the awaiting frame until then.
             @param ex Executor for dispatching the completion.
             @param token Stop token for cancellation.
             @param ec Output error code.
-            @param impl_out Output pointer for the accepted socket.
+            @param peer A closed implementation from this acceptor's
+                socket service, owned by the caller.
             @return Coroutine handle to resume immediately.
         */
         virtual std::coroutine_handle<> accept(
@@ -586,7 +578,7 @@ public:
             capy::executor_ref ex,
             std::stop_token token,
             std::error_code* ec,
-            io_object::implementation** impl_out) = 0;
+            io_object::implementation* peer) = 0;
 
         /** Initiate an asynchronous wait for acceptor readiness.
 
@@ -706,32 +698,27 @@ protected:
     {
     }
 
-    /** Install an accepted implementation into the peer socket.
+    /** Create the closed peer an accept installs its connection in.
 
-        Derived acceptors call this to hand the accepted connection to
-        the caller's socket, which cannot reach @ref io_object::handle
-        itself.
-
-        @param peer The socket receiving the accepted connection.
-
-        @param impl The accepted implementation, or `nullptr` on failure.
+        @throws std::bad_alloc If memory is exhausted.
     */
-    static void reset_peer_impl(
-        local_stream_socket& peer, io_object::implementation* impl) noexcept
+    static handle make_peer(local_stream_acceptor& acc);
+
+    /// Give an accepted peer to the caller's socket; an empty handle does nothing.
+    static void give_peer(local_stream_socket& peer, handle& h) noexcept
     {
-        if (impl)
-            peer.h_.reset(impl);
+        if (h)
+            peer.h_ = std::move(h);
     }
 
-    /// Take ownership of an accepted peer without constructing a throwaway socket.
-    static capy::results<local_stream_socket> take_peer(
-        local_stream_acceptor& acc,
-        std::error_code ec,
-        io_object::implementation*& impl) noexcept;
-
-    /// Close and release a non-null accepted peer no socket took over.
-    static void discard_peer(
-        local_stream_acceptor& acc, io_object::implementation* impl) noexcept;
+    /// Return an accepted peer, or a socket with no context on failure.
+    static capy::results<local_stream_socket>
+    take_peer(std::error_code ec, handle& h) noexcept
+    {
+        if (ec || !h)
+            return {ec, local_stream_socket()};
+        return {ec, local_stream_socket(std::move(h))};
+    }
 
 private:
     capy::execution_context& ctx_;

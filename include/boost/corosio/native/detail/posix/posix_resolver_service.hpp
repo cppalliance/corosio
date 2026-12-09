@@ -22,6 +22,7 @@
 #include <boost/corosio/detail/thread_pool.hpp>
 
 #include <cerrno>
+#include <memory>
 #include <vector>
 
 namespace boost::corosio::detail {
@@ -256,14 +257,13 @@ posix_resolver::resolve_op::reset() noexcept
 {
     host.clear();
     service.clear();
-    flags          = resolve_flags::none;
-    stored_results = std::vector<endpoint>{};
-    gai_error      = 0;
-    sys_errno      = 0;
+    flags = resolve_flags::none;
+    free_results();
+    gai_error = 0;
+    sys_errno = 0;
     cancelled.store(false, std::memory_order_relaxed);
     stop_cb.reset();
     ec_out = nullptr;
-    out    = nullptr;
 }
 
 inline void
@@ -283,9 +283,6 @@ posix_resolver::resolve_op::operator()()
         else
             *ec_out = {}; // Clear on success
     }
-
-    if (out && !was_cancelled && gai_error == 0)
-        *out = std::move(stored_results);
 
     // Hold the keepalive across the dispatch: it may be the last
     // reference to the implementation this op is embedded in.
@@ -311,16 +308,15 @@ posix_resolver::resolve_op::destroy()
 inline void
 posix_resolver::reverse_resolve_op::reset() noexcept
 {
-    ep    = endpoint{};
-    flags = reverse_flags::none;
-    stored_host.clear();
-    stored_service.clear();
-    gai_error = 0;
-    sys_errno = 0;
+    ep         = endpoint{};
+    flags      = reverse_flags::none;
+    host[0]    = '\0';
+    service[0] = '\0';
+    gai_error  = 0;
+    sys_errno  = 0;
     cancelled.store(false, std::memory_order_relaxed);
     stop_cb.reset();
-    ec_out     = nullptr;
-    result_out = nullptr;
+    ec_out = nullptr;
 }
 
 inline void
@@ -339,12 +335,6 @@ posix_resolver::reverse_resolve_op::operator()()
                 gai_error, sys_errno);
         else
             *ec_out = {}; // Clear on success
-    }
-
-    if (result_out && !was_cancelled && gai_error == 0)
-    {
-        *result_out =
-            endpoint_name{std::move(stored_host), std::move(stored_service)};
     }
 
     // Hold the keepalive across the dispatch: it may be the last
@@ -376,8 +366,7 @@ posix_resolver::resolve(
     std::string_view service,
     resolve_flags flags,
     std::stop_token token,
-    std::error_code* ec,
-    std::vector<endpoint>* out)
+    std::error_code* ec)
 {
     if (svc_.resolver_unavailable())
     {
@@ -390,7 +379,6 @@ posix_resolver::resolve(
     op.cont    = std::move(cont);
     op.ex      = ex;
     op.ec_out  = ec;
-    op.out     = out;
     op.host    = host;
     op.service = service;
     op.flags   = flags;
@@ -427,8 +415,7 @@ posix_resolver::reverse_resolve(
     endpoint const& ep,
     reverse_flags flags,
     std::stop_token token,
-    std::error_code* ec,
-    endpoint_name* result_out)
+    std::error_code* ec)
 {
     if (svc_.resolver_unavailable())
     {
@@ -438,12 +425,11 @@ posix_resolver::reverse_resolve(
 
     auto& op = reverse_op_;
     op.reset();
-    op.cont       = std::move(cont);
-    op.ex         = ex;
-    op.ec_out     = ec;
-    op.result_out = result_out;
-    op.ep         = ep;
-    op.flags      = flags;
+    op.cont   = std::move(cont);
+    op.ex     = ex;
+    op.ec_out = ec;
+    op.ep     = ep;
+    op.flags  = flags;
     op.start(token);
 
     // Keep this context alive while resolution is pending
@@ -470,6 +456,23 @@ posix_resolver::reverse_resolve(
     return std::noop_coroutine();
 }
 
+inline std::vector<endpoint>
+posix_resolver::take_results()
+{
+    // Freed whether or not the conversion throws.
+    std::unique_ptr<addrinfo, void (*)(addrinfo*)> ai(
+        std::exchange(op_.results, nullptr), &::freeaddrinfo);
+    if (!ai)
+        return {};
+    return posix_resolver_detail::convert_results(ai.get());
+}
+
+inline endpoint_name
+posix_resolver::take_name()
+{
+    return endpoint_name{reverse_op_.host, reverse_op_.service};
+}
+
 inline void
 posix_resolver::cancel() noexcept
 {
@@ -488,19 +491,22 @@ posix_resolver::do_resolve_work(pool_work_item* w) noexcept
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags    = posix_resolver_detail::flags_to_hints(self->op_.flags);
 
+    // A lookup cancelled while it waited in the queue never blocks the
+    // pool on the lookup itself.
     struct addrinfo* ai = nullptr;
-    int result          = ::getaddrinfo(
-        self->op_.host.empty() ? nullptr : self->op_.host.c_str(),
-        self->op_.service.empty() ? nullptr : self->op_.service.c_str(), &hints,
-        &ai);
+    int result          = EAI_AGAIN;
+    if (!self->op_.cancelled.load(std::memory_order_acquire))
+        result = ::getaddrinfo(
+            self->op_.host.empty() ? nullptr : self->op_.host.c_str(),
+            self->op_.service.empty() ? nullptr : self->op_.service.c_str(),
+            &hints, &ai);
     int saved_err = (result == EAI_SYSTEM) ? errno : 0;
 
     if (!self->op_.cancelled.load(std::memory_order_acquire))
     {
         if (result == 0 && ai)
         {
-            self->op_.stored_results =
-                posix_resolver_detail::convert_results(ai);
+            self->op_.results   = std::exchange(ai, nullptr);
             self->op_.gai_error = 0;
             self->op_.sys_errno = 0;
         }
@@ -543,23 +549,21 @@ posix_resolver::do_reverse_resolve_work(pool_work_item* w) noexcept
         ss_len = sizeof(sockaddr_in6);
     }
 
-    char host[NI_MAXHOST];
-    char service[NI_MAXSERV];
-
-    int result = ::getnameinfo(
-        reinterpret_cast<sockaddr*>(&ss), ss_len, host, sizeof(host), service,
-        sizeof(service),
-        posix_resolver_detail::flags_to_ni_flags(self->reverse_op_.flags));
+    auto& op   = self->reverse_op_;
+    int result = EAI_AGAIN;
+    if (!op.cancelled.load(std::memory_order_acquire))
+        result = ::getnameinfo(
+            reinterpret_cast<sockaddr*>(&ss), ss_len, op.host, sizeof(op.host),
+            op.service, sizeof(op.service),
+            posix_resolver_detail::flags_to_ni_flags(op.flags));
     int saved_err = (result == EAI_SYSTEM) ? errno : 0;
 
     if (!self->reverse_op_.cancelled.load(std::memory_order_acquire))
     {
         if (result == 0)
         {
-            self->reverse_op_.stored_host    = host;
-            self->reverse_op_.stored_service = service;
-            self->reverse_op_.gai_error      = 0;
-            self->reverse_op_.sys_errno      = 0;
+            self->reverse_op_.gai_error = 0;
+            self->reverse_op_.sys_errno = 0;
         }
         else
         {
