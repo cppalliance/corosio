@@ -736,9 +736,12 @@ struct openssl_stream_test
         test::testPkcs12Chain(make_stream);
         test::testCertificateChain(make_stream);
         test::testDefaultVerifyPaths(make_stream);
-        test::testCrlRevocation(make_stream, /*crl_supported=*/true);
+        test::testCrlRevocation(
+            make_stream, /*crl_supported=*/true, /*intermediate_crls=*/true);
         test::testVerifyCallback(make_stream);
         test::testVerifyCallbackOnSuccess(make_stream);
+        test::testSniCallbackNotOnClient(make_stream);
+        test::testMovedFromContextFailsHandshake(make_stream);
         test::testMtls(make_stream);
         test::testMoveSemantics(make_stream);
         test::testAbruptClose(make_stream);

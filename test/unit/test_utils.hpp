@@ -1450,6 +1450,35 @@ inline constexpr char const* revoked_crl_pem =
     "8122Qwh+h0NOgHk=\n"
     "-----END X509 CRL-----\n";
 
+/** CRL signed by root_ca_cert_pem revoking the intermediate CA that
+    issued the make_fullchain_server_context leaf. */
+inline constexpr char const* intermediate_revoked_crl_pem =
+    "-----BEGIN X509 CRL-----\n"
+    "MIIBmjCBgwIBATANBgkqhkiG9w0BAQsFADAXMRUwEwYDVQQDDAxUZXN0IFJvb3Qg\n"
+    "Q0EXDTI2MTEwMTAwMDAwMFoXDTM1MTIzMTAwMDAwMFowJzAlAhRxQHNtuel1O97A\n"
+    "QhGHQUsEO8MMExcNMjYxMjAxMTgyNDIxWqAPMA0wCwYDVR0UBAQCAhAAMA0GCSqG\n"
+    "SIb3DQEBCwUAA4IBAQAub2ocKO0CYOYCyKxSwWpX3gG8CNkXWmwRGjotPO2Xj5Bv\n"
+    "IgauchkPYBQJ/NrYj3lBMPwWYG2yVOm+O0CcE6Iz62423ReUde/TE0qX17BUKbKT\n"
+    "DplMMHxVZB4PBxgg79/IzrjFoOTlXABuacTcP01ziiCrj/2wVA6IbENkR+1dnE/H\n"
+    "uVJYFx2FM2yyAvrN8kab5tq+LcjAaDZDDFwRzhycqywQq/2DiNdSFWU/fo9veF0q\n"
+    "f/C8WcNx4lyaxE4cmB9EQqGEJAxgW8XpbOE0oD3ZW7Eiy/pm5N9Bq9SxUpoINfto\n"
+    "ldXDObytlMBhbnC0CexuGfdzIcdajJvy3T543kV8\n"
+    "-----END X509 CRL-----\n";
+
+/** Empty CRL signed by the intermediate CA of
+    make_fullchain_server_context. */
+inline constexpr char const* intermediate_crl_pem =
+    "-----BEGIN X509 CRL-----\n"
+    "MIIBeDBiAgEBMA0GCSqGSIb3DQEBCwUAMB8xHTAbBgNVBAMMFFRlc3QgSW50ZXJt\n"
+    "ZWRpYXRlIENBFw0yNjExMDEwMDAwMDBaFw0zNTEyMzEwMDAwMDBaoA8wDTALBgNV\n"
+    "HRQEBAICIAAwDQYJKoZIhvcNAQELBQADggEBAHwMLtrwepLyTVMVZ7do9buN9UWW\n"
+    "sWwVI9crhuq7lOL/Zu98MA7JSpSiw9uztOJ3/qp5lqZ1hIpgdGy1QutqCwRJhsCZ\n"
+    "zskqHVWCUDs0Byt0/84La60G1uWF9McreWp40VzGHelIumxkG3U5COOjGNxpOC4C\n"
+    "UdoKTC5Dj5oyyZEl8gxcgjzTElW7yAG5jjM1Uu6hW4b9EmvATKBgM3rzXPDSFjSr\n"
+    "8B0ISeFPDaHCyLeDZUmTV9A3uUfXn1R4YaRP7Lr+K/FRT3DBfBDfbRPDiDEJgsw8\n"
+    "q3VuPcNvc/PHTGh71T91n2El/zxmwpbOj4WNhST/vDjYQ7I3giI7evQ422Q=\n"
+    "-----END X509 CRL-----\n";
+
 /** Create a server context whose key needs the password callback. */
 inline tls_context
 make_encrypted_key_server_context(bool& callback_invoked)

@@ -68,7 +68,13 @@ enum class tls_file_format
 */
 enum class tls_verify_mode
 {
-    /// Do not request or verify the peer certificate.
+    /** Do not request or verify the peer certificate.
+
+        This is the default. A client in this mode accepts any server
+        certificate. A name given to `set_hostname` is not checked
+        either, and a verify callback's verdict is ignored. Set `peer`
+        or `require_peer` to authenticate the server.
+    */
     none,
 
     /// Request and verify the peer certificate if presented.
@@ -192,6 +198,7 @@ public:
 namespace detail {
 struct tls_context_data;
 tls_context_data const& get_tls_context_data(tls_context const&) noexcept;
+bool is_empty_tls_context(tls_context const&) noexcept;
 } // namespace detail
 
 #ifdef _MSC_VER
@@ -244,6 +251,10 @@ class BOOST_COROSIO_DECL tls_context
 
     friend detail::tls_context_data const&
     detail::get_tls_context_data(tls_context const&) noexcept;
+    friend bool detail::is_empty_tls_context(tls_context const&) noexcept;
+
+    // A moved-from context is empty; configuring it starts over.
+    implementation& mutable_impl();
 
 public:
     /** Construct a default TLS context.
@@ -251,7 +262,10 @@ public:
         Creates a context with default settings suitable for TLS 1.2
         and TLS 1.3 connections. No certificates or trust anchors are
         loaded; call the appropriate methods to configure credentials
-        and verification.
+        and verification. The verify mode starts as
+        @ref tls_verify_mode::none, which authenticates no peer: a
+        client must set a trust anchor and `tls_verify_mode::peer` to
+        check the server.
 
         @par Example
         @par !example tls_context
@@ -275,7 +289,11 @@ public:
     tls_context& operator=(tls_context const& other) = default;
 
     /** Transfers ownership of the TLS context from another instance.
-        After the move, `other` is in a valid but empty state.
+
+        After the move, `other` is empty. Configuring it again starts
+        from the defaults of a newly constructed context; a stream
+        made from it while empty fails its handshake with
+        `errc::invalid_argument`.
 
         @param other The context to move from.
     */
@@ -283,7 +301,7 @@ public:
 
     /** Releases the current context's shared ownership and transfers
         ownership from another instance. After the move, `other` is
-        in a valid but empty state.
+        empty, as for the move constructor.
 
         @param other The context to move from.
 
@@ -743,9 +761,11 @@ public:
 
         The callback receives the built-in verification result so far and
         a `verify_context` describing the certificate being verified. Return
-        `true` to accept the certificate, `false` to reject. Inspect the
-        certificate portably via `verify_context::certificate()` (its DER
-        encoding) — for example to pin a specific certificate.
+        `true` to accept the certificate, `false` to reject. The verdict
+        counts only when the verify mode is `peer` or `require_peer`;
+        under @ref tls_verify_mode::none the library ignores it. Inspect
+        the certificate portably via `verify_context::certificate()` (its
+        DER encoding) — for example to pin a specific certificate.
 
         @par Backend Support
 
@@ -831,7 +851,14 @@ public:
         from the URLs in a certificate's CRL Distribution Points
         extension.
 
-        @param crl The CRL data in DER or PEM format.
+        @param crl The CRL data in DER or PEM format. PEM data may hold
+            several CRLs; all of them are loaded. On WolfSSL a CRL loads
+            only if its issuer is already a trust anchor; one signed by
+            an intermediate CA fails the handshake. WolfSSL also holds
+            one CRL per issuer. One with a higher CRL number replaces
+            the held one, and any other from that issuer fails the
+            handshake. An issuer that splits its revocations across
+            several current CRLs is therefore not supported there.
 
         @return Success. The CRL is recorded and decoded when the native
             context is first built; a malformed CRL surfaces as a
@@ -882,12 +909,18 @@ public:
         @par !example set_revocation_policy
 
         @note Revocation is checked via CRLs supplied with @ref add_crl /
-            @ref add_crl_file. `soft_fail` accepts a certificate whose
-            status cannot be determined (missing/expired CRL) but rejects
-            one that is actually revoked; `hard_fail` also rejects unknown
-            status. OCSP-based revocation is not available (see the TLS
-            guide). On WolfSSL a non-disabled policy requires a `HAVE_CRL`
-            build, else the handshake fails with
+            @ref add_crl_file. Every certificate in the chain is checked,
+            so a revoked intermediate CA rejects the certificates it
+            issued; a self-signed trust anchor needs no CRL. `soft_fail`
+            accepts a certificate whose status cannot be determined
+            (missing/expired CRL) but rejects one that is actually
+            revoked. `hard_fail` also rejects unknown status, which
+            requires a CRL from the issuer of each certificate in the
+            chain. On WolfSSL `soft_fail` accepts only a missing CRL: an
+            expired one rejects, because WolfSSL does not look the
+            certificate up in it. OCSP-based revocation is not available
+            (see the TLS guide). On WolfSSL a non-disabled policy
+            requires a `HAVE_CRL` build, else the handshake fails with
             `std::errc::function_not_supported`.
 
         @see @ref tls_revocation_policy

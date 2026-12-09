@@ -145,12 +145,21 @@ namespace detail {
 
     @param ctx The TLS context.
 
+    @pre `!is_empty_tls_context(ctx)`.
+
     @return Reference to the context implementation.
 */
 inline tls_context_data const&
 get_tls_context_data(tls_context const& ctx) noexcept
 {
     return *ctx.impl_;
+}
+
+/// Return true for a moved-from context, which holds no configuration.
+inline bool
+is_empty_tls_context(tls_context const& ctx) noexcept
+{
+    return !ctx.impl_;
 }
 
 } // namespace detail

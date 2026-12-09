@@ -53,6 +53,25 @@ struct tls_context_test
         BOOST_TEST(data.revocation == tls_revocation_policy::disabled);
     }
 
+    // A moved-from context is empty; configuring it starts over from
+    // the defaults rather than dereferencing nothing.
+    void testReconfigureMovedFrom()
+    {
+        tls_context a;
+        BOOST_TEST(!a.set_verify_mode(tls_verify_mode::peer));
+        tls_context b(std::move(a));
+        BOOST_TEST(detail::is_empty_tls_context(a));
+
+        BOOST_TEST(!a.set_verify_depth(3));
+        BOOST_TEST(!detail::is_empty_tls_context(a));
+        auto const& data = detail::get_tls_context_data(a);
+        BOOST_TEST_EQ(data.verify_depth, 3);
+        BOOST_TEST(data.verification_mode == tls_verify_mode::none);
+        BOOST_TEST(
+            detail::get_tls_context_data(b).verification_mode ==
+            tls_verify_mode::peer);
+    }
+
     void testCopyAndMove()
     {
         tls_context a;
@@ -501,6 +520,7 @@ struct tls_context_test
     {
         testDefaultConstruction();
         testCopyAndMove();
+        testReconfigureMovedFrom();
 
         testUseCertificateInMemory();
         testUseCertificateChainInMemory();

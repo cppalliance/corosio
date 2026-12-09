@@ -21,6 +21,7 @@
 #include <openssl/err.h>
 #include <openssl/bio.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <openssl/pkcs12.h>
 
 #include <cstring>
@@ -208,6 +209,19 @@ verify_callback_trampoline(int preverified, X509_STORE_CTX* store_ctx)
 
     bool ok = preverified != 0;
 
+    // A self-signed trust anchor has no issuer to revoke it, so a CRL
+    // for it is never required.
+    if (!ok &&
+        X509_STORE_CTX_get_error(store_ctx) == X509_V_ERR_UNABLE_TO_GET_CRL)
+    {
+        X509* cert = X509_STORE_CTX_get_current_cert(store_ctx);
+        if (cert && X509_check_issued(cert, cert) == X509_V_OK)
+        {
+            X509_STORE_CTX_set_error(store_ctx, X509_V_OK);
+            ok = true;
+        }
+    }
+
     // Soft-fail revocation: accept certificates whose revocation status
     // could not be determined (missing/expired CRL), but never downgrade
     // an actual revocation. hard_fail leaves every CRL error fatal.
@@ -294,6 +308,11 @@ alpn_select_cb(
 static int
 sni_callback(SSL* ssl, int* /* alert */, void* /* arg */)
 {
+    // OpenSSL also calls this when a client parses the server's
+    // server_name acknowledgement; the hook is server-side only.
+    if (!SSL_is_server(ssl))
+        return SSL_TLSEXT_ERR_OK;
+
     char const* servername = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
     if (!servername)
         return SSL_TLSEXT_ERR_NOACK;
@@ -630,10 +649,10 @@ public:
         ERR_clear_error();
 
         // Certificate revocation via CRLs. Load any supplied CRLs and, when
-        // a revocation policy is active, enable leaf CRL checking. soft_fail
-        // vs hard_fail is applied in the verify trampoline. CRL_CHECK (leaf
-        // only) is used so a missing CRL for a trusted root is not itself an
-        // error.
+        // a revocation policy is active, check every certificate in the
+        // chain: a revoked intermediate must not keep issuing trusted
+        // certificates. soft_fail vs hard_fail is applied in the verify
+        // trampoline.
         if (cd.revocation != tls_revocation_policy::disabled)
         {
             for (auto const& crl_data : cd.crls)
@@ -645,34 +664,46 @@ public:
                     setup_failed_ = true;
                     continue;
                 }
-                // Accept PEM or DER (the documented contract). Try PEM first,
-                // then rewind and try DER.
-                X509_CRL* crl =
-                    PEM_read_bio_X509_CRL(bio, nullptr, nullptr, nullptr);
-                if (!crl)
-                {
-                    BIO_reset(bio);
-                    crl = d2i_X509_CRL_bio(bio, nullptr);
-                }
-                if (crl)
-                {
+                auto add = [&](X509_CRL* crl) {
                     if (X509_STORE_add_crl(store, crl) != 1 &&
                         ERR_GET_REASON(ERR_peek_last_error()) !=
                             X509_R_CERT_ALREADY_IN_HASH_TABLE)
                         setup_failed_ = true;
                     X509_CRL_free(crl);
+                };
+                // Accept PEM or DER (the documented contract). A PEM entry
+                // may hold a bundle, and every CRL in it is loaded: a
+                // dropped one leaves its issuer's certificates "status
+                // unknown", which soft_fail accepts even when revoked.
+                bool added = false;
+                while (X509_CRL* crl = PEM_read_bio_X509_CRL(
+                           bio, nullptr, nullptr, nullptr))
+                {
+                    add(crl);
+                    added = true;
+                }
+                if (added)
+                {
+                    unsigned long const err = ERR_peek_last_error();
+                    if (ERR_GET_LIB(err) != ERR_LIB_PEM ||
+                        ERR_GET_REASON(err) != PEM_R_NO_START_LINE)
+                        setup_failed_ = true;
                 }
                 else
                 {
-                    // A supplied CRL that parses as neither PEM nor DER must
-                    // not be silently dropped; record it so the handshake
-                    // fails closed rather than weakening revocation.
-                    setup_failed_ = true;
+                    BIO_reset(bio);
+                    if (X509_CRL* crl = d2i_X509_CRL_bio(bio, nullptr))
+                        add(crl);
+                    else
+                        // Neither PEM nor DER: fail closed rather than
+                        // weaken revocation by dropping it.
+                        setup_failed_ = true;
                 }
                 ERR_clear_error();
                 BIO_free(bio);
             }
-            X509_STORE_set_flags(store, X509_V_FLAG_CRL_CHECK);
+            X509_STORE_set_flags(
+                store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
             ERR_clear_error();
         }
 
@@ -730,6 +761,8 @@ engine::~engine()
 std::error_code
 engine::init(tls_context const& ctx)
 {
+    if (is_empty_tls_context(ctx))
+        return std::make_error_code(std::errc::invalid_argument);
     auto& cd = get_tls_context_data(ctx);
     nc_      = get_openssl_native_context(cd);
     if (!nc_->ctx_)
