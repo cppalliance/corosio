@@ -82,6 +82,15 @@
 #define BOOST_COROSIO_HAS_POSIX_SYNCHRONIZED_IO 0
 #endif
 
+// pipe2, accept4 and SOCK_CLOEXEC, which set close-on-exec atomically
+// so a fork racing descriptor creation cannot leak it into a child.
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
+    defined(__OpenBSD__) || defined(__DragonFly__)
+#define BOOST_COROSIO_HAS_ATOMIC_CLOEXEC 1
+#else
+#define BOOST_COROSIO_HAS_ATOMIC_CLOEXEC 0
+#endif
+
 #endif // BOOST_COROSIO_MRDOCS
 
 // ThreadSanitizer cannot model a standalone std::atomic_thread_fence;

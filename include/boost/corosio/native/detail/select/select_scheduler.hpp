@@ -173,7 +173,11 @@ private:
 inline select_scheduler::select_scheduler(capy::execution_context&, int)
     : pipe_fds_{-1, -1}
 {
+#if BOOST_COROSIO_HAS_ATOMIC_CLOEXEC
+    if (::pipe2(pipe_fds_, O_CLOEXEC) < 0)
+#else
     if (::pipe(pipe_fds_) < 0)
+#endif
         detail::throw_system_error(make_err(errno), "pipe");
 
     // The read end goes into an fd_set.

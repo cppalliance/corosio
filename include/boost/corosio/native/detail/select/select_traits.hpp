@@ -127,8 +127,14 @@ struct select_traits
             int new_fd;
             do
             {
+#if BOOST_COROSIO_HAS_ATOMIC_CLOEXEC
+                new_fd = ::accept4(
+                    fd, reinterpret_cast<sockaddr*>(&peer), &addrlen,
+                    SOCK_CLOEXEC);
+#else
                 new_fd =
                     ::accept(fd, reinterpret_cast<sockaddr*>(&peer), &addrlen);
+#endif
             }
             while (new_fd < 0 && errno == EINTR);
 
@@ -188,9 +194,12 @@ struct select_traits
         }
     };
 
-    // Create a plain socket (no atomic flags -- select is POSIX-portable).
+    // Remaining fd options are applied by set_fd_options().
     static int create_socket(int family, int type, int protocol) noexcept
     {
+#if BOOST_COROSIO_HAS_ATOMIC_CLOEXEC
+        type |= SOCK_CLOEXEC;
+#endif
         return ::socket(family, type, protocol);
     }
 

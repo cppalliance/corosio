@@ -58,6 +58,18 @@
 
 namespace boost::corosio::test::fault {
 
+#if !defined(_WIN32)
+// The calls that create the self-pipes and accepted sockets: the
+// atomic close-on-exec forms where the platform has them.
+#if BOOST_COROSIO_HAS_ATOMIC_CLOEXEC
+inline constexpr sys pipe_call   = sys::pipe2;
+inline constexpr sys accept_call = sys::accept4;
+#else
+inline constexpr sys pipe_call   = sys::pipe;
+inline constexpr sys accept_call = sys::accept;
+#endif
+#endif
+
 /* The one backend a process-wide suite may use.
 
    The signal self-pipe and its handlers are created once per process,

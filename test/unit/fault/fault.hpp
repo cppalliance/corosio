@@ -75,6 +75,7 @@ enum class sys
     sendmsg,
     poll,
     pipe,
+    pipe2,
     fcntl,
     ioctl,
     open,

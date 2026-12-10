@@ -347,7 +347,11 @@ flags_compatible(signal_set::flags_t existing, signal_set::flags_t requested)
 inline int
 make_signal_pipe(int (&fds)[2]) noexcept
 {
+#if BOOST_COROSIO_HAS_ATOMIC_CLOEXEC
+    if (::pipe2(fds, O_CLOEXEC) < 0)
+#else
     if (::pipe(fds) < 0)
+#endif
         return errno;
 
     for (int i = 0; i < 2; ++i)

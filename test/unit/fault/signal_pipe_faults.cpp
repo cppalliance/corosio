@@ -52,7 +52,7 @@ struct signal_pipe_faults
             io_context ioc(one_backend);
             signal_set ss(ioc);
             int const before = open_fds();
-            fault_scope f(sys::pipe, EMFILE);
+            fault_scope f(pipe_call, EMFILE);
             auto ec = ss.add(SIGUSR2);
             BOOST_TEST(f.fired());
             BOOST_TEST(ec == std::errc::too_many_files_open);

@@ -384,10 +384,11 @@ struct self_test
         });
 #if defined(__linux__) || defined(__FreeBSD__)
         expect(sys::fdatasync, [&] { return ::fdatasync(fd); });
-#endif
-#if defined(__linux__)
         expect(
             sys::accept4, [&] { return ::accept4(fd, nullptr, nullptr, 0); });
+        expect(sys::pipe2, [&] { return ::pipe2(pf, O_CLOEXEC); });
+#endif
+#if defined(__linux__)
         expect(sys::epoll_create1, [&] { return ::epoll_create1(0); });
         expect(sys::epoll_ctl, [&] {
             return ::epoll_ctl(fd, EPOLL_CTL_DEL, fd, nullptr);
@@ -604,9 +605,12 @@ struct self_test
         // No POSIX shadow spells a Win32 entry point.
         BOOST_TEST(!hook_is_live(sys::WSASocketW));
         BOOST_TEST(!hook_is_live(sys::CreateIoCompletionPort));
+#if defined(__linux__) || defined(__FreeBSD__)
+        BOOST_TEST(hook_is_live(sys::accept4));
+        BOOST_TEST(hook_is_live(sys::pipe2));
+#endif
 #if defined(__linux__)
         BOOST_TEST(hook_is_live(sys::epoll_ctl));
-        BOOST_TEST(hook_is_live(sys::accept4));
         BOOST_TEST(!hook_is_live(sys::kevent));
 #endif
 #if defined(__APPLE__) || defined(__FreeBSD__)
