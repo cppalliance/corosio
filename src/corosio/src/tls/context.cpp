@@ -13,12 +13,23 @@
 #include "detail/context_impl.hpp"
 
 #include <cerrno>
+#include <climits>
 #include <fstream>
 #include <sstream>
 
 namespace boost::corosio {
 
 namespace {
+
+// The TLS libraries take lengths as int (or long, 32 bits on Windows);
+// a larger input would be parsed only in part.
+std::error_code
+check_size(std::string_view data)
+{
+    if (data.size() > static_cast<std::size_t>(INT_MAX))
+        return std::make_error_code(std::errc::value_too_large);
+    return {};
+}
 
 // Read an entire file in binary mode into `out`, returning ENOENT if it
 // cannot be opened. Shared by the file-based credential/trust loaders.
@@ -31,7 +42,10 @@ read_file_contents(std::string_view filename, std::string& out)
 
     std::ostringstream ss;
     ss << file.rdbuf();
-    out = ss.str();
+    std::string contents = ss.str();
+    if (auto ec = check_size(contents))
+        return ec;
+    out = std::move(contents);
     return {};
 }
 
@@ -55,6 +69,8 @@ std::error_code
 tls_context::use_certificate(
     std::string_view certificate, tls_file_format format)
 {
+    if (auto ec = check_size(certificate))
+        return ec;
     mutable_impl().entity_certificate = std::string(certificate);
     mutable_impl().entity_cert_format = format;
     return {};
@@ -75,6 +91,8 @@ tls_context::use_certificate_file(
 std::error_code
 tls_context::use_certificate_chain(std::string_view chain)
 {
+    if (auto ec = check_size(chain))
+        return ec;
     mutable_impl().certificate_chain = std::string(chain);
     return {};
 }
@@ -89,6 +107,8 @@ std::error_code
 tls_context::use_private_key(
     std::string_view private_key, tls_file_format format)
 {
+    if (auto ec = check_size(private_key))
+        return ec;
     mutable_impl().private_key        = std::string(private_key);
     mutable_impl().private_key_format = format;
     return {};
@@ -107,6 +127,8 @@ tls_context::use_private_key_file(
 std::error_code
 tls_context::use_pkcs12(std::string_view data, std::string_view passphrase)
 {
+    if (auto ec = check_size(data))
+        return ec;
     // assign(ptr, len) rather than std::string(string_view): libstdc++'s
     // basic_string(const char*, size_t) computes std::distance(s, s + n),
     // whose one-past-the-end pointer ASan's detect_invalid_pointer_pairs
@@ -135,6 +157,8 @@ tls_context::use_pkcs12_file(
 std::error_code
 tls_context::add_certificate_authority(std::string_view ca)
 {
+    if (auto ec = check_size(ca))
+        return ec;
     mutable_impl().ca_certificates.emplace_back(ca);
     return {};
 }
@@ -259,6 +283,8 @@ tls_context::set_verify_callback_impl(
 std::error_code
 tls_context::add_crl(std::string_view crl)
 {
+    if (auto ec = check_size(crl))
+        return ec;
     mutable_impl().crls.emplace_back(crl);
     return {};
 }

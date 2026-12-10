@@ -303,6 +303,11 @@ public:
         An empty hostname (the default) disables SNI and hostname
         verification.
 
+        DNS names are matched by the TLS library's own rules. Those
+        accept a wildcard covering part of a label (`w*.example.com`).
+        Some library versions also fall back to the subject common name
+        of a certificate that lists no DNS names.
+
         If `hostname` is an IP literal (IPv4 or IPv6), it is matched
         against the certificate's iPAddress entries instead of its DNS
         names. No SNI is sent, because RFC 6066 excludes literals.

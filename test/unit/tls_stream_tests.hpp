@@ -38,6 +38,7 @@
 #include <stop_token>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 #include "test_suite.hpp"
 
@@ -2013,6 +2014,51 @@ testVerifyCallbackOnSuccess(StreamFactory make_stream)
         auto server_ctx = make_server_context();
         run_tls_test_fail(
             ioc, client_ctx, server_ctx, make_stream, make_stream);
+    }
+
+    // depth() is 0 for the peer's own certificate and grows toward the
+    // anchor, so a pin checked at depth 0 alone accepts a real chain.
+    {
+        std::vector<unsigned char> leaf;
+        int max_depth = -1;
+        {
+            io_context ioc;
+            tls_context client_ctx;
+            require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+            require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+            client_ctx.set_verify_callback(
+                [&](bool preverified, verify_context& vc) -> bool {
+                    if (vc.depth() > max_depth)
+                        max_depth = vc.depth();
+                    if (vc.depth() == 0)
+                    {
+                        auto der = vc.certificate();
+                        leaf.assign(der.begin(), der.end());
+                    }
+                    return preverified;
+                });
+            auto server_ctx = make_fullchain_server_context();
+            run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
+        BOOST_TEST(!leaf.empty());
+        BOOST_TEST(max_depth >= 1);
+
+        io_context ioc;
+        tls_context client_ctx;
+        require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+        require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+        client_ctx.set_verify_callback(
+            [&leaf](bool preverified, verify_context& vc) -> bool {
+                if (!preverified)
+                    return false;
+                if (vc.depth() != 0)
+                    return true;
+                auto der = vc.certificate();
+                return std::vector<unsigned char>(der.begin(), der.end()) ==
+                    leaf;
+            });
+        auto server_ctx = make_fullchain_server_context();
+        run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
     }
 
     // Content-based pinning: reject unless the leaf DER matches an expected

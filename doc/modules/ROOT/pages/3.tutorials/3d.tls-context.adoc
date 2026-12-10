@@ -324,10 +324,12 @@ The default (typically 100) is sufficient for most chains.
 === Custom Verification
 
 For advanced use cases, install a custom verification callback. It runs
-during the handshake; return `true` to accept the certificate or `false`
-to reject it. Inspect the certificate portably with
-`verify_ctx.certificate()` (its DER bytes); `native_handle()` also exposes
-the backend's `X509_STORE_CTX*`.
+during the handshake once for each certificate in the peer's chain; return
+`true` to accept the certificate or `false` to reject it. Inspect the
+certificate portably with `verify_ctx.certificate()` (its DER bytes) and
+`verify_ctx.depth()` (0 for the peer's own certificate); `native_handle()`
+also exposes the backend's `X509_STORE_CTX*`. The example pins the peer's
+certificate, so it checks depth 0 only. The callback must not throw.
 
 [source,cpp]
 ----

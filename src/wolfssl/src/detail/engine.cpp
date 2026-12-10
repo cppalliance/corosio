@@ -243,7 +243,8 @@ wolfssl_verify_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
         }
     }
 
-    verify_context vc(store, der, der_len);
+    verify_context vc(
+        store, der, der_len, wolfSSL_X509_STORE_CTX_get_error_depth(store));
     return cd->verify_callback(preverified != 0, vc) ? 1 : 0;
 }
 #endif // WOLFSSL_ALWAYS_VERIFY_CB
@@ -415,6 +416,8 @@ public:
 #endif
                     if (ca)
                         wc_FreeCertList(ca, nullptr);
+                    if (pkey)
+                        secure_erase(pkey, pkeySz);
                     XFREE(pkey, nullptr, DYNAMIC_TYPE_PKCS);
                     XFREE(cert, nullptr, DYNAMIC_TYPE_PKCS);
                 }
@@ -478,6 +481,7 @@ public:
                             ctx, der_buf.data(), der_len,
                             WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
                         setup_error_ = setup_error_ ? setup_error_ : 1;
+                    secure_erase(der_buf.data(), der_buf.size());
                 }
                 else
                 {
@@ -506,7 +510,9 @@ public:
                                 WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
                             setup_error_ = setup_error_ ? setup_error_ : 1;
                     }
+                    secure_erase(der_buf.data(), der_buf.size());
                 }
+                secure_erase(password);
             }
             else
             {

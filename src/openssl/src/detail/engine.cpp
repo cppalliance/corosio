@@ -181,12 +181,11 @@ password_callback(char* buf, int size, int rwflag, void* userdata)
     std::string password =
         cd->password_callback(static_cast<std::size_t>(size), purpose);
 
-    int len = static_cast<int>(password.size());
-    if (len > size)
-        len = size;
-
-    std::memcpy(buf, password.data(), static_cast<std::size_t>(len));
-    return len;
+    std::size_t const cap = static_cast<std::size_t>(size);
+    std::size_t const len = password.size() < cap ? password.size() : cap;
+    password.copy(buf, len);
+    secure_erase(password);
+    return static_cast<int>(len);
 }
 
 // Trampoline installed via SSL_CTX_set_verify. Recovers the portable
@@ -244,8 +243,8 @@ verify_callback_trampoline(int preverified, X509_STORE_CTX* store_ctx)
         int der_len        = cert ? i2d_X509(cert, &der) : 0;
 
         verify_context vc(
-            store_ctx, der,
-            der_len > 0 ? static_cast<std::size_t>(der_len) : 0);
+            store_ctx, der, der_len > 0 ? static_cast<std::size_t>(der_len) : 0,
+            X509_STORE_CTX_get_error_depth(store_ctx));
         ok = cd->verify_callback(ok, vc);
 
         if (der)
