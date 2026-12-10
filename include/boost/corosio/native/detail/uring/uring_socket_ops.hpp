@@ -796,19 +796,16 @@ struct uring_wait_op : uring_op
         if (coro_drain_if_shutdown(owner, self))
             return;
 
-        // A readiness wait (POLLIN/POLLOUT) reports readiness: POLLERR
-        // and POLLHUP mean the next read or write will not block, and
-        // that operation names the condition. Reading SO_ERROR here
-        // would clear it, turning a reset into a clean EOF for the read
-        // that follows. asio reports the same on every backend. Only a
-        // descriptor closed under the poll (POLLNVAL) fails the wait.
+        // A wait reports readiness, as on the reactors: POLLERR and
+        // POLLHUP mean the next operation will not block, and that
+        // operation names the condition. Reading SO_ERROR here would
+        // clear it, turning a reset into a clean EOF for the read that
+        // follows. Only a descriptor closed under the poll (POLLNVAL)
+        // fails the wait.
         //
-        // wait(error) is different: its completion has to say why, so
-        // it names SO_ERROR, or EIO when the kernel has none. OOB
-        // (POLLPRI) is a readiness signal, not an error.
-        bool const readiness_wait =
-            (self->poll_flags & (POLLIN | POLLOUT)) != 0;
-
+        // wait(error) on a non-socket (pipe, chardev, ...) has no next
+        // operation to name the hangup, so it reports EIO. SO_TYPE tells
+        // the two apart without consuming anything.
         std::error_code ec{};
         if (self->res < 0)
         {
@@ -819,26 +816,15 @@ struct uring_wait_op : uring_op
             ec = make_err(EBADF);
         }
         else if (
-            !readiness_wait && (self->res & (POLLERR | POLLHUP)) &&
+            (self->poll_flags & (POLLIN | POLLOUT)) == 0 &&
+            (self->res & (POLLERR | POLLHUP)) &&
             !self->cancelled.load(std::memory_order_acquire))
         {
-            // Not after a close: the number may name another socket now,
-            // and the probe would read and clear its error.
-            int so_err    = 0;
-            socklen_t len = sizeof(so_err);
-            if (::getsockopt(self->fd, SOL_SOCKET, SO_ERROR, &so_err, &len) < 0)
-            {
-                // A non-socket (pipe, chardev, ...) has no SO_ERROR and
-                // fails the probe with ENOTSOCK; reporting that would
-                // name the probe rather than the fault, so fall through
-                // to the EIO substitution below. Every other failure
-                // (EBADF from a concurrent close, say) still reports
-                // itself, unchanged on the socket hot path.
-                so_err = (errno == ENOTSOCK) ? 0 : errno;
-            }
-            if (so_err == 0)
-                so_err = EIO;
-            ec = make_err(so_err);
+            // Not after a close: the number may name another file now.
+            int type      = 0;
+            socklen_t len = sizeof(type);
+            if (::getsockopt(self->fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
+                ec = make_err(errno == ENOTSOCK ? EIO : errno);
         }
 
         // Wait reports only success/cancel/error — no bytes, no EOF.

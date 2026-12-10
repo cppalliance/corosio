@@ -198,13 +198,12 @@ reactor_descriptor_state::invoke_deferred_io()
             ev |= reactor_event_read | reactor_event_write;
 
             // SO_ERROR clears on read, so take it only for a parked op
-            // that reports it. A readiness wait reports readiness and
-            // leaves the error for the next read or write to name, as
-            // asio does; reading it here with nothing to report it to
-            // would turn a reset into a clean EOF.
-            bool const reports_error =
-                read_op || write_op || connect_op || wait_error_op;
-            socklen_t len = sizeof(err);
+            // that reports it. A wait reports readiness and leaves the
+            // error for the next read or write to name; reading it here
+            // with nothing to report it to would turn a reset into a
+            // clean EOF.
+            bool const reports_error = read_op || write_op || connect_op;
+            socklen_t len            = sizeof(err);
             if (reports_error &&
                 ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
             {
@@ -338,10 +337,15 @@ reactor_descriptor_state::invoke_deferred_io()
         {
             if (wait_error_op)
             {
-                // wait(error) fired on the exceptional condition; name a
-                // code even when the kernel exposed none (e.g. urgent
-                // data leaves SO_ERROR == 0).
-                int const werr = err ? err : EIO;
+                // A socket's next read or write names the condition. A
+                // non-socket has no such operation to report a hangup,
+                // so the wait names EIO; SO_TYPE tells the two apart
+                // without consuming anything.
+                int werr      = 0;
+                int type      = 0;
+                socklen_t len = sizeof(type);
+                if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
+                    werr = (errno == ENOTSOCK) ? EIO : errno;
                 wait_error_op->complete(werr, 0);
                 local_ops.push(std::exchange(wait_error_op, nullptr));
             }

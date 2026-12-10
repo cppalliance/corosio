@@ -32,6 +32,9 @@ enum class wait_type
 
     /// Wait until the kernel reports an error condition
     /// (e.g. SO_ERROR is non-zero or an exceptional event is pending).
+    /// On a socket the wait completes successfully on POSIX and leaves
+    /// the error for the next read or write to report. On Windows it
+    /// reports the error. A non-socket descriptor reports `EIO`.
     /// Error events are not buffered across operations: an error that
     /// fires before wait(error) is registered may be lost. Kernel
     /// semantics for what counts as an "error condition" vary by
