@@ -530,6 +530,12 @@ private:
     // dispatch_mutex_ to splice into completed_ops_.
     alignas(64) mutable mutex_type ring_mutex_{true};
     bool shutting_down_ = false; // guarded by ring_mutex_
+
+    // A multishot poll that could not be re-armed; retried on the next
+    // completion pass so cross-thread wakeups and signals are not lost
+    // for good. Guarded by ring_mutex_.
+    bool wakeup_poll_lost_ = false;
+    bool signal_poll_lost_ = false;
     // Guarded by ring_mutex_. True while run_task() is in Phase 2
     // (io_uring_wait_cqe_timeout without ring_mutex_), preventing
     // follower submit_sqes_op from advancing ring_.cq.khead concurrently.
@@ -1015,12 +1021,7 @@ uring_scheduler::prep_multishot_poll(int fd, void* data) noexcept
     // had after one flush, so a caller that has someone to report to does
     // not mistake the submit of an empty queue for an armed poll. Shared by
     // the wakeup-eventfd and signal self-pipe multishot polls.
-    ::io_uring_sqe* sqe = ::io_uring_get_sqe(&ring_);
-    if (!sqe)
-    {
-        ::io_uring_submit(&ring_);
-        sqe = ::io_uring_get_sqe(&ring_);
-    }
+    ::io_uring_sqe* sqe = acquire_sqe();
     if (!sqe)
         return false;
     ::io_uring_prep_poll_multishot(sqe, fd, POLLIN);
@@ -1777,23 +1778,11 @@ uring_scheduler::process_completions()
     if (consumed)
         io_uring_cq_advance(&ring_, consumed);
 
-    if (rearm_wakeup && !shutting_down_)
-    {
-        if (!prep_multishot_poll(wakeup_eventfd_, nullptr))
-        {
-            submit_issued();
-            std::ignore = prep_multishot_poll(wakeup_eventfd_, nullptr);
-        }
-    }
-    if (rearm_signal && !shutting_down_)
-    {
-        if (!prep_multishot_poll(signal_pipe_read_fd_, &signal_pipe_sentinel_))
-        {
-            submit_issued();
-            std::ignore = prep_multishot_poll(
-                signal_pipe_read_fd_, &signal_pipe_sentinel_);
-        }
-    }
+    if ((rearm_wakeup || wakeup_poll_lost_) && !shutting_down_)
+        wakeup_poll_lost_ = !prep_multishot_poll(wakeup_eventfd_, nullptr);
+    if ((rearm_signal || signal_poll_lost_) && !shutting_down_)
+        signal_poll_lost_ =
+            !prep_multishot_poll(signal_pipe_read_fd_, &signal_pipe_sentinel_);
 
     // On a runner thread, append to private_queue so CQE callbacks that
     // posted earlier in this loop stay ahead of local_ops in FIFO order
