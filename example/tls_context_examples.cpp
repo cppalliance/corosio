@@ -17,13 +17,13 @@
 
 #include <boost/corosio/tls_context.hpp>
 
-#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace corosio = boost::corosio;
 
@@ -287,6 +287,8 @@ make_hardened_client()
 //
 
 // Client that pins a specific certificate via a verification callback.
+// The pin is copied: the callback lives as long as the context, longer
+// than whatever buffer the caller read the pin into.
 corosio::tls_context
 make_client_custom_verify(std::span<unsigned char const> pin)
 {
@@ -296,18 +298,23 @@ make_client_custom_verify(std::span<unsigned char const> pin)
     must(ctx.set_verify_mode(corosio::tls_verify_mode::peer));
 
     ctx.set_verify_callback(
-        [pin](bool preverified, corosio::verify_context& verify_ctx) -> bool {
+        [pin = std::vector<unsigned char>(pin.begin(), pin.end())](
+            bool preverified, corosio::verify_context& verify_ctx) -> bool {
             // Require the chain to verify normally first.
             if (!preverified)
                 return false;
 
-            // Then pin: accept only if the certificate's DER matches. The
-            // DER bytes are available portably across backends via
-            // certificate(); the raw X509_STORE_CTX* is also reachable
-            // through verify_ctx.native_handle() for backend-specific use.
+            // The pin names the server's own certificate; the callback
+            // also runs for each CA above it.
+            if (verify_ctx.depth() != 0)
+                return true;
+
+            // Accept only if the certificate's DER matches. The DER bytes
+            // are available portably across backends via certificate();
+            // the raw X509_STORE_CTX* is also reachable through
+            // verify_ctx.native_handle() for backend-specific use.
             auto der = verify_ctx.certificate();
-            return der.size() == pin.size() &&
-                std::equal(der.begin(), der.end(), pin.begin());
+            return std::vector<unsigned char>(der.begin(), der.end()) == pin;
         });
 
     return ctx;

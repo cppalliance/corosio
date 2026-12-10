@@ -70,7 +70,9 @@ include::example$hash-server/hash_server.cpp[tag=session]
 Three things happen in sequence, but on two different executors:
 
 1. **Read** — runs on the cpp:io_context[] thread. The socket awaitable suspends
-   the coroutine until data arrives from the kernel.
+   the coroutine until data arrives from the kernel. `corosio::timeout` gives up
+   after 30 seconds, so a client that connects and sends nothing does not hold
+   its socket forever.
 2. **Hash** — `capy::run( pool.get_executor() )` posts a task that calls
    `compute_fnv1a` to the thread pool. The coroutine stays suspended while a
    pool thread runs the task. When the task completes, a trampoline posts the
@@ -127,6 +129,12 @@ include::example$hash-server/hash_server.cpp[tag=accept]
 `run_async` is fire-and-forget — each session runs independently on the
 cpp:io_context[]. The accept loop immediately continues waiting for the next
 connection.
+
+Two limits keep a flood of clients from exhausting the process's descriptors.
+The loop counts live sessions and closes any connection beyond
+`max_sessions`. And when accept itself fails for lack of descriptors or
+memory, the loop waits briefly before trying again. The next attempt would
+fail the same way until sessions end, so retrying at once would only spin.
 
 == Main Function
 

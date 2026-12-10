@@ -71,8 +71,9 @@ Once connected, the client reads data until the peer disconnects:
 include::example$reconnect/reconnect.cpp[tag=session]
 ----
 
-This is the same read loop you would find in any echo client. The interesting
-part is what happens after it returns: the caller reconnects.
+This is the same read loop you would find in any echo client, except that it
+returns how many bytes it read. The interesting part is what happens after it
+returns: the caller reconnects.
 
 == Reconnection Loop
 
@@ -90,8 +91,11 @@ There are two exit conditions:
 2. **Delay cancelled**: someone signaled the stop token, requesting graceful
    shutdown. The coroutine unwinds through normal control flow.
 
-After a successful connection and subsequent disconnect, `backoff.reset()`
-restarts the delay sequence from the initial value.
+Every redial waits. When a session that received data ends, `backoff.reset()`
+restarts the delay sequence from the initial value; a session that received
+nothing keeps backing off instead. A load balancer whose backend is down accepts
+each connection and closes it at once. Redialling it without a pause would run
+a hot loop.
 
 == Graceful Shutdown with Stop Tokens
 
@@ -183,7 +187,7 @@ Stop the server and watch the client retry:
 
 [role=output]
 ----
-Attempt 1 failed: Connection refused
+Disconnected
 Retrying in 500ms
 Attempt 2 failed: Connection refused
 Retrying in 1000ms

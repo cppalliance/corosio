@@ -268,8 +268,15 @@ Key points:
 * The loop owns the acceptor, so the acceptor lives as long as the loop
 * Create a fresh socket for each accept
 * Move the socket into the handler coroutine
-* Continue accepting after non-fatal errors
+* Continue accepting after an error that concerns one connection
+* Back off when out of descriptors or memory: the next accept fails the same
+  way until connections close, so retrying at once only spins
 * Check for cancellation to support graceful shutdown
+
+Each handler started this way also holds a descriptor until its peer goes
+away. A server open to untrusted clients should cap concurrent connections and
+bound each one's reads with `timeout()`. Otherwise idle clients can use up the
+descriptor limit.
 
 == Example: Graceful Shutdown
 

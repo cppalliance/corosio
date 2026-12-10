@@ -81,21 +81,24 @@ public:
 };
 // end::backoff[]
 
-/// Read from the socket until the peer disconnects.
+/// Read from the socket until the peer disconnects; return the bytes read.
 // tag::session[]
-capy::task<>
+capy::task<std::size_t>
 do_session(corosio::tcp_socket& sock)
 {
     char buf[4096];
+    std::size_t total = 0;
     for (;;)
     {
         auto [ec, n] =
             co_await sock.read_some(capy::mutable_buffer(buf, sizeof buf));
         if (ec)
             break;
+        total += n;
         std::cout.write(buf, static_cast<std::streamsize>(n));
         std::cout.flush();
     }
+    co_return total;
 }
 // end::session[]
 
@@ -105,8 +108,10 @@ do_session(corosio::tcp_socket& sock)
     each retry. If the connection cannot be established before
     @p max_attempts are exhausted, the coroutine returns. On a
     successful connection, the session runs until the peer
-    disconnects, then reconnection resumes from the initial
-    delay.
+    disconnects. Reconnection then resumes from the initial delay
+    if the session received data, and otherwise keeps backing off,
+    so a peer that accepts and at once closes is not redialled in a
+    hot loop.
 
     The backoff delay is sensitive to the coroutine's stop
     token. Cancelling the token (or calling `io_context::stop()`)
@@ -138,20 +143,25 @@ connect_with_backoff(
         if (!ec)
         {
             std::cout << "Connected on attempt " << attempt << std::endl;
-            co_await do_session(sock);
-
-            // Peer disconnected, restart the retry sequence
+            auto received = co_await do_session(sock);
             sock.close();
-            backoff.reset();
-            attempt = 0;
-            std::cout << "Disconnected, reconnecting..." << std::endl;
-            continue;
+            std::cout << "Disconnected" << std::endl;
+
+            // Only a session that did work restarts the sequence; a
+            // balancer whose backend is down accepts and closes at once.
+            // Either way the next dial waits.
+            if (received > 0)
+            {
+                backoff.reset();
+                attempt = 0;
+            }
         }
-
-        sock.close();
-
-        std::cout << "Attempt " << attempt << " failed: " << ec.message()
-                  << std::endl;
+        else
+        {
+            sock.close();
+            std::cout << "Attempt " << attempt << " failed: " << ec.message()
+                      << std::endl;
+        }
 
         if (max_attempts > 0 && attempt >= max_attempts)
         {

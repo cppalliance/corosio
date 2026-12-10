@@ -38,11 +38,16 @@
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/endpoint.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/capy/cond.hpp>
 #include <boost/capy/task.hpp>
 #include <boost/capy/ex/run_async.hpp>
 
+#include <chrono>
+
 namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
+using namespace std::chrono_literals;
 // end::assume[]
 
 #include <boost/corosio/io_context.hpp>
@@ -53,6 +58,7 @@ namespace capy    = boost::capy;
 #include <iostream>
 #include <stop_token>
 #include <system_error>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -259,8 +265,24 @@ accept_loop(corosio::io_context& ioc, corosio::tcp_acceptor acc)
             if (ec == capy::cond::canceled)
                 break; // Shutdown requested
 
+            // A connection reset before it was accepted concerns only
+            // that connection.
+            if (ec == std::errc::connection_aborted)
+                continue;
+
+            // Out of descriptors or memory: the next accept fails the
+            // same way until connections close, so wait rather than spin.
+            if (ec == std::errc::too_many_files_open ||
+                ec == std::errc::too_many_files_open_in_system ||
+                ec == std::errc::no_buffer_space ||
+                ec == std::errc::not_enough_memory)
+            {
+                std::ignore = co_await corosio::delay(100ms);
+                continue;
+            }
+
             std::cerr << "Accept error: " << ec.message() << "\n";
-            continue; // Try again
+            break;
         }
 
         // Spawn a coroutine to handle this connection
