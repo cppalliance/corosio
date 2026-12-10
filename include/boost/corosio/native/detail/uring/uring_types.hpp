@@ -747,7 +747,7 @@ public:
         ownership on failure.
 
         @param impl The socket implementation to assign to.
-        @param fd   A valid, open, non-blocking IP stream fd.
+        @param fd   A valid, open IP stream fd; it is made non-blocking.
         @return Error code on failure, empty on success.
     */
     std::error_code assign_socket(
@@ -757,6 +757,10 @@ public:
         int nfd    = static_cast<int>(fd);
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_STREAM, true))
+            return ec;
+        // Inline syscalls run before the ring is used; a blocking fd
+        // would stall the loop in them.
+        if (auto ec = ensure_nonblocking(nfd))
             return ec;
 
         sock.fd_ = nfd;
@@ -1107,6 +1111,8 @@ public:
         int nfd   = static_cast<int>(fd);
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_STREAM, true))
+            return ec;
+        if (auto ec = ensure_nonblocking(nfd))
             return ec;
 
         acc.adopt_listening_fd(nfd);
@@ -1835,7 +1841,7 @@ public:
         on failure.
 
         @param impl The socket implementation to assign to.
-        @param fd   A valid, open, non-blocking AF_UNIX stream fd.
+        @param fd   A valid, open AF_UNIX stream fd; it is made non-blocking.
         @return Error code on failure, empty on success.
     */
     std::error_code assign_socket(
@@ -1847,8 +1853,10 @@ public:
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_STREAM, false))
             return ec;
+        if (auto ec = ensure_nonblocking(nfd))
+            return ec;
 
-        sock.fd_ = nfd;
+        sock.fd_     = nfd;
         sock.family_ = AF_UNIX;
 
         sockaddr_storage local{};
@@ -2152,6 +2160,8 @@ public:
         int nfd   = static_cast<int>(fd);
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_STREAM, false))
+            return ec;
+        if (auto ec = ensure_nonblocking(nfd))
             return ec;
 
         acc.adopt_listening_fd(nfd);
@@ -2795,7 +2805,7 @@ public:
         ownership on failure.
 
         @param impl The socket implementation to assign to.
-        @param fd   A valid, open, non-blocking IP datagram fd.
+        @param fd   A valid, open IP datagram fd; it is made non-blocking.
         @return Error code on failure, empty on success.
     */
     std::error_code assign_socket(
@@ -2805,6 +2815,8 @@ public:
         int nfd    = static_cast<int>(fd);
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_DGRAM, true))
+            return ec;
+        if (auto ec = ensure_nonblocking(nfd))
             return ec;
 
         sock.fd_ = nfd;
@@ -3447,7 +3459,7 @@ public:
         on failure.
 
         @param impl The socket implementation to assign to.
-        @param fd   A valid, open, non-blocking AF_UNIX datagram fd.
+        @param fd   A valid, open AF_UNIX datagram fd; it is made non-blocking.
         @return Error code on failure, empty on success.
     */
     std::error_code assign_socket(
@@ -3459,8 +3471,10 @@ public:
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_DGRAM, false))
             return ec;
+        if (auto ec = ensure_nonblocking(nfd))
+            return ec;
 
-        sock.fd_ = nfd;
+        sock.fd_     = nfd;
         sock.family_ = AF_UNIX;
 
         sockaddr_storage local{};

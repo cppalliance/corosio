@@ -85,10 +85,12 @@ do_assign_fd(
     if (auto ec = validate_socket_fd(fd, expected_type, is_ip))
         return ec;
 
-    // Adopt-only: do not mutate the caller's fd flags. Callers
-    // pass fds they have already configured (e.g., from socketpair
-    // or SCM_RIGHTS). Only non-mutating validation is performed.
     if (auto ec = Traits::validate_assigned_fd(fd))
+        return ec;
+
+    // Set only once validation passes, so a rejected fd goes back
+    // untouched. Speculative syscalls would block the loop otherwise.
+    if (auto ec = ensure_nonblocking(fd))
         return ec;
 
     // Best-effort: refresh endpoint caches.
@@ -156,6 +158,9 @@ do_assign_acceptor_fd(AccFinal* acc_impl, int fd, bool is_ip) noexcept
         return ec;
 
     if (auto ec = Traits::validate_assigned_fd(fd))
+        return ec;
+
+    if (auto ec = ensure_nonblocking(fd))
         return ec;
 
     if (auto ec = acc_impl->init_and_register(fd))

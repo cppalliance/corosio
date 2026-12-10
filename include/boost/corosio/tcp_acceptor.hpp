@@ -500,9 +500,10 @@ public:
         created natively. Adoption registers the socket with the
         backend. The socket must be a listening stream socket in the
         `AF_INET` or `AF_INET6` family.
-        Adoption never alters the descriptor's flags or options: on
-        POSIX the fd must already be non-blocking, and on Windows the
-        socket must be overlapped-capable.
+        On POSIX, adoption sets `O_NONBLOCK` on the descriptor once it
+        passes validation, and the flag stays set after `release()`.
+        Nothing else is altered, and an fd that fails validation is left
+        untouched. On Windows the socket must be overlapped-capable.
 
         Adoption does not verify listen state; @ref accept reports the
         error if the socket is not listening.

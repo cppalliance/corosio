@@ -516,9 +516,10 @@ public:
         library — from `socketpair()`, received over `SCM_RIGHTS`,
         or made natively — and registers it with the backend. The
         socket must be a stream socket in the `AF_UNIX` family.
-        Adoption never alters the descriptor's flags or options: on
-        POSIX the fd must already be non-blocking, and on Windows
-        the socket must be overlapped-capable.
+        On POSIX, adoption sets `O_NONBLOCK` on the descriptor once it
+        passes validation, and the flag stays set after `release()`.
+        Nothing else is altered, and an fd that fails validation is left
+        untouched. On Windows the socket must be overlapped-capable.
 
         The object must be closed. To replace a held socket, `close()`
         or `release()` it first.

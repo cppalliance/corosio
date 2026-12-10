@@ -733,7 +733,39 @@ struct local_stream_socket_test
         // fd still valid: fcntl succeeds
         BOOST_TEST(::fcntl(fds[0], F_GETFD) >= 0);
         BOOST_TEST(!sock.is_open());
+        BOOST_TEST((::fcntl(fds[0], F_GETFL) & O_NONBLOCK) == 0);
         ::close(fds[0]);
+        ::close(fds[1]);
+    }
+
+    // A blocking fd would stall the loop in the first speculative read.
+    void testAssignBlockingFd()
+    {
+        io_context ioc(Backend);
+        int fds[2];
+        BOOST_TEST(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        local_stream_socket sock(ioc);
+        BOOST_TEST(!sock.assign((native_handle_type)fds[0]));
+        BOOST_TEST((::fcntl(fds[0], F_GETFL) & O_NONBLOCK) != 0);
+
+        // With no data the read parks rather than blocking the thread,
+        // and the byte written afterwards completes it.
+        std::error_code rec;
+        std::size_t rn = 0;
+        auto reader    = [&]() -> capy::task<> {
+            char c;
+            auto [ec, n] = co_await sock.read_some(capy::mutable_buffer(&c, 1));
+            rec          = ec;
+            rn           = n;
+        };
+        capy::run_async(ioc.get_executor())(reader());
+        std::ignore = ioc.poll();
+        BOOST_TEST_EQ(rn, 0u);
+        BOOST_TEST_EQ(::write(fds[1], "x", 1), 1);
+        ioc.restart();
+        ioc.run();
+        BOOST_TEST(!rec);
+        BOOST_TEST_EQ(rn, 1u);
         ::close(fds[1]);
     }
 #endif
@@ -2048,6 +2080,7 @@ struct local_stream_socket_test
         testAssignOverOpenRejectedKeepsSocket();
         testAssignBadFdThrows();
         testAssignRejectedFdStaysOpen();
+        testAssignBlockingFd();
 #endif
 #if BOOST_COROSIO_HAS_EPOLL
         testAssignDuplicateFdErrors();
