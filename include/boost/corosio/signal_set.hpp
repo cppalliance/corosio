@@ -89,7 +89,10 @@ namespace boost::corosio {
 
     @par Supported Signals
     On Windows, the following signals are supported:
-    SIGINT, SIGTERM, SIGABRT, SIGFPE, SIGILL, SIGSEGV.
+    SIGINT, SIGTERM, SIGABRT, SIGFPE, SIGILL, SIGSEGV, SIGBREAK.
+    SIGINT and SIGBREAK come from console control events. The C
+    runtime delivers them on a thread of its own rather than on the
+    thread that was interrupted.
 
     @par Example
     @par !example wait_for_shutdown

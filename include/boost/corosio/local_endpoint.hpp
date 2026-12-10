@@ -116,6 +116,11 @@ public:
         (leading null byte) are printed as `[abstract:name]`.
         Empty endpoints produce no output.
 
+        The bytes are written unescaped. A peer chooses the name it
+        binds, so an endpoint from `remote_endpoint()` or an accepted
+        socket may carry newlines or terminal control sequences. Escape
+        it before writing it to a log or a terminal.
+
         @param os The output stream.
         @param ep The endpoint to format.
 

@@ -66,8 +66,9 @@ include::example$snippets/4p_unix_sockets.cpp[tag=server]
 ----
 
 The acceptor does **not** automatically remove the socket file on close.
-You must `unlink()` the path before binding (if it exists) and after you
-are done:
+You must remove a stale socket file before binding (pass
+`bind_option::unlink_existing`, or `unlink()` it yourself) and after you are
+done:
 
 [source,cpp]
 ----
@@ -125,23 +126,41 @@ Unix socket endpoints use filesystem paths instead of IP+port:
 include::example$snippets/4p_unix_sockets.cpp[tag=endpoints,indent=0]
 ----
 
-The maximum path length is 103 bytes. This is the portable minimum across
-platforms: the `sun_path` field in `sockaddr_un` is 108 bytes on Linux but
-only 104 on macOS and FreeBSD. Corosio uses a 104-byte buffer with a 103-char
-limit (one byte reserved for the null terminator) so a cpp:local_endpoint[] is
-portable across all three. For a longer path `make_local_endpoint()` returns
-`std::errc::filename_too_long`.
+The maximum path length is `local_endpoint::max_path_length`: 107 bytes on
+Linux and Windows and 103 on macOS and the BSDs. That is one byte short of the
+platform's `sun_path` (108 or 104 bytes), leaving room for the null terminator. Keep paths to 103 bytes if they
+must work on every platform. For a
+longer path `make_local_endpoint()` returns `std::errc::filename_too_long`.
 
 === Abstract Sockets (Linux Only)
 
 On Linux, paths starting with a null byte (`'\0'`) create abstract sockets
 that exist in a kernel namespace rather than the filesystem. They don't leave
-socket files behind and don't need cleanup:
+socket files behind and don't need cleanup, but they have no permissions
+either (see <<access-control>>):
 
 [source,cpp]
 ----
 include::example$snippets/4p_unix_sockets.cpp[tag=abstract,indent=0]
 ----
+
+[#access-control]
+== Access Control
+
+The examples above use fixed paths under `/tmp` for brevity. A real server
+should not: `/tmp` is world-writable. Another local user can create the path
+first and receive the connections your clients meant for you, or remove
+yours. Bind instead in a directory the server owns and keeps private, such as
+one under `$XDG_RUNTIME_DIR` or `/run/<service>/` created with mode `0700`.
+
+An abstract socket name has no owner and no permission check. Any process in
+the same network namespace can connect to it, or bind it before your server
+does. Use abstract names only where every process in the namespace is trusted,
+or check each peer.
+
+Corosio has no peer-credential API. A server that must know who connected
+reads `SO_PEERCRED` (Linux) or calls `getpeereid()` (macOS, BSD) on the
+accepted socket's `native_handle()`.
 
 == Comparison with TCP
 

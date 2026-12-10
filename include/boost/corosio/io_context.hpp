@@ -46,9 +46,11 @@ enum class locking_mode
 
     /** Disable only the per-descriptor I/O locks; keep scheduler locking.
         Equivalent to Boost.Asio's `UNSAFE_IO`. A single thread must run
-        and drive the context. Resolver and POSIX file services remain
-        available, because they rely on scheduler locking, which stays
-        on. */
+        and drive the context. That thread must also issue every stop
+        request that reaches an I/O operation, since a stop callback
+        cancels the operation under the elided lock. Resolver and POSIX
+        file services remain available, because they rely on scheduler
+        locking, which stays on. */
     unsafe_io,
 
     /** Disable all locking (fully lockless). Equivalent to Boost.Asio's
@@ -235,6 +237,13 @@ effective_concurrency_hint(
         abandons every coroutine still suspended in it (see
         @ref ~io_context).
 
+    @par Memory
+    The storage behind a closed socket, acceptor or timer is kept for
+    reuse rather than freed. A burst of connections therefore leaves
+    the context holding memory for the burst's peak until the context
+    is destroyed. A server facing connection floods bounds that peak by
+    capping concurrent connections.
+
     @par Exception Safety
     A context that constructs is usable. The infrastructure its backend
     needs — the completion port, the ring, the reactor's wakeup channel
@@ -250,7 +259,7 @@ effective_concurrency_hint(
     Distinct objects: Safe.@n
     Shared objects: Safe, unless the context was constructed with a
     lockless @ref io_context_options::locking tier (`unsafe_io` or
-    `unsafe`), in which case a single thread must drive it.
+    `unsafe`). Then a single thread must drive it.
 
     @see @ref epoll_t, @ref select_t, @ref kqueue_t, @ref iocp_t
 */

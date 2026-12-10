@@ -66,6 +66,17 @@ enum class bind_option
     file before bind (via @ref bind_option::unlink_existing) or
     after close.
 
+    @par Access Control
+    A filesystem path is guarded only by the permissions of the
+    directories above it. Bind in a directory the server owns and
+    keeps private (mode 0700). In a world-writable directory such as
+    `/tmp`, another local user can take the path first. An abstract
+    name (Linux) has no permission check at all: any process in the
+    same network namespace can connect to it, or bind it first. The
+    library offers no peer-credential query. A server that must know
+    who connected reads `SO_PEERCRED` (Linux) or calls `getpeereid`
+    (BSD, macOS) on the accepted socket's `native_handle()`.
+
     @par Thread Safety
     Distinct objects: Safe.@n
     Shared objects: Unsafe. An acceptor must not have concurrent

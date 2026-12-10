@@ -679,6 +679,11 @@ public:
                 execution context. By default that is the process-wide
                 recycling resource, so a task created there meets this.
 
+            @par Exception Safety
+            An exception escaping @p task ends the process, since the
+            connection has no awaiter to receive it. Catch inside the task
+            any exception a single connection may raise.
+
             @tparam Executor Executor type satisfying capy::Executor.
 
             @param ex The executor to run the coroutine on.
