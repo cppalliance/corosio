@@ -777,6 +777,31 @@ struct awaitable_op_state
             fn_.reset();
     }
 
+    // Held while the receiver runs. A coroutine the receiver starts must
+    // not take its frame from this chain's allocator, which may be the
+    // receiver's own and can be gone before the frame is. As with
+    // capy::run_async, the receiver runs with no frame allocator. The
+    // caller's comes back afterwards, since an in-place abandon runs on
+    // the stack of whatever destroyed the chain.
+    struct receiver_scope
+    {
+        std::pmr::memory_resource* saved =
+            capy::get_current_frame_allocator();
+
+        receiver_scope() noexcept
+        {
+            capy::set_current_frame_allocator(nullptr);
+        }
+
+        ~receiver_scope()
+        {
+            capy::set_current_frame_allocator(saved);
+        }
+
+        receiver_scope(receiver_scope const&) = delete;
+        receiver_scope& operator=(receiver_scope const&) = delete;
+    };
+
     void on_resume() noexcept
     {
         complete();
@@ -786,6 +811,7 @@ struct awaitable_op_state
     {
         stop_cb_.reset();
         reset_awaitable();
+        receiver_scope scope;
         ex::set_stopped(std::move(rcvr_));
     }
 
@@ -808,6 +834,7 @@ struct awaitable_op_state
             catch(...)
             {
                 reset_awaitable();
+                receiver_scope scope;
                 ex::set_error(std::move(rcvr_), std::current_exception());
             }
         }
@@ -819,6 +846,7 @@ struct awaitable_op_state
         {
             auto result = aw_->await_resume();
             reset_awaitable();
+            receiver_scope scope;
             // Raw results must preserve both ec and payload even if stop raced.
             ex::set_value(std::move(rcvr_), std::move(result));
         }
@@ -826,6 +854,7 @@ struct awaitable_op_state
         {
             aw_->await_resume();
             reset_awaitable();
+            receiver_scope scope;
             if(this->env_.stop_token.stop_requested())
                 ex::set_stopped(std::move(rcvr_));
             else
@@ -835,6 +864,7 @@ struct awaitable_op_state
         {
             auto result = aw_->await_resume();
             reset_awaitable();
+            receiver_scope scope;
             std::error_code ec;
             if constexpr (std::is_same_v<result_type, std::error_code>)
                 ec = result;
@@ -854,6 +884,7 @@ struct awaitable_op_state
         {
             auto result = aw_->await_resume();
             reset_awaitable();
+            receiver_scope scope;
             if(this->env_.stop_token.stop_requested())
                 ex::set_stopped(std::move(rcvr_));
             else
@@ -968,6 +999,7 @@ struct awaitable_op_state
             {
                 stop_cb_.reset();
                 reset_awaitable();
+                receiver_scope scope;
                 ex::set_error(std::move(rcvr_), std::current_exception());
                 return;
             }
