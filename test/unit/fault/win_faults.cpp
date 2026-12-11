@@ -166,7 +166,7 @@ struct win_common_faults
         auto path = temp_path("winsf");
         stream_file sf(ioc);
         {
-            fault_scope f(sys::CreateFileW, ERROR_ACCESS_DENIED);
+            fault_scope f(sys::CreateFile2, ERROR_ACCESS_DENIED);
             auto ec = sf.open(path, file_base::read_write | file_base::create);
             BOOST_TEST(f.fired());
             BOOST_TEST(ec == win_err(ERROR_ACCESS_DENIED));
@@ -341,7 +341,7 @@ struct win_common_faults
         auto path = temp_path("winraf");
         random_access_file rf(ioc);
         {
-            fault_scope f(sys::CreateFileW, ERROR_ACCESS_DENIED);
+            fault_scope f(sys::CreateFile2, ERROR_ACCESS_DENIED);
             BOOST_TEST(
                 rf.open(path, file_base::read_write | file_base::create) ==
                 win_err(ERROR_ACCESS_DENIED));

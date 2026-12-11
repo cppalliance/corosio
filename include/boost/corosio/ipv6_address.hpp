@@ -58,6 +58,10 @@ namespace boost::corosio {
     platform; where the platform names interfaces (POSIX), an
     interface name maps through `if_nametoindex`. An unknown name
     or malformed index is a parse error, never a silent zone 0.
+    A zone is accepted on any address. The kernel ignores it for a
+    destination that is not link-scoped, but it still takes part in
+    equality, ordering and hashing. Compare addresses with
+    `scope_id()` in mind when matching them against a list.
     Formatting always emits the numeric form (`%2`).
 
     @par Specification
@@ -209,6 +213,12 @@ public:
         unspecified address. It indicates the
         absence of an address.
 
+        The address is tested as written. An IPv4-mapped address
+        (`::ffff:a.b.c.d`), which a dual-stack socket reports for an
+        IPv4 peer, is never unspecified even when the IPv4 address it maps
+        is. Check @ref is_v4_mapped and test @ref to_v4 as well before
+        relying on this for access control.
+
         @return `true` if the address is unspecified.
 
         @par Specification
@@ -222,6 +232,12 @@ public:
         The unicast address 0:0:0:0:0:0:0:1 is called
         the loopback address. It may be used by a node
         to send an IPv6 packet to itself.
+
+        The address is tested as written. An IPv4-mapped address
+        (`::ffff:a.b.c.d`), which a dual-stack socket reports for an
+        IPv4 peer, is never loopback even when the IPv4 address it maps
+        is. Check @ref is_v4_mapped and test @ref to_v4 as well before
+        relying on this for access control.
 
         @return `true` if the address is a loopback address.
 
@@ -268,6 +284,12 @@ public:
     /** Return true if the address is a multicast address.
 
         IPv6 multicast addresses have the prefix ff00::/8.
+
+        The address is tested as written. An IPv4-mapped address
+        (`::ffff:a.b.c.d`), which a dual-stack socket reports for an
+        IPv4 peer, is never multicast even when the IPv4 address it maps
+        is. Check @ref is_v4_mapped and test @ref to_v4 as well before
+        relying on this for access control.
 
         @return `true` if the address is a multicast address.
 

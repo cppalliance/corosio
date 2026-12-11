@@ -96,15 +96,9 @@ class win_signal final
     win_signals& svc_;
     signal_registration* signals_ = nullptr;
     signal_op pending_op_;
-    bool waiting_   = false;
-    bool cancelled_ = false;
+    bool waiting_ = false;
 
-    /** Routes a stop request into the service's per-operation cancel.
-
-        Deliberately NOT `cancel_wait`: that sets the sticky `cancelled_`
-        latch, which belongs to `cancel()` and scopes to the whole set. A
-        stop token scopes to one wait, so a late fire must be a no-op.
-    */
+    /// Routes a stop request into the service's per-operation cancel.
     struct token_canceller
     {
         win_signal* self;
@@ -128,7 +122,7 @@ class win_signal final
         Closes the same lost-wakeup race Task 2 documents: the callback is
         armed before `start_wait` takes the lock, so a request landing in
         that window would otherwise be dropped and the wait would park
-        forever. Distinct from the sticky per-set `cancelled_`.
+        forever.
     */
     bool token_cancelled_ = false;
 
@@ -185,7 +179,6 @@ win_signal::reuse() noexcept
     BOOST_COROSIO_ASSERT(signals_ == nullptr);
     BOOST_COROSIO_ASSERT(!waiting_);
     BOOST_COROSIO_ASSERT(!stop_cb_);
-    cancelled_       = false;
     token_cancelled_ = false;
 }
 

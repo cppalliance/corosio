@@ -151,17 +151,12 @@ struct uring_accept_op : uring_op
     int accepted_fd = -1;
     int err         = 0;
 
-    /// Set by the acceptor's `async_accept` entry point; filled by
-    /// `do_handler` with the new socket impl.
-    io_object::implementation** impl_out = nullptr;
+    /// The caller's closed socket impl that receives the connection.
+    io_object::implementation* peer = nullptr;
 
-    /// The peer service used to wrap the accepted fd.
-    void* peer_service = nullptr;
-
-    /// Acceptor-supplied wrapper: adopts `fd` into the right impl type.
-    io_object::implementation* (*adopt_fn)(
-        void* peer_service,
-        int fd) noexcept = nullptr;
+    /// Acceptor-supplied hook: installs `fd` in `peer`.
+    void (*adopt_fn)(io_object::implementation* peer, int fd) noexcept =
+        nullptr;
 
     /** Disposal hook, run exactly once when the op is consumed.
 
@@ -218,9 +213,8 @@ struct uring_accept_op : uring_op
             return;
         }
 
-        if (self->adopt_fn && self->impl_out)
-            *self->impl_out = self->adopt_fn(
-                self->peer_service, self->accepted_fd);
+        if (self->adopt_fn && self->peer)
+            self->adopt_fn(self->peer, self->accepted_fd);
 
         if (self->ec_out)
             *self->ec_out = {};

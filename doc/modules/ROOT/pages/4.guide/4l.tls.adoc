@@ -57,7 +57,8 @@ revocation (`add_crl()` / `add_crl_file()` with
 
 [NOTE]
 ====
-On WolfSSL, some features depend on how the library was built:
+The WolfSSL backend requires WolfSSL 5.7.0 or later. Some features depend on
+how the library was built:
 
 * `set_default_verify_paths()` needs `WOLFSSL_SYS_CA_CERTS`
   (`--enable-sys-ca-certs`, on by default) to load the system store;
@@ -285,10 +286,17 @@ include::example$snippets/4l_tls.cpp[tag=verify_depth,indent=0]
 ==== Custom Verification Callback
 
 For advanced verification logic, install a callback. It runs during the
-handshake; returning `true` accepts the certificate and `false` rejects
-it. Inspect the certificate portably with `certificate()`, which returns
-its DER bytes — ideal for certificate pinning. (`native_handle()` also
-exposes the backend's `X509_STORE_CTX*` for backend-specific use.)
+handshake once for each certificate in the peer's chain, from the trust
+anchor down to the peer's own certificate. Returning `true` accepts the
+certificate and `false` rejects it. Inspect the certificate portably with
+`certificate()`, which returns its DER bytes, and `depth()`, which is 0 for
+the peer's own certificate. A pin applies at depth 0 only; comparing every
+certificate in the chain to it would reject every real chain.
+(`native_handle()` also exposes the backend's `X509_STORE_CTX*` for
+backend-specific use.)
+
+The callback must not throw: it is called from inside the TLS library,
+which cannot unwind.
 
 [source,cpp]
 ----

@@ -233,9 +233,9 @@ public:
 
     /** Cancel an in-flight wait on behalf of a stop token.
 
-        Identical to @ref cancel_wait except that it does not set the
-        sticky `cancelled_` latch: a stop token scopes to one operation,
-        so a request arriving after the wait completed must do nothing.
+        Like @ref cancel_wait, but it records the request for a wait not
+        yet parked and leaves the stop callback armed: it runs inside
+        that callback, whose destructor would wait for it.
     */
     void cancel_wait_token(win_signal& impl) noexcept;
 
@@ -748,10 +748,6 @@ win_signals::cancel_wait(win_signal& impl) noexcept
             op            = &impl.pending_op_;
             sched_.cancel_posting_begin();
         }
-        else
-        {
-            impl.cancelled_ = true;
-        }
     }
 
     if (was_waiting)
@@ -814,22 +810,12 @@ win_signals::start_wait(win_signal& impl, signal_op* op)
     {
         std::lock_guard<win_mutex> lock(mutex_);
 
-        // Check if cancel() was called before this wait started
-        if (impl.cancelled_)
-        {
-            was_cancelled   = true;
-            impl.cancelled_ = false;
-            if (op->ec_out)
-                *op->ec_out = make_error_code(capy::error::canceled);
-            if (op->signal_out)
-                *op->signal_out = 0;
-        }
-        else if (impl.token_cancelled_)
+        if (impl.token_cancelled_)
         {
             // A stop request that arrived between wait() arming the callback
             // and this lock: complete now rather than parking forever. Filled
-            // in under the lock and dispatched below, outside it, like the
-            // cancelled_ branch above -- see the comment after this block.
+            // in under the lock and dispatched below, outside it -- see the
+            // comment after this block.
             was_cancelled         = true;
             impl.token_cancelled_ = false;
             if (op->ec_out)

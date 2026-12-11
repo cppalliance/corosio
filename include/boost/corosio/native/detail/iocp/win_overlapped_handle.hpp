@@ -36,9 +36,11 @@
 #include <atomic>
 #include <coroutine>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <stop_token>
 #include <system_error>
+#include <tuple>
 #include <utility>
 
 /* The overlapped-handle core shared by stream_file, random_access_file,
@@ -313,9 +315,18 @@ public:
         HANDLE h = reinterpret_cast<HANDLE>(nh);
         if (auto ec = check_and_register(h, kind))
             return ec;
+        // I/O is positional, so a file continues from the handle's
+        // position rather than overwrite what precedes it.
+        LARGE_INTEGER pos{};
+        if (!track_offset_ ||
+            !::SetFilePointerEx(h, LARGE_INTEGER{}, &pos, FILE_CURRENT) ||
+            pos.QuadPart < 0)
+            pos.QuadPart = 0;
         generation_.fetch_add(1, std::memory_order_acq_rel);
         handle_ = h;
-        offset_.store(0, std::memory_order_release);
+        offset_.store(
+            static_cast<std::uint64_t>(pos.QuadPart),
+            std::memory_order_release);
         return {};
     }
 
@@ -332,6 +343,18 @@ public:
         if (ec)
             return {ec, invalid_native_handle};
         generation_.fetch_add(1, std::memory_order_acq_rel);
+        // Hand the file back positioned where this stream stopped.
+        if (track_offset_)
+        {
+            auto off = offset_.load(std::memory_order_acquire);
+            if (off <= static_cast<std::uint64_t>(
+                           (std::numeric_limits<LONGLONG>::max)()))
+            {
+                LARGE_INTEGER pos{};
+                pos.QuadPart = static_cast<LONGLONG>(off);
+                std::ignore  = ::SetFilePointerEx(h, pos, nullptr, FILE_BEGIN);
+            }
+        }
         offset_.store(0, std::memory_order_release);
         return {std::error_code{}, reinterpret_cast<native_handle_type>(h)};
     }

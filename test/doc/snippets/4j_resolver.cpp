@@ -36,10 +36,15 @@
 
 // tag::assume[]
 #include <boost/corosio/resolver.hpp>
+#include <boost/corosio/timeout.hpp>
 #include <boost/capy/io/read.hpp>
 #include <boost/capy/io/write.hpp>
+
+#include <chrono>
+
 namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
+using namespace std::chrono_literals;
 // end::assume[]
 
 #include <boost/corosio/io_context.hpp>
@@ -278,18 +283,25 @@ http_get(corosio::io_context& ioc, std::string_view hostname)
         ec)
         throw std::system_error(ec);
 
-    // Read the response until the server closes the connection
+    // Read the response until EOF, one chunk at a time. The server
+    // decides how much it sends and how slowly, so cap the size and
+    // bound each read.
+    constexpr std::size_t max_response = 1024 * 1024;
     std::string response;
     for (;;)
     {
         char chunk[4096];
-        auto [ec, n] = co_await capy::read(
-            sock, capy::mutable_buffer(chunk, sizeof(chunk)));
+        auto [ec, n] = co_await corosio::timeout(
+            capy::read(sock, capy::mutable_buffer(chunk, sizeof(chunk))), 30s);
         response.append(chunk, n);
+        if (response.size() > max_response)
+            throw std::length_error("response too large");
         if (ec)
             break;
     }
 
+    // Printed as received. In real code, escape control characters in a
+    // server's bytes before showing them on a terminal.
     std::cout << response << "\n";
 }
 // end::http_get[]

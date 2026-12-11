@@ -52,7 +52,7 @@ struct select_faults
     {
         {
             int before = open_fds();
-            fault_scope f(sys::pipe, EMFILE);
+            fault_scope f(pipe_call, EMFILE);
             expect_system_error(
                 [] { io_context ioc(select); }, std::errc::too_many_files_open);
             BOOST_TEST(f.fired());
@@ -113,7 +113,7 @@ struct select_faults
             {
                 // EINTR is retried inside accept_policy, then the real
                 // accept succeeds.
-                fault_scope f(sys::accept, EINTR);
+                fault_scope f(accept_call, EINTR);
                 auto [ec] = co_await acc.accept(server);
                 BOOST_TEST(f.fired());
                 BOOST_TEST(!ec);
@@ -127,7 +127,7 @@ struct select_faults
             }
             {
                 int before = open_fds();
-                fault_scope f(sys::accept, ECONNABORTED);
+                fault_scope f(accept_call, ECONNABORTED);
                 auto [ec] = co_await acc.accept(server);
                 aec       = ec;
                 leaked    = open_fds() - before;

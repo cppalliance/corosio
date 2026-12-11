@@ -164,7 +164,13 @@ class posix_random_access_file_service;
 
 } // namespace detail
 
-/// Selects the portable select() I/O multiplexer as the backend.
+/** Selects the portable select() I/O multiplexer as the backend.
+
+    Writes are kept from raising `SIGPIPE` with `MSG_NOSIGNAL` or
+    `SO_NOSIGPIPE`. A platform with neither (older Solaris, for one)
+    raises it when a peer has gone; a process there must ignore or
+    block `SIGPIPE` itself.
+*/
 struct select_t
 {
     /// The scheduler that drives the event loop.

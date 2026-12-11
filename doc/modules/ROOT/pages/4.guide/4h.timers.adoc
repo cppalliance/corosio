@@ -109,12 +109,10 @@ include::example$snippets/4h_timers.cpp[tag=timeout_read,indent=0]
 
 If the inner operation wins, its `results` is returned unchanged,
 error or success, payload and all. If the deadline wins, the inner
-operation is cancelled and `timeout()` produces its own result. `ec` is
-`capy::cond::timeout`, and any payload such as a byte count is
-default-initialized. It is not whatever the cancelled operation happened
-to leave behind. Because the deadline-win path default-initializes
-that payload, the inner operation's `results` payload type must be
-default constructible.
+operation is cancelled and its `results` is returned with `ec` replaced
+by one equal to `capy::cond::timeout`. The payload is what the cancelled
+operation reported. A read or write, including a composed one such as
+`capy::read`, still says how many bytes it moved before the deadline.
 
 `timeout()` also accepts an absolute deadline:
 

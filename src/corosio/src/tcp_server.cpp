@@ -9,9 +9,12 @@
 //
 
 #include <boost/corosio/tcp_server.hpp>
+#include <boost/corosio/detail/timer.hpp>
 #include <boost/corosio/detail/except.hpp>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <tuple>
 #include <utility>
 
 #include "src/detail/open_listener.hpp"
@@ -104,6 +107,20 @@ tcp_server::operator=(tcp_server&& o) noexcept
     return *this;
 }
 
+namespace {
+
+// Failing again at once until a descriptor or buffer frees up would
+// spin the run loop, and a peer holding connections open causes it.
+bool
+out_of_resources(std::error_code ec) noexcept
+{
+    return ec == std::errc::too_many_files_open ||
+        ec == std::errc::too_many_files_open_in_system ||
+        ec == std::errc::no_buffer_space || ec == std::errc::not_enough_memory;
+}
+
+} // namespace
+
 // Accept loop: wait for idle worker, accept connection, dispatch
 capy::task<void>
 tcp_server::do_accept(state_ref st, tcp_acceptor& acc)
@@ -111,6 +128,10 @@ tcp_server::do_accept(state_ref st, tcp_acceptor& acc)
     // Analyzer can't trace value through coroutine await_transform
     // NOLINTNEXTLINE(clang-analyzer-core.uninitialized.UndefReturn)
     auto env = co_await capy::this_coro::environment;
+    // On the server's own context: delay() would take its timer from the
+    // executor's, which need not be an io_context. Built once, so the
+    // pause needs no allocation when memory has run out.
+    detail::timer backoff(st->impl_->ctx);
     while (!env->stop_token.stop_requested())
     {
         // Wait for an idle worker before blocking on accept
@@ -126,6 +147,11 @@ tcp_server::do_accept(state_ref st, tcp_acceptor& acc)
         {
             co_await hop_awaitable{*st};
             st->drop_hold(*w);
+            if (out_of_resources(ec))
+            {
+                backoff.expires_after(std::chrono::milliseconds(100));
+                std::ignore = co_await backoff.wait();
+            }
             continue;
         }
         w->holds_.fetch_add(1, std::memory_order_relaxed);

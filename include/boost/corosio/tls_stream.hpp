@@ -151,7 +151,8 @@ public:
         operation completes when it reads at least one byte,
         or an error occurs. A sequence with no bytes completes at
         once with no bytes read; the only error it can report is one
-        deferred from an earlier operation.
+        deferred from an earlier operation. After a failed handshake,
+        a read reports that handshake's error.
 
         This non-virtual template wrapper satisfies the `capy::Stream`
         concept by delegating to the virtual `do_read_some`.
@@ -180,6 +181,11 @@ public:
         or an error occurs. A sequence with no bytes completes at
         once with no bytes written; the only error it can report is one
         deferred from an earlier operation.
+
+        A write reports an error, sending nothing, once the stream can
+        no longer carry data. That happens after a failed handshake (its
+        error) and after `shutdown()` was called (`errc::broken_pipe`). Only a new
+        handshake clears these states.
 
         This non-virtual template wrapper satisfies the `capy::Stream`
         concept by delegating to the virtual `do_write_some`.
@@ -296,6 +302,11 @@ public:
 
         An empty hostname (the default) disables SNI and hostname
         verification.
+
+        DNS names are matched by the TLS library's own rules. Those
+        accept a wildcard covering part of a label (`w*.example.com`).
+        Some library versions also fall back to the subject common name
+        of a certificate that lists no DNS names.
 
         If `hostname` is an IP literal (IPv4 or IPv6), it is matched
         against the certificate's iPAddress entries instead of its DNS

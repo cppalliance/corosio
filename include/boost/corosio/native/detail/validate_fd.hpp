@@ -155,12 +155,13 @@ validate_file_fd(int fd) noexcept
 
 /** Put a descriptor into non-blocking mode, idempotently.
 
-    The reactor backends call it lazily on the first `read_some` /
-    `write_some`, never from `assign()`; io_uring never calls it. The
-    change is permanent: `O_NONBLOCK` lives on the
-    shared open file description, so restoring it later would race
-    every other holder of that description. A `wait()`-only user
-    never reaches this function and their fd is never modified.
+    Socket and acceptor `assign()` call it on every POSIX backend once
+    the descriptor passes validation, since their operations try the
+    syscall inline. On the reactor backends a stream descriptor gets
+    it lazily, on its first `read_some` / `write_some`, so a
+    `wait()`-only user's fd is never modified; io_uring's never does. The change is permanent: `O_NONBLOCK` lives on the shared
+    open file description, so restoring it later would race every other
+    holder of that description.
 
     @param fd The descriptor to modify.
     @return Empty on success, otherwise the `errno` from `fcntl`.

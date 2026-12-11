@@ -19,6 +19,7 @@
 
 #if BOOST_COROSIO_POSIX
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #else
 // Windows: AF_UNIX socket files are reparse points with tag
@@ -37,6 +38,11 @@
 namespace boost::corosio {
 
 namespace {
+
+#if !BOOST_COROSIO_POSIX
+// IO_REPARSE_TAG_AF_UNIX; older SDKs and MinGW do not define it.
+constexpr DWORD af_unix_reparse_tag = 0x80000023;
+#endif
 
 void
 open_listener_or_throw(
@@ -132,15 +138,26 @@ local_stream_acceptor::bind(
 
     if (opt == bind_option::unlink_existing && !ep.empty() && !ep.is_abstract())
     {
-        // Best-effort removal; missing file is fine.
+        // Only a socket file is removed; anything else at the path is
+        // left for bind to report as in use.
         auto p = ep.path();
         char buf[local_endpoint::max_path_length + 1];
         std::memcpy(buf, p.data(), p.size());
         buf[p.size()] = '\0';
 #if BOOST_COROSIO_POSIX
-        ::unlink(buf);
+        struct stat st;
+        if (::lstat(buf, &st) == 0 && S_ISSOCK(st.st_mode))
+            ::unlink(buf);
 #else
-        ::DeleteFileA(buf);
+        WIN32_FIND_DATAA fd;
+        HANDLE h = ::FindFirstFileA(buf, &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            ::FindClose(h);
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                fd.dwReserved0 == af_unix_reparse_tag)
+                ::DeleteFileA(buf);
+        }
 #endif
     }
 
@@ -196,37 +213,14 @@ local_stream_acceptor::local_endpoint() const noexcept
     return get().local_endpoint();
 }
 
-capy::results<local_stream_socket>
-local_stream_acceptor::take_peer(
-    local_stream_acceptor& acc,
-    std::error_code ec,
-    io_object::implementation*& impl) noexcept
+local_stream_acceptor::handle
+local_stream_acceptor::make_peer(local_stream_acceptor& acc)
 {
-    if (ec || !impl)
-        return {ec, local_stream_socket()};
-
-    return {
-        ec,
-        local_stream_socket(handle(
-            acc.ctx_,
-            detail::use_backend_service<
-                detail::local_stream_service_of, detail::local_stream_service>(
-                acc.ctx_),
-            std::exchange(impl, nullptr)))};
-}
-
-void
-local_stream_acceptor::discard_peer(
-    local_stream_acceptor& acc, io_object::implementation* impl) noexcept
-{
-    // Its own handle closes and releases the peer, as the socket the
-    // awaiter would have received does.
-    handle h(
+    return handle(
         acc.ctx_,
         detail::use_backend_service<
-            detail::local_stream_service_of,
-            detail::local_stream_service>(acc.ctx_),
-        impl);
+            detail::local_stream_service_of, detail::local_stream_service>(
+            acc.ctx_));
 }
 
 } // namespace boost::corosio

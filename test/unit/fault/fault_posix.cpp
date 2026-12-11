@@ -93,20 +93,23 @@
 // The libc half of the census (the SSL and liburing entries have no
 // sanitizer interceptors). A name listed here that the runtime does
 // not actually intercept costs nothing: its weak reference is null.
-#define COROSIO_FAULT_INTERCEPTED_SYMBOLS(X) \
-    X(socket) X(socketpair) X(bind) X(listen) X(accept) X(connect) \
-    X(getsockname) X(getpeername) X(getsockopt) X(setsockopt) \
-    X(shutdown) X(close) X(read) X(write) X(readv) X(writev) \
-    X(pread64) X(preadv) \
-    X(pwritev) X(recv) X(send) X(recvmsg) X(sendmsg) X(poll) X(pipe) \
-    X(fcntl) X(ioctl) X(open) X(fstat) X(ftruncate) X(fsync) \
-    X(unlink) X(sigaction) X(pthread_create) X(getaddrinfo) \
-    X(freeaddrinfo) X(getnameinfo) X(gethostname) X(fdatasync) \
-    X(posix_fadvise) X(select) X(accept4) X(lseek) X(epoll_create1) \
-    X(epoll_ctl) X(epoll_wait) X(eventfd) X(timerfd_create) \
-    X(timerfd_settime) X(__read_chk) X(__recv_chk) \
-    X(__recvfrom_chk) X(__poll_chk) X(__pread64_chk) X(__open_2) \
-    X(__gethostname_chk)
+#define COROSIO_FAULT_INTERCEPTED_SYMBOLS(X)                                   \
+    X(socket)                                                                  \
+    X(socketpair) X(bind) X(listen) X(accept) X(connect) X(getsockname) X(     \
+        getpeername) X(getsockopt) X(setsockopt) X(shutdown) X(close) X(read)  \
+        X(write) X(readv) X(writev) X(pread64) X(preadv) X(pwritev) X(recv)    \
+            X(send) X(recvmsg) X(sendmsg) X(poll) X(pipe) X(pipe2) X(fcntl)    \
+                X(ioctl) X(open) X(fstat) X(ftruncate) X(fsync) X(unlink)      \
+                    X(sigaction) X(pthread_create) X(getaddrinfo)              \
+                        X(freeaddrinfo) X(getnameinfo) X(gethostname)          \
+                            X(fdatasync) X(posix_fadvise) X(select) X(accept4) \
+                                X(lseek) X(epoll_create1) X(epoll_ctl)         \
+                                    X(epoll_wait) X(eventfd) X(timerfd_create) \
+                                        X(timerfd_settime) X(__read_chk)       \
+                                            X(__recv_chk) X(__recvfrom_chk)    \
+                                                X(__poll_chk) X(__pread64_chk) \
+                                                    X(__open_2)                \
+                                                        X(__gethostname_chk)
 
 // NOLINTNEXTLINE(bugprone-macro-parentheses) — token-paste operand cannot be parenthesized
 #define COROSIO_FAULT_DECLARE_INTERCEPTOR(name) \
@@ -633,9 +636,13 @@ posix_fadvise(int fd, off_t off, off_t len, int advice) COROSIO_FAULT_NOTHROW
 }
 #endif
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__FreeBSD__)
 COROSIO_FAULT_HOOK(
     accept4, int, -1, (int fd, sockaddr* a, socklen_t* l, int f), (fd, a, l, f))
+COROSIO_FAULT_HOOK_NX(pipe2, int, -1, (int* p, int f), (p, f))
+#endif
+
+#if defined(__linux__)
 COROSIO_FAULT_HOOK_NX(epoll_create1, int, -1, (int f), (f))
 COROSIO_FAULT_HOOK_NX(
     epoll_ctl,
@@ -1368,8 +1375,11 @@ namespace {
 #if !defined(__APPLE__)
     COROSIO_FAULT_CENSUS(select),
 #endif
-#if defined(__linux__)
+#if defined(__linux__) || defined(__FreeBSD__)
     COROSIO_FAULT_CENSUS(accept4),
+    COROSIO_FAULT_CENSUS(pipe2),
+#endif
+#if defined(__linux__)
     COROSIO_FAULT_CENSUS(lseek),
     COROSIO_FAULT_CENSUS(epoll_create1),
     COROSIO_FAULT_CENSUS(epoll_ctl),

@@ -52,6 +52,7 @@ namespace capy    = boost::capy;
 
 #include <array>
 #include <iostream>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <system_error>
@@ -113,6 +114,8 @@ capy::task<>
 read_until_eof_frag(corosio::tcp_socket& stream, std::string& out)
 {
     // tag::read_until_eof[]
+    // The peer decides how much it sends; cap what is kept.
+    constexpr std::size_t max_content = 1024 * 1024;
     std::string content;
     char chunk[2048];
     for (;;)
@@ -120,6 +123,8 @@ read_until_eof_frag(corosio::tcp_socket& stream, std::string& out)
         auto [ec, n] = co_await stream.read_some(
             capy::mutable_buffer(chunk, sizeof(chunk)));
         content.append(chunk, n);
+        if (content.size() > max_content)
+            throw std::length_error("stream too large");
         if (ec == capy::cond::eof)
             break; // success: the whole stream was consumed
         if (ec)

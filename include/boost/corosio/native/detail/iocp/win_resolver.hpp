@@ -47,6 +47,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 
 // MinGW may not have GetAddrInfoExCancel declared
 #if defined(__MINGW32__) || defined(__MINGW64__)
@@ -122,17 +123,18 @@ extern "C"
     3. If it returns WSA_IO_PENDING, completion comes later via callback
     4. If it returns immediately (0 or error), we post completion manually
     5. completion() callback stores error, posts op
-    6. op_() resumes the coroutine with results or error
+    6. op_() resumes the coroutine, which converts the results via
+       take_results()
 
     Reverse Resolution (GetNameInfoW)
     ---------------------------------
     Unlike GetAddrInfoExW, GetNameInfoW has no async variant. The blocking
     call is dispatched to the shared resolver_thread_pool:
     1. reverse_resolve() posts work to the thread pool
-    2. Pool thread calls GetNameInfoW() (blocking)
-    3. Pool thread converts wide results to UTF-8 via WideCharToMultiByte
-    4. Pool thread posts completion to scheduler
-    5. op_() resumes the coroutine with results
+    2. Pool thread calls GetNameInfoW() (blocking) into the op's buffers
+    3. Pool thread posts completion to scheduler
+    4. op_() resumes the coroutine, which converts the wide results to
+       UTF-8 via take_name()
 
     String Conversion
     -----------------
@@ -154,13 +156,14 @@ class win_resolver;
 /** Resolve operation state. */
 struct resolve_op : overlapped_op
 {
+    // The lookup's own list, kept until take_results() converts it on
+    // the awaiter's thread, or the op is reused or destroyed.
     ADDRINFOEXW* results = nullptr;
 
     // GetAddrInfoExW reads these past the frame that starts the lookup.
     ADDRINFOEXW hints{};
 
-    HANDLE cancel_handle       = nullptr;
-    std::vector<endpoint>* out = nullptr;
+    HANDLE cancel_handle = nullptr;
     std::string host;
     std::string service;
     std::wstring host_w;
@@ -180,16 +183,28 @@ struct resolve_op : overlapped_op
         std::uint32_t error);
 
     resolve_op() noexcept;
+
+    ~resolve_op() override
+    {
+        free_results();
+    }
+
+    void free_results() noexcept
+    {
+        if (results)
+            ::FreeAddrInfoExW(std::exchange(results, nullptr));
+    }
 };
 
 /** Reverse resolve operation state. */
 struct reverse_resolve_op : overlapped_op
 {
-    endpoint_name* result_out = nullptr;
     endpoint ep;
     reverse_flags flags = reverse_flags::none;
-    std::string stored_host;
-    std::string stored_service;
+    // Filled by GetNameInfoW on the worker thread; take_name() converts
+    // them on the awaiter's thread.
+    wchar_t host[NI_MAXHOST]{};
+    wchar_t service[NI_MAXSERV]{};
     int gai_error      = 0;
     win_resolver* impl = nullptr;
 
@@ -270,11 +285,10 @@ public:
 
     /** Reset recycled state for reuse.
 
-        Does not clear `host`/`service`/`stored_host`/`stored_service`
-        itself -- each op's own `reset()` (called at the top of the
-        next `resolve()`/`reverse_resolve()`) already does that,
-        preserving allocated capacity. That same `reset()` re-seeds
-        the op's `OVERLAPPED` fields, so they are not zeroed here.
+        Frees a lookup list no awaiter took. Does not clear the input
+        strings -- the next `resolve()`/`reverse_resolve()` overwrites
+        them, preserving allocated capacity. The op's own `reset()`
+        re-seeds its `OVERLAPPED` fields, so they are not zeroed here.
 
         @pre refs_ == 0, no wait in flight.
     */
@@ -287,8 +301,9 @@ public:
         std::string_view service,
         resolve_flags flags,
         std::stop_token,
-        std::error_code*,
-        std::vector<endpoint>*) override;
+        std::error_code*) override;
+
+    std::vector<endpoint> take_results() override;
 
     std::coroutine_handle<> reverse_resolve(
         capy::coro_chain&&,
@@ -296,8 +311,9 @@ public:
         endpoint const& ep,
         reverse_flags flags,
         std::stop_token,
-        std::error_code*,
-        endpoint_name*) override;
+        std::error_code*) override;
+
+    endpoint_name take_name() override;
 
     void cancel() noexcept override;
 
@@ -330,8 +346,8 @@ win_resolver::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(!op_.stop_cb);
     BOOST_COROSIO_ASSERT(!reverse_op_.stop_cb);
-    BOOST_COROSIO_ASSERT(op_.results == nullptr);
     BOOST_COROSIO_ASSERT(op_.cancel_handle == nullptr);
+    op_.free_results();
 }
 
 } // namespace boost::corosio::detail

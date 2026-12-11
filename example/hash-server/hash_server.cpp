@@ -8,10 +8,13 @@
 //
 
 // tag::assume[]
+#include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
+#include <boost/corosio/timeout.hpp>
 #include <boost/capy/buffers.hpp>
+#include <boost/capy/cond.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/ex/run.hpp>
 #include <boost/capy/ex/thread_pool.hpp>
@@ -19,15 +22,23 @@
 #include <boost/capy/io/write.hpp>
 
 // end::assume[]
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <system_error>
+#include <tuple>
 
 // tag::assume[]
 namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
+using namespace std::chrono_literals;
 // end::assume[]
+
+// Each session holds a descriptor; past this many, new connections are
+// closed at once so idle clients cannot use up the process's limit.
+constexpr int max_sessions = 1000;
 
 /// Compute the FNV-1a hash of a buffer.
 // tag::hash_function[]
@@ -64,13 +75,23 @@ to_hex(std::uint64_t v)
 /// Handle a single client connection.
 // tag::session[]
 capy::task<>
-do_session(corosio::tcp_socket sock, capy::thread_pool& pool)
+do_session(corosio::tcp_socket sock, capy::thread_pool& pool, int& sessions)
 {
+    struct count_guard
+    {
+        int& n;
+        ~count_guard()
+        {
+            --n;
+        }
+    } guard{sessions};
+
     char buf[4096];
 
-    // Read data from client (on io_context)
-    auto [ec, n] =
-        co_await sock.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+    // Read data from client (on io_context). A client that sends nothing
+    // is dropped rather than holding its socket forever.
+    auto [ec, n] = co_await corosio::timeout(
+        sock.read_some(capy::mutable_buffer(buf, sizeof(buf))), 30s);
 
     if (ec)
     {
@@ -104,15 +125,34 @@ do_accept(
     corosio::tcp_acceptor& acc,
     capy::thread_pool& pool)
 {
+    int sessions = 0;
     for (;;)
     {
         corosio::tcp_socket peer(ioc);
         auto [ec] = co_await acc.accept(peer);
-        if (ec)
+        if (ec == capy::cond::canceled)
             break;
+        if (ec == std::errc::connection_aborted)
+            continue;
+        if (ec)
+        {
+            // Out of descriptors or memory: the next accept fails the
+            // same way until sessions end, so wait rather than spin.
+            std::cerr << "accept: " << ec.message() << "\n";
+            std::ignore = co_await corosio::delay(100ms);
+            continue;
+        }
+
+        if (sessions >= max_sessions)
+        {
+            peer.close();
+            continue;
+        }
 
         // Fire-and-forget: each session runs independently
-        capy::run_async(ioc.get_executor())(do_session(std::move(peer), pool));
+        ++sessions;
+        capy::run_async(ioc.get_executor())(
+            do_session(std::move(peer), pool, sessions));
     }
 }
 // end::accept[]

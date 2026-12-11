@@ -18,6 +18,7 @@
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/ex/thread_pool.hpp>
 #include <boost/capy/io/any_read_stream.hpp>
+#include <boost/capy/io/read.hpp>
 #include <boost/capy/io/any_write_stream.hpp>
 #include <boost/capy/results.hpp>
 #include <boost/capy/task.hpp>
@@ -365,12 +366,12 @@ struct timeout_test
         BOOST_TEST(canceled);
     }
 
-    void testTimeoutResultHasDefaultPayload()
+    void testTimeoutResultKeepsPayload()
     {
         // The inner op only completes when cancelled (returning a
-        // non-default payload of 99 alongside cond::canceled). When
-        // the deadline wins, timeout() must produce a fresh result
-        // with a default-initialized payload, not the inner's 99.
+        // payload of 99 alongside cond::canceled). When the deadline
+        // wins, timeout() rewrites only the error: a byte count the
+        // cancelled operation reported must survive.
         io_context ioc(Backend);
         bool timed_out = false;
         int value      = -1;
@@ -385,7 +386,31 @@ struct timeout_test
 
         ioc.run();
         BOOST_TEST(timed_out);
-        BOOST_TEST_EQ(value, 0);
+        BOOST_TEST_EQ(value, 99);
+    }
+
+    // A composed read cancelled by the deadline still reports the
+    // bytes it consumed from the stream.
+    void testTimeoutComposedReadKeepsCount()
+    {
+        io_context ioc(Backend);
+        auto [a, b] = test::must(test::make_socket_pair(ioc));
+        std::array<char, 64> buf{};
+        std::error_code rec;
+        std::size_t rn = 0;
+        auto task      = [&]() -> capy::task<> {
+            std::ignore =
+                co_await b.write_some(capy::const_buffer("0123456789", 10));
+            auto [ec, n] = co_await timeout(
+                capy::read(a, capy::mutable_buffer(buf.data(), buf.size())),
+                std::chrono::milliseconds(50));
+            rec = ec;
+            rn  = n;
+        };
+        capy::run_async(ioc.get_executor())(task());
+        ioc.run();
+        BOOST_TEST(rec == capy::cond::timeout);
+        BOOST_TEST_EQ(rn, 10u);
     }
 
     void testNestedTimeouts()
@@ -964,7 +989,8 @@ struct timeout_test
         testPayloadPreservedOnInnerWin();
         testReadyInnerCompletesWithoutSuspend();
         testReadyInnerCanceledNotRemapped();
-        testTimeoutResultHasDefaultPayload();
+        testTimeoutResultKeepsPayload();
+        testTimeoutComposedReadKeepsCount();
         testNestedTimeouts();
         testTimeoutAlreadyElapsedDeadline();
         testShutdownWithSuspendedTimeout();

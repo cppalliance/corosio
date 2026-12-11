@@ -487,7 +487,7 @@ public:
 
 private:
     // A wait completing after a close or release must not probe the
-    // old number for SO_ERROR; see uring_wait_op.
+    // old number; see uring_wait_op.
     void cancel_waits() noexcept
     {
         wait_rd_.request_cancel();

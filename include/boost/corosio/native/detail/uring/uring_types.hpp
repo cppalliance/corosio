@@ -747,7 +747,7 @@ public:
         ownership on failure.
 
         @param impl The socket implementation to assign to.
-        @param fd   A valid, open, non-blocking IP stream fd.
+        @param fd   A valid, open IP stream fd; it is made non-blocking.
         @return Error code on failure, empty on success.
     */
     std::error_code assign_socket(
@@ -757,6 +757,10 @@ public:
         int nfd    = static_cast<int>(fd);
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_STREAM, true))
+            return ec;
+        // Inline syscalls run before the ring is used; a blocking fd
+        // would stall the loop in them.
+        if (auto ec = ensure_nonblocking(nfd))
             return ec;
 
         sock.fd_ = nfd;
@@ -815,19 +819,17 @@ public:
         return {};
     }
 
-    /** Wrap an already-accepted fd as a new socket impl.
+    /** Install an already-accepted fd in a closed socket impl.
 
-        Called by the acceptor service after `accept(2)` returns a
-        connected fd. Both local and remote endpoints are marked
-        `lazy_pending` and resolved via `getsockname`/`getpeername` on
-        first access.
+        Called by the acceptor after `accept(2)` returns a connected
+        fd. Both local and remote endpoints are marked `lazy_pending`
+        and resolved via `getsockname`/`getpeername` on first access.
 
+        @param p The caller's closed socket impl.
         @param fd Accepted file descriptor (must be non-blocking).
-        @return Raw pointer to the registered impl.
     */
-    uring_tcp_socket* adopt_fd(int fd)
+    static void adopt_fd(uring_tcp_socket* p, int fd) noexcept
     {
-        auto* p = this->acquire_impl();
         p->fd_     = fd;
         p->family_ = AF_UNSPEC;
         // Mark both endpoints as authoritative-but-unresolved. The
@@ -839,8 +841,6 @@ public:
         p->remote_endpoint_state_.store(
             uring_tcp_socket::endpoint_state::lazy_pending,
             std::memory_order_release);
-
-        return p;
     }
 };
 
@@ -856,7 +856,7 @@ uring_tcp_socket::retire() noexcept
     CQE drain on destruction) from `uring_multishot_acceptor_base`.
     This class adds only the `accept()` override (matching
     `tcp_acceptor::implementation`'s exact signature) and the
-    `adopt_thunk` static that wraps an accepted fd via
+    `adopt_thunk` static that installs an accepted fd via
     `uring_tcp_service::adopt_fd`.
 */
 class BOOST_COROSIO_DECL uring_tcp_acceptor final
@@ -864,7 +864,6 @@ class BOOST_COROSIO_DECL uring_tcp_acceptor final
           uring_tcp_acceptor,
           tcp_acceptor::implementation,
           endpoint,
-          uring_tcp_service,
           uring_tcp_acceptor_service>
 {
     friend uring_tcp_acceptor_service;
@@ -873,7 +872,6 @@ class BOOST_COROSIO_DECL uring_tcp_acceptor final
         uring_tcp_acceptor,
         tcp_acceptor::implementation,
         endpoint,
-        uring_tcp_service,
         uring_tcp_acceptor_service>;
 
     // Error-wait slot; read waits complete from the delivery queue.
@@ -882,10 +880,8 @@ class BOOST_COROSIO_DECL uring_tcp_acceptor final
 
 public:
     explicit uring_tcp_acceptor(
-        uring_tcp_acceptor_service& svc,
-        uring_scheduler& sched,
-        uring_tcp_service& peer_svc) noexcept
-        : base_type(svc, sched, peer_svc)
+        uring_tcp_acceptor_service& svc, uring_scheduler& sched) noexcept
+        : base_type(svc, sched)
     {
     }
 
@@ -912,10 +908,10 @@ public:
         capy::executor_ref ex,
         std::stop_token token,
         std::error_code* ec,
-        io_object::implementation** impl_out) override
+        io_object::implementation* peer) override
     {
         return base_type::dispatch_or_queue(
-            std::move(cont), ex, token, ec, impl_out);
+            std::move(cont), ex, token, ec, peer);
     }
 
     std::coroutine_handle<> wait(
@@ -972,12 +968,9 @@ public:
         return std::noop_coroutine();
     }
 
-    static io_object::implementation* adopt_thunk(
-        void* peer_service,
-        int fd) noexcept
+    static void adopt_thunk(io_object::implementation* peer, int fd) noexcept
     {
-        auto* svc = static_cast<uring_tcp_service*>(peer_service);
-        return svc->adopt_fd(fd);
+        uring_tcp_service::adopt_fd(static_cast<uring_tcp_socket*>(peer), fd);
     }
 };
 
@@ -999,7 +992,7 @@ public:
 class BOOST_COROSIO_DECL uring_tcp_acceptor_service final
     : public tcp_acceptor_service
 {
-    template<class, class, class, class, class>
+    template<class, class, class, class>
     friend class uring_multishot_acceptor_base;
 
 public:
@@ -1008,12 +1001,11 @@ public:
 
     /** Construct the TCP acceptor service.
 
-        @param ctx The owning execution context. Both the io_uring scheduler
-            and the TCP socket service must already be registered.
+        @param ctx The owning execution context. The io_uring scheduler
+            must already be registered.
     */
     explicit uring_tcp_acceptor_service(capy::execution_context& ctx)
         : sched_(&ctx.use_service<uring_scheduler>())
-        , peer_svc_(&ctx.use_service<uring_tcp_service>())
     {
     }
 
@@ -1120,6 +1112,8 @@ public:
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_STREAM, true))
             return ec;
+        if (auto ec = ensure_nonblocking(nfd))
+            return ec;
 
         acc.adopt_listening_fd(nfd);
 
@@ -1188,11 +1182,10 @@ private:
     /// Pop a recycled impl or news one, with the service reference held.
     uring_tcp_acceptor* acquire_impl()
     {
-        return pool_.acquire(*this, *sched_, *peer_svc_);
+        return pool_.acquire(*this, *sched_);
     }
 
     uring_scheduler* sched_;
-    uring_tcp_service* peer_svc_;
     object_pool<uring_tcp_acceptor> pool_;
 };
 
@@ -1848,7 +1841,7 @@ public:
         on failure.
 
         @param impl The socket implementation to assign to.
-        @param fd   A valid, open, non-blocking AF_UNIX stream fd.
+        @param fd   A valid, open AF_UNIX stream fd; it is made non-blocking.
         @return Error code on failure, empty on success.
     */
     std::error_code assign_socket(
@@ -1860,8 +1853,10 @@ public:
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_STREAM, false))
             return ec;
+        if (auto ec = ensure_nonblocking(nfd))
+            return ec;
 
-        sock.fd_ = nfd;
+        sock.fd_     = nfd;
         sock.family_ = AF_UNIX;
 
         sockaddr_storage local{};
@@ -1887,25 +1882,23 @@ public:
         return {};
     }
 
-    /** Wrap an already-accepted fd as a new socket impl.
+    /** Install an already-accepted fd in a closed socket impl.
 
-        Called by the acceptor service after `accept(2)` returns a
-        connected fd. Marks both endpoints `lazy_pending` for
-        first-access resolution.
+        Called by the acceptor after `accept(2)` returns a connected
+        fd. Marks both endpoints `lazy_pending` for first-access
+        resolution.
 
+        @param p The caller's closed socket impl.
         @param fd Accepted file descriptor (must be non-blocking).
-        @return Raw pointer to the registered impl.
     */
-    uring_local_stream_socket* adopt_fd(int fd)
+    static void adopt_fd(uring_local_stream_socket* p, int fd) noexcept
     {
-        auto* p    = this->acquire_impl();
         p->fd_     = fd;
         p->family_ = AF_UNIX;
         p->mark_local_endpoint_lazy();
         p->remote_endpoint_state_.store(
             uring_local_stream_socket::endpoint_state::lazy_pending,
             std::memory_order_release);
-        return p;
     }
 };
 
@@ -1928,7 +1921,6 @@ class BOOST_COROSIO_DECL uring_local_stream_acceptor final
           uring_local_stream_acceptor,
           local_stream_acceptor::implementation,
           corosio::local_endpoint,
-          uring_local_stream_service,
           uring_local_stream_acceptor_service>
 {
     friend uring_local_stream_acceptor_service;
@@ -1937,7 +1929,6 @@ class BOOST_COROSIO_DECL uring_local_stream_acceptor final
         uring_local_stream_acceptor,
         local_stream_acceptor::implementation,
         corosio::local_endpoint,
-        uring_local_stream_service,
         uring_local_stream_acceptor_service>;
 
     // Error-wait slot. See uring_tcp_acceptor::wait_op_.
@@ -1946,9 +1937,8 @@ class BOOST_COROSIO_DECL uring_local_stream_acceptor final
 public:
     explicit uring_local_stream_acceptor(
         uring_local_stream_acceptor_service& svc,
-        uring_scheduler& sched,
-        uring_local_stream_service& peer_svc) noexcept
-        : base_type(svc, sched, peer_svc)
+        uring_scheduler& sched) noexcept
+        : base_type(svc, sched)
     {
     }
 
@@ -1975,10 +1965,10 @@ public:
         capy::executor_ref ex,
         std::stop_token token,
         std::error_code* ec,
-        io_object::implementation** impl_out) override
+        io_object::implementation* peer) override
     {
         return base_type::dispatch_or_queue(
-            std::move(cont), ex, token, ec, impl_out);
+            std::move(cont), ex, token, ec, peer);
     }
 
     std::coroutine_handle<> wait(
@@ -2035,12 +2025,10 @@ public:
         return std::noop_coroutine();
     }
 
-    static io_object::implementation* adopt_thunk(
-        void* peer_service,
-        int fd) noexcept
+    static void adopt_thunk(io_object::implementation* peer, int fd) noexcept
     {
-        auto* svc = static_cast<uring_local_stream_service*>(peer_service);
-        return svc->adopt_fd(fd);
+        uring_local_stream_service::adopt_fd(
+            static_cast<uring_local_stream_socket*>(peer), fd);
     }
 };
 
@@ -2063,7 +2051,7 @@ public:
 class BOOST_COROSIO_DECL uring_local_stream_acceptor_service final
     : public local_stream_acceptor_service
 {
-    template<class, class, class, class, class>
+    template<class, class, class, class>
     friend class uring_multishot_acceptor_base;
 
 public:
@@ -2072,12 +2060,11 @@ public:
 
     /** Construct the local stream acceptor service.
 
-        @param ctx The owning execution context. Both the io_uring scheduler
-            and the local stream socket service must already be registered.
+        @param ctx The owning execution context. The io_uring scheduler
+            must already be registered.
     */
     explicit uring_local_stream_acceptor_service(capy::execution_context& ctx)
         : sched_(&ctx.use_service<uring_scheduler>())
-        , peer_svc_(&ctx.use_service<uring_local_stream_service>())
     {
     }
 
@@ -2174,6 +2161,8 @@ public:
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_STREAM, false))
             return ec;
+        if (auto ec = ensure_nonblocking(nfd))
+            return ec;
 
         acc.adopt_listening_fd(nfd);
         acc.set_family(AF_UNIX);
@@ -2241,11 +2230,10 @@ private:
     /// Pop a recycled impl or news one, with the service reference held.
     uring_local_stream_acceptor* acquire_impl()
     {
-        return pool_.acquire(*this, *sched_, *peer_svc_);
+        return pool_.acquire(*this, *sched_);
     }
 
     uring_scheduler* sched_;
-    uring_local_stream_service* peer_svc_;
     object_pool<uring_local_stream_acceptor> pool_;
 };
 
@@ -2817,7 +2805,7 @@ public:
         ownership on failure.
 
         @param impl The socket implementation to assign to.
-        @param fd   A valid, open, non-blocking IP datagram fd.
+        @param fd   A valid, open IP datagram fd; it is made non-blocking.
         @return Error code on failure, empty on success.
     */
     std::error_code assign_socket(
@@ -2827,6 +2815,8 @@ public:
         int nfd    = static_cast<int>(fd);
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_DGRAM, true))
+            return ec;
+        if (auto ec = ensure_nonblocking(nfd))
             return ec;
 
         sock.fd_ = nfd;
@@ -3469,7 +3459,7 @@ public:
         on failure.
 
         @param impl The socket implementation to assign to.
-        @param fd   A valid, open, non-blocking AF_UNIX datagram fd.
+        @param fd   A valid, open AF_UNIX datagram fd; it is made non-blocking.
         @return Error code on failure, empty on success.
     */
     std::error_code assign_socket(
@@ -3481,8 +3471,10 @@ public:
         // The public assign() guarantees the object is closed.
         if (auto ec = validate_socket_fd(nfd, SOCK_DGRAM, false))
             return ec;
+        if (auto ec = ensure_nonblocking(nfd))
+            return ec;
 
-        sock.fd_ = nfd;
+        sock.fd_     = nfd;
         sock.family_ = AF_UNIX;
 
         sockaddr_storage local{};

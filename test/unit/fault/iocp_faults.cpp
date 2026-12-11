@@ -1518,15 +1518,24 @@ struct iocp_faults
         temp_socket_dir dir;
         auto const ep = test::must(corosio::make_local_endpoint(dir.path()));
         {
+            // With no file at the path there is nothing to delete.
             local_stream_acceptor acc(ioc);
             BOOST_TEST(!acc.open());
-            // The unlink that precedes a bind is best effort: a
-            // missing file is the common case
-            // (local_stream_acceptor::bind).
             fault_scope f(sys::DeleteFileA, ERROR_ACCESS_DENIED);
             BOOST_TEST(!acc.bind(ep, bind_option::unlink_existing));
-            BOOST_TEST(f.fired());
+            BOOST_TEST(!f.fired());
             BOOST_TEST(acc.is_open());
+        }
+        {
+            // The socket file left behind is removed best effort; when
+            // the delete fails the bind reports the path in use.
+            local_stream_acceptor acc(ioc);
+            BOOST_TEST(!acc.open());
+            fault_scope f(sys::DeleteFileA, ERROR_ACCESS_DENIED);
+            BOOST_TEST(
+                acc.bind(ep, bind_option::unlink_existing) ==
+                std::errc::address_in_use);
+            BOOST_TEST(f.fired());
         }
         {
             local_stream_acceptor acc(ioc);

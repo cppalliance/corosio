@@ -41,6 +41,7 @@
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
 #include <boost/capy/buffers.hpp>
+#include <boost/capy/cond.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
@@ -157,8 +158,15 @@ accept_loop(corosio::io_context& ioc, corosio::tcp_acceptor& acc)
     {
         corosio::tcp_socket peer(ioc);
         auto [ec] = co_await acc.accept(peer);
-        if (ec)
+        if (ec == capy::cond::canceled)
             break;
+        if (ec)
+        {
+            // Out of descriptors, say: back off and try again rather
+            // than stop serving (see the acceptor guide).
+            std::ignore = co_await corosio::delay(100ms);
+            continue;
+        }
 
         // Spawn independent coroutine for this client
         capy::run_async(ioc.get_executor())(handle_client(std::move(peer)));

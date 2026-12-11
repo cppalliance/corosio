@@ -19,13 +19,51 @@
 #include <boost/capy/io/read.hpp>
 #include <boost/capy/io/write.hpp>
 
+#include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <ostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
+using namespace std::chrono_literals;
+
+// Write text the server chose with control characters escaped, so it
+// cannot move the cursor, retitle the terminal or fake earlier output.
+void
+print_escaped(std::ostream& os, std::string_view s)
+{
+    static constexpr char hex[] = "0123456789abcdef";
+    for (unsigned char c : s)
+    {
+        if (c == '\n' || c == '\t' || (c >= 0x20 && c < 0x7f))
+            os << static_cast<char>(c);
+        else if (c != '\r')
+            os << "\\x" << hex[c >> 4] << hex[c & 0xf];
+    }
+    os << '\n';
+}
+
+// The name goes into the Host header and SNI; a character outside a
+// plain host name could inject header lines.
+bool
+valid_hostname(std::string_view s)
+{
+    if (s.empty() || s.size() > 253)
+        return false;
+    for (char c : s)
+    {
+        bool const ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '.';
+        if (!ok)
+            return false;
+    }
+    return true;
+}
 
 std::string
 build_request(std::string_view host)
@@ -50,14 +88,20 @@ do_request(corosio::tls_stream& stream, std::string_view host)
         ec)
         throw std::system_error(ec);
 
-    // Read the entire response until EOF, one fixed chunk at a time
+    // Read the response until EOF, one fixed chunk at a time. The server
+    // decides how much it sends and how slowly, so cap the size and bound
+    // each read.
+    constexpr std::size_t max_response = 1024 * 1024;
     std::string response;
     for (;;)
     {
         char chunk[4096];
-        auto [ec, n] = co_await capy::read(
-            stream, capy::mutable_buffer(chunk, sizeof(chunk)));
+        auto [ec, n] = co_await corosio::timeout(
+            capy::read(stream, capy::mutable_buffer(chunk, sizeof(chunk))),
+            30s);
         response.append(chunk, n);
+        if (response.size() > max_response)
+            throw std::length_error("response too large");
         if (ec)
         {
             // EOF is expected when the server closes the connection
@@ -67,7 +111,7 @@ do_request(corosio::tls_stream& stream, std::string_view host)
         }
     }
 
-    std::cout << response << std::endl;
+    print_escaped(std::cout, response);
 }
 
 // Parent coroutine that creates and connects the socket
@@ -122,6 +166,11 @@ main(int argc, char* argv[])
 
     // Optional hostname for SNI and Host header (defaults to IP if not provided)
     std::string hostname = (argc == 4) ? argv[3] : argv[1];
+    if (!valid_hostname(hostname))
+    {
+        std::cerr << "Invalid hostname: " << hostname << "\n";
+        return EXIT_FAILURE;
+    }
 
     // Parse IP address
     auto [aec, addr] = corosio::make_ipv4_address(argv[1]);

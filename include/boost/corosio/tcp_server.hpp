@@ -62,6 +62,16 @@ namespace boost::corosio {
     Distinct objects: Safe.
     Shared objects: Unsafe.
 
+    @par Resource Limits
+    Each worker serves one connection at a time, so the number of
+    workers bounds the connections served at once. A peer that
+    connects and then sends nothing holds its worker for as long as
+    the connection lasts. Once every worker holds one, the server
+    accepts nothing more. Bound each connection's reads and writes
+    with @ref timeout so idle peers are dropped. An accept that fails
+    because descriptors, buffers or memory ran out is retried after a
+    short pause rather than at once.
+
     @par Lifecycle
     The server operates in three states:
 
@@ -575,7 +585,14 @@ public:
         */
         virtual void run(launcher launch) = 0;
 
-        /// Return the socket used for connections.
+        /** Return the socket used for connections.
+
+            Each accepted connection is installed into this socket, so
+            it must belong to the server's execution context and must
+            not be moved from. A session that hands the connection to
+            another owner moves it into a new object. It leaves this
+            one to be reassigned, e.g. `sock = tcp_socket(ctx)`.
+        */
         virtual corosio::tcp_socket& socket() = 0;
     };
 
@@ -661,6 +678,11 @@ public:
                 accept loop's, the frame allocator of the server's
                 execution context. By default that is the process-wide
                 recycling resource, so a task created there meets this.
+
+            @par Exception Safety
+            An exception escaping @p task ends the process, since the
+            connection has no awaiter to receive it. Catch inside the task
+            any exception a single connection may raise.
 
             @tparam Executor Executor type satisfying capy::Executor.
 

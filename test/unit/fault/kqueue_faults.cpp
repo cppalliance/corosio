@@ -221,7 +221,7 @@ struct kqueue_faults
             {
                 // EINTR is retried inside accept_policy, then the real
                 // accept succeeds (accept_policy::do_accept).
-                fault_scope f(sys::accept, EINTR);
+                fault_scope f(accept_call, EINTR);
                 auto [ec] = co_await acc.accept(server);
                 BOOST_TEST(f.fired());
                 BOOST_TEST(!ec);
@@ -236,7 +236,7 @@ struct kqueue_faults
             {
                 // The faulted accept never ran, so the queued connection
                 // survives for the retry below.
-                fault_scope f(sys::accept, ECONNABORTED);
+                fault_scope f(accept_call, ECONNABORTED);
                 auto [ec] = co_await acc.accept(server);
                 aec       = ec;
                 BOOST_TEST(f.fired());

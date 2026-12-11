@@ -35,8 +35,8 @@ namespace {
 //   accept_op::addr_buf before completing. accept_op::do_complete parses those
 //   addresses in user space with GetAcceptExSockaddrs (matching Boost.Asio's
 //   complete_iocp_accept) rather than issuing getsockname() and getpeername()
-//   syscalls on every accepted connection, and populates peer_wrapper's
-//   endpoints directly before publishing peer_wrapper to *impl_out.
+//   syscalls on every accepted connection, and sets those endpoints on the
+//   caller's peer implementation (peer_wrapper) directly.
 // - SO_UPDATE_ACCEPT_CONTEXT is still set on the accepted socket so shutdown(),
 //   socket option queries, and native handle inspection work as expected.
 #if BOOST_COROSIO_HAS_IOCP
@@ -194,37 +194,14 @@ tcp_acceptor::local_endpoint() const noexcept
     return get().local_endpoint();
 }
 
-capy::results<tcp_socket>
-tcp_acceptor::take_peer(
-    tcp_acceptor& acc,
-    std::error_code ec,
-    io_object::implementation*& impl) noexcept
+tcp_acceptor::handle
+tcp_acceptor::make_peer(tcp_acceptor& acc)
 {
-    if (ec || !impl)
-        return {ec, tcp_socket()};
-
     auto& ctx = acc.context();
-    return {
-        ec,
-        tcp_socket(handle(
-            ctx,
-            detail::use_backend_service<
-                detail::tcp_service_of, tcp_peer_service>(ctx),
-            std::exchange(impl, nullptr)))};
-}
-
-void
-tcp_acceptor::discard_peer(
-    tcp_acceptor& acc, io_object::implementation* impl) noexcept
-{
-    // Its own handle closes and releases the peer, as the socket the
-    // awaiter would have received does.
-    auto& ctx = acc.context();
-    handle h(
+    return handle(
         ctx,
         detail::use_backend_service<detail::tcp_service_of, tcp_peer_service>(
-            ctx),
-        impl);
+            ctx));
 }
 
 } // namespace boost::corosio

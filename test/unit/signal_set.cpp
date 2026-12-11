@@ -37,7 +37,10 @@
 
 #if BOOST_COROSIO_POSIX
 #include <boost/corosio/native/detail/posix/posix_signal_service.hpp>
+#include <poll.h>
 #include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #elif BOOST_COROSIO_HAS_IOCP
 #include <boost/corosio/native/detail/iocp/win_signals.hpp>
 #endif
@@ -312,6 +315,8 @@ struct signal_set_test
         BOOST_TEST(result_ec == capy::cond::canceled);
     }
 
+    // cancel() affects only waits already pending; one issued before
+    // the wait reaches the set leaves that wait to its signal.
     void testCancelBeforeWait()
     {
         io_context ioc(Backend);
@@ -319,21 +324,26 @@ struct signal_set_test
 
         bool completed = false;
         std::error_code result_ec;
+        int result_sig = 0;
 
         auto wait_task = [](signal_set& s_ref, std::error_code& ec_out,
-                            bool& done_out) -> capy::task<> {
-            [[maybe_unused]] auto [ec, signum] = co_await s_ref.wait();
-            ec_out                             = ec;
-            done_out                           = true;
+                            int& sig_out, bool& done_out) -> capy::task<> {
+            auto [ec, signum] = co_await s_ref.wait();
+            ec_out            = ec;
+            sig_out           = signum;
+            done_out          = true;
         };
-        capy::run_async(ioc.get_executor())(wait_task(s, result_ec, completed));
+        capy::run_async(ioc.get_executor())(
+            wait_task(s, result_ec, result_sig, completed));
 
         // Cancel before io_context::run() — coroutine hasn't reached wait() yet
         s.cancel();
+        std::raise(SIGINT);
 
         ioc.run();
         BOOST_TEST(completed);
-        BOOST_TEST(result_ec == capy::cond::canceled);
+        BOOST_TEST(!result_ec);
+        BOOST_TEST_EQ(result_sig, SIGINT);
     }
 
     void testCancelNoWaiters()
@@ -343,6 +353,31 @@ struct signal_set_test
 
         s.cancel(); // Should be no-op
         BOOST_TEST_PASS();
+    }
+
+    // Cancelling a parked wait completes it and nothing more: the next
+    // wait must receive the next signal.
+    void testCancelParkedWaitDoesNotCancelNext()
+    {
+        io_context ioc(Backend);
+        signal_set s(ioc, SIGINT);
+        std::error_code first;
+        int second = 0;
+        capy::run_async(ioc.get_executor())(
+            [](signal_set& set, std::error_code& first_out,
+               int& second_out) -> capy::task<> {
+                auto [ec, signum] = co_await set.wait();
+                std::ignore       = signum;
+                first_out         = ec;
+                std::raise(SIGINT);
+                auto [ec2, signum2] = co_await set.wait();
+                second_out          = ec2 ? -1 : signum2;
+            }(s, first, second));
+        ioc.poll(); // parks the first wait
+        s.cancel();
+        ioc.run();
+        BOOST_TEST(first == capy::cond::canceled);
+        BOOST_TEST_EQ(second, SIGINT);
     }
 
     void testCancelMultipleTimes()
@@ -478,29 +513,6 @@ struct signal_set_test
 
         BOOST_TEST(second_done);
         BOOST_TEST(!second_ec);
-    }
-
-    // A cancel() with no wait pending makes the next wait complete at
-    // once inside the backend. Those completions must not nest.
-    void testRepeatedCancelledWaitsDoNotNest()
-    {
-        io_context ioc(Backend);
-        signal_set s(ioc, SIGINT);
-        constexpr int n = 100000;
-        int canceled    = 0;
-        capy::run_async(ioc.get_executor())(
-            [](signal_set& s, int& canceled) -> capy::task<> {
-                for (int i = 0; i < n; ++i)
-                {
-                    s.cancel();
-                    auto [ec, signum] = co_await s.wait();
-                    std::ignore       = signum;
-                    if (ec == capy::cond::canceled)
-                        ++canceled;
-                }
-            }(s, canceled));
-        ioc.run();
-        BOOST_TEST_EQ(canceled, n);
     }
 
     // With two threads running the context, a signal raised while one
@@ -1388,6 +1400,40 @@ struct signal_set_test
     }
 
 #if BOOST_COROSIO_POSIX
+    // A signal sent to a forked child must not land in the pipe the
+    // parent drains: the parent would report a signal it never got.
+    // The child's pipe keeps the inherited descriptor numbers.
+    void testForkedChildSignalStaysInChild()
+    {
+        io_context ioc(Backend);
+        signal_set s(ioc, SIGUSR1);
+        auto* state           = detail::posix_signal_detail::get_signal_state();
+        int const parent_read = state->read_fd;
+        // The pipe is process-wide; an earlier test may have left
+        // records in it.
+        for (int sig; ::read(parent_read, &sig, sizeof(sig)) > 0;)
+        {
+        }
+
+        pid_t const pid = ::fork();
+        if (pid == 0)
+        {
+            ::raise(SIGUSR1);
+            int sig = 0;
+            bool const ok = state->read_fd == parent_read &&
+                ::read(parent_read, &sig, sizeof(sig)) == sizeof(sig) &&
+                sig == SIGUSR1;
+            ::_exit(ok ? 0 : 1);
+        }
+        BOOST_TEST(pid > 0);
+        int status = 0;
+        BOOST_TEST(::waitpid(pid, &status, 0) == pid);
+        BOOST_TEST(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+        pollfd pfd{parent_read, POLLIN, 0};
+        BOOST_TEST_EQ(::poll(&pfd, 1, 0), 0);
+    }
+
     // Signal flags tests (POSIX only)
     // Windows returns operation_not_supported for
     // flags other than none/dont_care
@@ -1781,9 +1827,9 @@ struct signal_set_test
         BOOST_TEST(ioc.stopped());
     }
 
-    // start_wait() must post immediate cancellations outside mutex_ so an
-    // inline executor resuming into signal_set methods does not deadlock.
-    void testCancelledStartWaitPostsOutsideMutex()
+    // cancel() must post the cancelled wait outside mutex_ so an inline
+    // executor resuming into signal_set methods does not deadlock.
+    void testCancelledWaitPostsOutsideMutex()
     {
         struct inline_executor
         {
@@ -1819,7 +1865,6 @@ struct signal_set_test
         std::thread worker([done, ok] {
             auto ioc = std::make_shared<io_context>(Backend);
             auto s   = std::make_shared<signal_set>(*ioc, SIGINT);
-            s->cancel();
 
             bool reentered = false;
             inline_executor ex{ioc.get()};
@@ -1834,6 +1879,8 @@ struct signal_set_test
                         flag = true;
                     }
                 }(*s, reentered));
+            // The wait parked; cancelling it resumes the task inline.
+            s->cancel();
 
             ok->store(reentered, std::memory_order_release);
             done->store(true, std::memory_order_release);
@@ -1922,28 +1969,7 @@ struct signal_set_test
             BOOST_TEST(done);
         }
 
-        // 3. Pre-cancelled start_wait()
-        {
-            io_context ioc(Backend);
-            probe_signal_set s(ioc, SIGINT);
-            std::stop_source src;
-            bool done = false;
-
-            s.cancel();
-            capy::run_async(ioc.get_executor(), src.get_token())(
-                [](probe_signal_set& set, bool& flag) -> capy::task<> {
-                    auto [ec, sig] = co_await set.wait();
-                    std::ignore    = sig;
-                    BOOST_TEST(ec == capy::cond::canceled);
-                    BOOST_TEST(!set.stop_armed());
-                    flag = true;
-                }(s, done));
-            ioc.run();
-            BOOST_TEST(done);
-            BOOST_TEST(!s.stop_armed());
-        }
-
-        // 4. Queued signal immediate completion
+        // 3. Queued signal immediate completion
         {
             io_context ioc(Backend);
             probe_signal_set s(ioc, SIGINT);
@@ -1967,7 +1993,7 @@ struct signal_set_test
             BOOST_TEST(!s.stop_armed());
         }
 
-        // 5. Service shutdown() while parked
+        // 4. Service shutdown() while parked
         {
             io_context ioc(Backend);
             probe_signal_set s(ioc, SIGINT);
@@ -1991,9 +2017,11 @@ struct signal_set_test
 
     void run()
     {
+#if BOOST_COROSIO_POSIX
+        testForkedChildSignalStaysInChild();
+#endif
         // Construction and move semantics
         testDeliveryWithTwoRunThreads();
-        testRepeatedCancelledWaitsDoNotNest();
         testConstruction();
         testDestroyWithQueuedSignalCompletion();
         testConstructWithOneSignal();
@@ -2025,6 +2053,7 @@ struct signal_set_test
         testCancelBeforeWait();
         testCancelNoWaiters();
         testCancelMultipleTimes();
+        testCancelParkedWaitDoesNotCancelNext();
         testWaitWithPreStoppedToken();
         testMidWaitStopCancellation();
         testStopAfterSignalDelivered();
@@ -2094,7 +2123,7 @@ struct signal_set_test
         testShutdownKeepsOtherContextRegistered();
         testShutdownReleasesWork();
         testSignalOpDestroyReleasesWork();
-        testCancelledStartWaitPostsOutsideMutex();
+        testCancelledWaitPostsOutsideMutex();
         testStopCallbackDisarmedAfterCompletion();
     }
 };

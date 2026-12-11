@@ -18,18 +18,23 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/signal_set.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
+#include <boost/corosio/tcp_server.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/capy/ex/thread_pool.hpp>
 #include <boost/capy/task.hpp>
 
 #include <cerrno>
 #include <chrono>
+#include <atomic>
 #include <csignal>
 #include <stop_token>
 #include <system_error>
 #include <thread>
+#include <memory>
 #include <tuple>
+#include <vector>
 
 #include <netinet/in.h>
 #include <poll.h>
@@ -423,6 +428,85 @@ struct epoll_faults
         BOOST_TEST(server.is_open());
     }
 
+    /* A server whose executor belongs to another context pauses on
+       its own io_context when accept runs out of descriptors; taking
+       the timer from the executor's context would terminate.
+    */
+    void testServerBackoffOnForeignExecutor()
+    {
+        // Outlives ioc: sessions left queued at shutdown were allocated
+        // through the pool's frame allocator.
+        capy::thread_pool pool(1);
+        io_context ioc(epoll);
+        std::atomic<int> served{0};
+
+        class closing_worker : public tcp_server::worker_base
+        {
+            io_context& ctx_;
+            tcp_socket sock_;
+            std::atomic<int>& served_;
+
+        public:
+            closing_worker(io_context& ctx, std::atomic<int>& served)
+                : ctx_(ctx)
+                , sock_(ctx)
+                , served_(served)
+            {
+            }
+
+            tcp_socket& socket() override
+            {
+                return sock_;
+            }
+
+            void run(tcp_server::launcher launch) override
+            {
+                served_.fetch_add(1);
+                launch(ctx_.get_executor(), [](tcp_socket* s) -> capy::task<> {
+                    s->close();
+                    co_return;
+                }(&sock_));
+            }
+        };
+
+        class server : public tcp_server
+        {
+        public:
+            server(
+                io_context& ctx, capy::thread_pool& p, std::atomic<int>& served)
+                : tcp_server(ctx, p.get_executor())
+            {
+                std::vector<std::unique_ptr<worker_base>> v;
+                v.push_back(std::make_unique<closing_worker>(ctx, served));
+                set_workers(std::move(v));
+            }
+        };
+
+        server srv(ioc, pool, served);
+        BOOST_TEST(!srv.bind(loopback()));
+        auto const port = srv.local_endpoint().port();
+        fault_scope f(sys::accept4, EMFILE, 1, any_thread);
+        srv.start();
+
+        auto driver = [&]() -> capy::task<> {
+            tcp_socket c(ioc);
+            auto [cec] =
+                co_await c.connect(endpoint(ipv4_address::loopback(), port));
+            BOOST_TEST(!cec);
+            // Bounds a hang, not a timing assertion.
+            for (int i = 0; i < 300 && served.load() == 0; ++i)
+                std::ignore =
+                    co_await corosio::delay(std::chrono::milliseconds(10));
+            srv.stop();
+        };
+        capy::run_async(ioc.get_executor())(driver());
+        ioc.run();
+        srv.join();
+        pool.join();
+        BOOST_TEST(f.fired());
+        BOOST_TEST_EQ(served.load(), 1);
+    }
+
     void testPostedAcceptRegisterFails()
     {
         io_context ioc(epoll);
@@ -488,6 +572,7 @@ struct epoll_faults
         testInterruptWriteFails();
         testAcceptorAssignRegisterFails();
         testPostedAcceptFails();
+        testServerBackoffOnForeignExecutor();
         testPostedAcceptRegisterFails();
         testOnLoopTimerSkipsEventfdWrite();
     }

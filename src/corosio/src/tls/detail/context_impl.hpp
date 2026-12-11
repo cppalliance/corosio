@@ -13,6 +13,7 @@
 
 #include <boost/corosio/tls_context.hpp>
 
+#include <cstddef>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -36,6 +37,25 @@ public:
 
     virtual ~native_context_base() = default;
 };
+
+/// Overwrite secret bytes.
+inline void
+secure_erase(void* data, std::size_t n) noexcept
+{
+    // Volatile stores, so writes to memory about to be freed are not
+    // optimized away.
+    auto* p = static_cast<volatile unsigned char*>(data);
+    for (std::size_t i = 0; i < n; ++i)
+        p[i] = 0;
+}
+
+/// Overwrite a secret string's bytes, then empty it.
+inline void
+secure_erase(std::string& s) noexcept
+{
+    secure_erase(s.data(), s.size());
+    s.clear();
+}
 
 struct tls_context_data
 {
@@ -123,6 +143,9 @@ struct tls_context_data
             delete native_contexts_;
             native_contexts_ = next;
         }
+        secure_erase(private_key);
+        secure_erase(pkcs12_data);
+        secure_erase(pkcs12_password);
     }
 };
 
@@ -145,12 +168,21 @@ namespace detail {
 
     @param ctx The TLS context.
 
+    @pre `!is_empty_tls_context(ctx)`.
+
     @return Reference to the context implementation.
 */
 inline tls_context_data const&
 get_tls_context_data(tls_context const& ctx) noexcept
 {
     return *ctx.impl_;
+}
+
+/// Return true for a moved-from context, which holds no configuration.
+inline bool
+is_empty_tls_context(tls_context const& ctx) noexcept
+{
+    return !ctx.impl_;
 }
 
 } // namespace detail

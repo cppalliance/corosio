@@ -18,6 +18,8 @@
 
 #if BOOST_COROSIO_POSIX
 #include <boost/corosio/local_datagram_socket.hpp>
+
+#include <fcntl.h>
 #endif
 
 #if BOOST_COROSIO_HAS_IOCP
@@ -99,6 +101,21 @@ struct local_connect_pair_test
     }
 
 #if BOOST_COROSIO_POSIX
+    // A pair leaked into an exec'd child would keep the connection open.
+    void testPairIsCloseOnExec()
+    {
+        io_context ioc(Backend);
+        local_stream_socket a(ioc), b(ioc);
+        BOOST_TEST(!connect_pair(a, b));
+        BOOST_TEST(::fcntl(a.native_handle(), F_GETFD) & FD_CLOEXEC);
+        BOOST_TEST(::fcntl(b.native_handle(), F_GETFD) & FD_CLOEXEC);
+
+        local_datagram_socket c(ioc), d(ioc);
+        BOOST_TEST(!connect_pair(c, d));
+        BOOST_TEST(::fcntl(c.native_handle(), F_GETFD) & FD_CLOEXEC);
+        BOOST_TEST(::fcntl(d.native_handle(), F_GETFD) & FD_CLOEXEC);
+    }
+
     void testDatagramPairRejectsOpenSocket()
     {
         io_context ioc(Backend);
@@ -217,6 +234,7 @@ struct local_connect_pair_test
         testLongTempPathReturnsFilenameTooLong();
 #endif
 #if BOOST_COROSIO_POSIX
+        testPairIsCloseOnExec();
         testDatagramPairRejectsOpenSocket();
         testDatagramPairExchangesData();
 #endif

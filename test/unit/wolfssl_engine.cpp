@@ -172,6 +172,42 @@ struct wolfssl_engine_test
         BOOST_TEST(server.received_shutdown());
     }
 
+    // Application data that arrives while shutdown waits for the
+    // peer's close_notify is discarded by the shutdown; a later read
+    // must report that, not a clean end of stream with a hole in it.
+    void testShutdownDroppedDataFailsLaterRead()
+    {
+        auto client_ctx = test::make_client_context();
+        auto server_ctx = test::make_server_context();
+        wssl_engine client;
+        wssl_engine server;
+        BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+        BOOST_TEST(test::run_engine_handshake(client, server));
+
+        auto r = server.perform(engine_op::shutdown, nullptr, 0);
+        BOOST_TEST(r.want == engine_want::output_then_retry);
+        std::vector<unsigned char> wire(server.pending_output());
+        std::ignore = server.get_output(wire.data(), wire.size());
+
+        // The peer had data in flight, then closed.
+        std::string data(64, 'x');
+        r = client.perform(engine_op::write, data.data(), data.size());
+        BOOST_TEST(!r.ec);
+        BOOST_TEST_EQ(r.bytes, data.size());
+        r = client.perform(engine_op::shutdown, nullptr, 0);
+        BOOST_TEST(!r.ec);
+        BOOST_TEST(test::shuttle_bytes(client, server) > 0);
+
+        r = server.perform(engine_op::shutdown, nullptr, 0);
+        BOOST_TEST(!!r.ec);
+
+        char buf[128];
+        r = server.perform(engine_op::read, buf, sizeof(buf));
+        BOOST_TEST(!!r.ec);
+        BOOST_TEST(r.ec != capy::error::eof);
+        BOOST_TEST_EQ(r.bytes, 0u);
+    }
+
     void testShutdownZeroReturnWithPendingOutput()
     {
         // A close_notify consumed by a parked reader surfaces the
@@ -814,6 +850,7 @@ struct wolfssl_engine_test
         testConcurrentContextInit();
         testHandshake();
         testAppDataBothDirections();
+        testShutdownDroppedDataFailsLaterRead();
         testCloseNotifySequence();
         testShutdownZeroReturnWithPendingOutput();
         testShutdownBeforeInit();

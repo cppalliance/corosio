@@ -48,9 +48,14 @@
 #include <boost/capy/task.hpp>
 #include <boost/capy/io/write.hpp>
 #include <boost/capy/ex/run_async.hpp>
+#include <boost/corosio/delay.hpp>
+#include <boost/corosio/timeout.hpp>
+
+#include <chrono>
 
 namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
+using namespace std::chrono_literals;
 // end::assume[]
 
 #include <boost/corosio/io/io_stream.hpp>
@@ -59,6 +64,7 @@ namespace capy    = boost::capy;
 #include <array>
 #include <cstdint>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -358,14 +364,20 @@ https_get(
         ec)
         throw std::system_error(ec);
 
-    // Read the response until EOF, one chunk at a time
+    // Read the response until EOF, one chunk at a time. The server
+    // decides how much it sends and how slowly, so cap the size and
+    // bound each read.
+    constexpr std::size_t max_response = 1024 * 1024;
     std::string response;
     for (;;)
     {
         char chunk[4096];
-        auto [ec, n] = co_await capy::read(
-            secure, capy::mutable_buffer(chunk, sizeof(chunk)));
+        auto [ec, n] = co_await corosio::timeout(
+            capy::read(secure, capy::mutable_buffer(chunk, sizeof(chunk))),
+            30s);
         response.append(chunk, n);
+        if (response.size() > max_response)
+            throw std::length_error("response too large");
         if (ec)
         {
             // EOF expected when server closes
@@ -375,6 +387,8 @@ https_get(
         }
     }
 
+    // Printed as received. In real code, escape control characters in a
+    // server's bytes before showing them on a terminal.
     std::cout << response << "\n";
 
     // Graceful shutdown
@@ -402,8 +416,15 @@ tls_server(corosio::io_context& ioc, std::uint16_t port)
     {
         corosio::tcp_socket peer(ioc);
         auto [ec] = co_await acc.accept(peer);
-        if (ec)
+        if (ec == capy::cond::canceled)
             break;
+        if (ec)
+        {
+            // Out of descriptors, say: back off and try again rather
+            // than stop serving (see the acceptor guide).
+            std::ignore = co_await corosio::delay(100ms);
+            continue;
+        }
 
         // Spawn handler
         capy::run_async(ioc.get_executor())(
@@ -417,17 +438,20 @@ handle_tls_client(corosio::tcp_socket sock, corosio::tls_context ctx)
     // Owning form: the handler owns the socket, so move it in
     corosio::wolfssl_stream secure(std::move(sock), ctx);
 
-    auto [ec] = co_await secure.handshake(corosio::tls_role::server);
+    // Bound the handshake, each read and the shutdown: a client that
+    // goes quiet would otherwise hold its socket forever.
+    auto [ec] = co_await corosio::timeout(
+        secure.handshake(corosio::tls_role::server), 10s);
     if (ec)
         co_return;
 
     // Handle encrypted connection...
     char buf[1024];
-    auto [read_ec, n] =
-        co_await secure.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+    auto [read_ec, n] = co_await corosio::timeout(
+        secure.read_some(capy::mutable_buffer(buf, sizeof(buf))), 30s);
 
     // Graceful shutdown
-    std::ignore = co_await secure.shutdown();
+    std::ignore = co_await corosio::timeout(secure.shutdown(), 10s);
 }
 // end::tls_server[]
 #endif
@@ -588,7 +612,10 @@ struct tls_test
                 if (!preverified)
                     return false; // reject if the chain didn't verify
 
-                auto der = ctx.certificate(); // DER of the current certificate
+                if (ctx.depth() != 0)
+                    return true; // the pin covers only the peer's own cert
+
+                auto der = ctx.certificate();
                 return der.size() == expected_pin.size() &&
                     std::equal(der.begin(), der.end(), expected_pin.begin());
             });

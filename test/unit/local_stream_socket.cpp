@@ -45,6 +45,7 @@
 #include <chrono>
 #include <compare>
 #include <cstring>
+#include <fstream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -373,6 +374,29 @@ struct local_stream_socket_test
                 bind_option::unlink_existing);
             BOOST_TEST_EQ(!ec, true);
         }
+    }
+
+    void testUnlinkKeepsRegularFile()
+    {
+        io_context ioc(Backend);
+        test::temp_socket_dir tmp;
+        auto path = tmp.path();
+        {
+            std::ofstream f{std::string(path)};
+            f << "data";
+        }
+
+        local_stream_acceptor acc(ioc);
+        BOOST_TEST(!acc.open());
+        auto ec = acc.bind(
+            test::must(make_local_endpoint(path)),
+            bind_option::unlink_existing);
+        BOOST_TEST(ec == std::errc::address_in_use);
+
+        std::ifstream f{std::string(path)};
+        std::string contents;
+        f >> contents;
+        BOOST_TEST_EQ(contents, "data");
     }
 
     void testUnlinkNonexistent()
@@ -709,7 +733,39 @@ struct local_stream_socket_test
         // fd still valid: fcntl succeeds
         BOOST_TEST(::fcntl(fds[0], F_GETFD) >= 0);
         BOOST_TEST(!sock.is_open());
+        BOOST_TEST((::fcntl(fds[0], F_GETFL) & O_NONBLOCK) == 0);
         ::close(fds[0]);
+        ::close(fds[1]);
+    }
+
+    // A blocking fd would stall the loop in the first speculative read.
+    void testAssignBlockingFd()
+    {
+        io_context ioc(Backend);
+        int fds[2];
+        BOOST_TEST(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        local_stream_socket sock(ioc);
+        BOOST_TEST(!sock.assign((native_handle_type)fds[0]));
+        BOOST_TEST((::fcntl(fds[0], F_GETFL) & O_NONBLOCK) != 0);
+
+        // With no data the read parks rather than blocking the thread,
+        // and the byte written afterwards completes it.
+        std::error_code rec;
+        std::size_t rn = 0;
+        auto reader    = [&]() -> capy::task<> {
+            char c;
+            auto [ec, n] = co_await sock.read_some(capy::mutable_buffer(&c, 1));
+            rec          = ec;
+            rn           = n;
+        };
+        capy::run_async(ioc.get_executor())(reader());
+        std::ignore = ioc.poll();
+        BOOST_TEST_EQ(rn, 0u);
+        BOOST_TEST_EQ(::write(fds[1], "x", 1), 1);
+        ioc.restart();
+        ioc.run();
+        BOOST_TEST(!rec);
+        BOOST_TEST_EQ(rn, 1u);
         ::close(fds[1]);
     }
 #endif
@@ -1816,6 +1872,63 @@ struct local_stream_socket_test
         BOOST_TEST_EQ(ep.empty(), false);
     }
 
+#ifdef __linux__
+    // An unbound endpoint must autobind, not claim one shared name.
+    void testEmptyEndpointAutobinds()
+    {
+        io_context ioc(Backend);
+        local_stream_acceptor a(ioc);
+        local_stream_acceptor b(ioc);
+        BOOST_TEST(!a.open());
+        BOOST_TEST(!b.open());
+        BOOST_TEST(!a.bind(local_endpoint{}));
+        BOOST_TEST(!b.bind(local_endpoint{}));
+        BOOST_TEST(a.local_endpoint().is_abstract());
+        BOOST_TEST(b.local_endpoint().is_abstract());
+        BOOST_TEST(a.local_endpoint() != b.local_endpoint());
+    }
+
+    // The longest abstract name an endpoint can hold must round-trip.
+    void testLongAbstractPeerName()
+    {
+        io_context ioc(Backend);
+        test::temp_socket_dir tmp;
+        local_stream_acceptor acc(
+            ioc, test::must(make_local_endpoint(tmp.path())));
+
+        int c = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        BOOST_TEST(c >= 0);
+        sockaddr_un self{};
+        self.sun_family            = AF_UNIX;
+        std::size_t const name_len = local_endpoint::max_path_length;
+        std::memset(self.sun_path + 1, 'a', name_len - 1);
+        BOOST_TEST(
+            ::bind(
+                c, reinterpret_cast<sockaddr*>(&self),
+                static_cast<socklen_t>(
+                    offsetof(sockaddr_un, sun_path) + name_len)) == 0);
+        sockaddr_un dst{};
+        dst.sun_family = AF_UNIX;
+        std::memcpy(dst.sun_path, tmp.path().data(), tmp.path().size());
+        BOOST_TEST(
+            ::connect(c, reinterpret_cast<sockaddr*>(&dst), sizeof(dst)) == 0);
+
+        local_endpoint peer_ep;
+        capy::run_async(ioc.get_executor())(
+            [](local_stream_acceptor& a, local_endpoint& out) -> capy::task<> {
+                local_stream_socket peer(a.context());
+                auto [ec] = co_await a.accept(peer);
+                if (!ec)
+                    out = peer.remote_endpoint();
+            }(acc, peer_ep));
+        ioc.run();
+        ::close(c);
+
+        BOOST_TEST(peer_ep.is_abstract());
+        BOOST_TEST_EQ(peer_ep.path().size(), name_len);
+    }
+#endif
+
 #ifdef _WIN32
     // Windows AF_UNIX has no abstract namespace; bind must refuse the
     // endpoint instead of silently binding something else.
@@ -1967,6 +2080,7 @@ struct local_stream_socket_test
         testAssignOverOpenRejectedKeepsSocket();
         testAssignBadFdThrows();
         testAssignRejectedFdStaysOpen();
+        testAssignBlockingFd();
 #endif
 #if BOOST_COROSIO_HAS_EPOLL
         testAssignDuplicateFdErrors();
@@ -2011,10 +2125,15 @@ struct local_stream_socket_test
         testEndpointTooLong();
         testEndpointMaxPathLength();
         testAbstractEndpoint();
+#ifdef __linux__
+        testEmptyEndpointAutobinds();
+        testLongAbstractPeerName();
+#endif
 #ifdef _WIN32
         testAbstractBindRejected();
 #endif
         testUnlinkExisting();
+        testUnlinkKeepsRegularFile();
         testUnlinkNonexistent();
         testEndpointOrdering();
         testEndpointStreamOutput();

@@ -1180,6 +1180,39 @@ struct stream_file_test
         BOOST_TEST(flags >= 0);
         BOOST_TEST((flags & FD_CLOEXEC) != 0);
     }
+
+    // Positional I/O must not overwrite what precedes the adopted
+    // descriptor's position, and the descriptor must come back
+    // positioned after what the stream wrote.
+    void testAssignReleaseKeepPosition()
+    {
+        temp_file tmp("sf_assign_pos_");
+        int fd = ::open(
+            tmp.path.c_str(), O_CREAT | O_TRUNC | O_RDWR | O_CLOEXEC, 0600);
+        BOOST_TEST(fd >= 0);
+        BOOST_TEST_EQ(::write(fd, "HEADER", 6), 6);
+
+        io_context ioc(Backend);
+        stream_file f(ioc);
+        BOOST_TEST(!f.assign(fd));
+        capy::run_async(ioc.get_executor())(
+            [](stream_file& sf) -> capy::task<> {
+                auto [ec, n] =
+                    co_await sf.write_some(capy::const_buffer("BODY", 4));
+                BOOST_TEST(!ec);
+                BOOST_TEST_EQ(n, 4u);
+            }(f));
+        ioc.run();
+        auto [rec, rfd] = f.release();
+        BOOST_TEST(!rec);
+        BOOST_TEST_EQ(::write(rfd, "!", 1), 1);
+        ::close(rfd);
+
+        std::ifstream in(tmp.path);
+        std::string contents;
+        std::getline(in, contents);
+        BOOST_TEST_EQ(contents, "HEADERBODY!");
+    }
 #endif
 
     // Destroy the io_context with a file the service still owns. The
@@ -1563,6 +1596,7 @@ struct stream_file_test
         testSeekOverflowAndInvalidOrigin();
 #if BOOST_COROSIO_POSIX
         testOpenSetsCloexec();
+        testAssignReleaseKeepPosition();
 #endif
         testCancelWithStoppedToken();
         testStopRaceReportsTransfer();

@@ -20,9 +20,17 @@
 #include "temp_path.hpp"
 
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <system_error>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace boost::corosio {
 
@@ -51,6 +59,25 @@ struct tls_context_test
         BOOST_TEST_EQ(data.verify_depth, 100);
         BOOST_TEST(!data.use_default_verify_paths);
         BOOST_TEST(data.revocation == tls_revocation_policy::disabled);
+    }
+
+    // A moved-from context is empty; configuring it starts over from
+    // the defaults rather than dereferencing nothing.
+    void testReconfigureMovedFrom()
+    {
+        tls_context a;
+        BOOST_TEST(!a.set_verify_mode(tls_verify_mode::peer));
+        tls_context b(std::move(a));
+        BOOST_TEST(detail::is_empty_tls_context(a));
+
+        BOOST_TEST(!a.set_verify_depth(3));
+        BOOST_TEST(!detail::is_empty_tls_context(a));
+        auto const& data = detail::get_tls_context_data(a);
+        BOOST_TEST_EQ(data.verify_depth, 3);
+        BOOST_TEST(data.verification_mode == tls_verify_mode::none);
+        BOOST_TEST(
+            detail::get_tls_context_data(b).verification_mode ==
+            tls_verify_mode::peer);
     }
 
     void testCopyAndMove()
@@ -456,6 +483,48 @@ struct tls_context_test
         BOOST_TEST_EQ(data.crls.size(), 2u);
     }
 
+    // The TLS libraries take lengths as int, so a larger input would be
+    // parsed only in part. Address space is reserved, never touched: the
+    // setters reject the size before reading.
+    void testOversizeInputRejected()
+    {
+        std::size_t const n = std::size_t(INT_MAX) + 1;
+#ifdef _WIN32
+        void* p = ::VirtualAlloc(nullptr, n, MEM_RESERVE, PAGE_NOACCESS);
+        if (!p)
+            return;
+#else
+        int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+#endif
+        void* p = ::mmap(nullptr, n, PROT_NONE, flags, -1, 0);
+        if (p == MAP_FAILED)
+            return;
+#endif
+        std::string_view const big(static_cast<char const*>(p), n);
+        auto const too_large = std::errc::value_too_large;
+
+        tls_context ctx;
+        BOOST_TEST(ctx.use_certificate(big, tls_file_format::pem) == too_large);
+        BOOST_TEST(ctx.use_certificate_chain(big) == too_large);
+        BOOST_TEST(ctx.use_private_key(big, tls_file_format::pem) == too_large);
+        BOOST_TEST(ctx.use_pkcs12(big, "") == too_large);
+        BOOST_TEST(ctx.add_certificate_authority(big) == too_large);
+        BOOST_TEST(ctx.add_crl(big) == too_large);
+
+        auto const& data = detail::get_tls_context_data(ctx);
+        BOOST_TEST(data.entity_certificate.empty());
+        BOOST_TEST(data.ca_certificates.empty());
+        BOOST_TEST(data.crls.empty());
+
+#ifdef _WIN32
+        ::VirtualFree(p, 0, MEM_RELEASE);
+#else
+        ::munmap(p, n);
+#endif
+    }
+
     void testAddCrlFile()
     {
         // Success
@@ -501,6 +570,7 @@ struct tls_context_test
     {
         testDefaultConstruction();
         testCopyAndMove();
+        testReconfigureMovedFrom();
 
         testUseCertificateInMemory();
         testUseCertificateChainInMemory();
@@ -526,6 +596,7 @@ struct tls_context_test
         testAddCrl();
         testAddCrlFile();
         testRevocationPolicy();
+        testOversizeInputRejected();
     }
 };
 

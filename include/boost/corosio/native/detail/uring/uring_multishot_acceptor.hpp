@@ -62,12 +62,7 @@ fd_is_listening(int fd) noexcept
     return accepting != 0;
 }
 
-template<
-    class Derived,
-    class ImplBase,
-    class Endpoint,
-    class PeerService,
-    class AcceptorService>
+template<class Derived, class ImplBase, class Endpoint, class AcceptorService>
 class uring_multishot_acceptor_base
     : public ImplBase
     , public intrusive_list<Derived>::node
@@ -138,7 +133,6 @@ protected:
     int fd_             = -1;
     mutable int family_ = AF_UNSPEC;
     uring_scheduler* sched_;
-    PeerService* peer_service_;
     /// Owning acceptor service; exposes the recycling pool to
     /// retire(). Not used for anything else — the service already
     /// drives shutdown/destroy from its own side.
@@ -186,11 +180,8 @@ private:
     // (clang-tidy bugprone-crtp-constructor-accessibility).
     friend Derived;
     uring_multishot_acceptor_base(
-        AcceptorService& acceptor_svc,
-        uring_scheduler& sched,
-        PeerService& peer_svc) noexcept
+        AcceptorService& acceptor_svc, uring_scheduler& sched) noexcept
         : sched_(&sched)
-        , peer_service_(&peer_svc)
         , acceptor_svc_(&acceptor_svc)
         , mutex_(!sched.scheduler_locking_disabled())
     {
@@ -216,15 +207,14 @@ protected:
             // NOLINTNEXTLINE(bugprone-unhandled-exception-at-new) — noexcept initiation path: OOM => std::terminate is the intended behavior
             n = new accept_node();
         }
-        n->owner             = static_cast<Derived*>(this);
-        n->queued            = false;
-        n->peek              = false;
-        n->err          = 0;
-        n->accepted_fd  = -1;
-        n->ec_out       = nullptr;
-        n->impl_out     = nullptr;
-        n->peer_service = nullptr;
-        n->adopt_fn     = nullptr;
+        n->owner       = static_cast<Derived*>(this);
+        n->queued      = false;
+        n->peek        = false;
+        n->err         = 0;
+        n->accepted_fd = -1;
+        n->ec_out      = nullptr;
+        n->peer        = nullptr;
+        n->adopt_fn    = nullptr;
         n->cancelled.store(false, std::memory_order_relaxed);
         n->object_ref_ = detail::object_ref(this);
         return n;
@@ -284,9 +274,8 @@ protected:
         auto* r = pop_ready_locked();
         if (!r)
             return false;
-        w->peer_service = peer_service_;
-        w->adopt_fn     = &Derived::adopt_thunk;
-        w->accepted_fd  = r->fd;
+        w->adopt_fn    = &Derived::adopt_thunk;
+        w->accepted_fd = r->fd;
         free_ready_.push_front(r);
         return true;
     }
@@ -793,7 +782,7 @@ public:
         capy::executor_ref ex,
         std::stop_token const& token,
         std::error_code* ec,
-        io_object::implementation** impl_out)
+        io_object::implementation* peer)
     {
         bool const stop_now = token.stop_possible() && token.stop_requested();
         if (stop_now)
@@ -856,9 +845,8 @@ public:
                 }
                 else
                 {
-                    if (impl_out)
-                        *impl_out =
-                            Derived::adopt_thunk(peer_service_, ready_fd);
+                    if (peer)
+                        Derived::adopt_thunk(peer, ready_fd);
                     else
                         ::close(ready_fd);
                     if (ec)
@@ -867,30 +855,29 @@ public:
                 return dispatch_coro(ex, std::move(cont));
             }
 
-            auto* w     = acquire_node();
-            w->cont     = std::move(cont);
-            w->ex       = ex;
-            w->ec_out   = ec;
-            w->impl_out = impl_out;
+            auto* w   = acquire_node();
+            w->cont   = std::move(cont);
+            w->ex     = ex;
+            w->ec_out = ec;
+            w->peer   = peer;
             if (accept_err != 0)
             {
                 w->err = accept_err;
             }
             else
             {
-                w->peer_service = peer_service_;
-                w->adopt_fn     = &Derived::adopt_thunk;
-                w->accepted_fd  = ready_fd;
+                w->adopt_fn    = &Derived::adopt_thunk;
+                w->accepted_fd = ready_fd;
             }
             sched_->post(w);
             return std::noop_coroutine();
         }
 
-        auto* w     = acquire_node();
-        w->cont     = std::move(cont);
-        w->ex       = ex;
-        w->ec_out   = ec;
-        w->impl_out = impl_out;
+        auto* w   = acquire_node();
+        w->cont   = std::move(cont);
+        w->ex     = ex;
+        w->ec_out = ec;
+        w->peer   = peer;
 
         // Arm the stop callback before the node is visible in
         // `waiters_` and outside `mutex_`: an already-stopped token
@@ -1157,8 +1144,7 @@ protected:
         if (matched)
         {
             matched->stop_cb.reset();
-            matched->peer_service = peer_service_;
-            matched->adopt_fn     = &Derived::adopt_thunk;
+            matched->adopt_fn = &Derived::adopt_thunk;
             if (err)
             {
                 matched->err = err;

@@ -64,6 +64,9 @@ Key points:
 * EOF (`capy::error::eof`) is the expected way the loop ends: the server
   closes the connection after the response, so it is not treated as a
   failure
+* The server controls the response, so the loop caps its size and gives
+  each read 30 seconds. `print_escaped` turns control characters into
+  `\xNN` before they reach the terminal
 
 == The Connection Coroutine
 
@@ -87,7 +90,7 @@ include::example$client/http_client.cpp[tag=main]
 == Reading Until EOF
 
 Reading a fixed-size chunk at a time and appending to a `std::string`
-accumulates the whole response, however large it is:
+accumulates the whole response, up to the cap:
 
 [source,cpp]
 ----

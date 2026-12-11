@@ -137,11 +137,7 @@ local_stream_accept_op::do_complete(
             op->accepted_socket = INVALID_SOCKET;
         }
 
-        if (op->peer_wrapper)
-        {
-            op->acceptor.socket_service().destroy(op->peer_wrapper);
-            op->peer_wrapper = nullptr;
-        }
+        op->peer_wrapper = nullptr;
 
         op->destroy_awaiting();
         return;
@@ -190,10 +186,6 @@ local_stream_accept_op::do_complete(
         op->peer_wrapper->set_endpoints(local_ep, remote_ep);
         op->accepted_socket = INVALID_SOCKET;
 
-        if (op->impl_out)
-            *op->impl_out = op->peer_wrapper;
-        // Handed off to the caller: don't let a failed early return on
-        // the next accept() see this (now user-owned) pointer again.
         op->peer_wrapper = nullptr;
     }
     else
@@ -204,14 +196,7 @@ local_stream_accept_op::do_complete(
             op->accepted_socket = INVALID_SOCKET;
         }
 
-        if (op->peer_wrapper)
-        {
-            op->acceptor.socket_service().destroy(op->peer_wrapper);
-            op->peer_wrapper = nullptr;
-        }
-
-        if (op->impl_out)
-            *op->impl_out = nullptr;
+        op->peer_wrapper = nullptr;
     }
 
     auto saved_ex                      = op->ex;
@@ -379,29 +364,23 @@ win_local_stream_acceptor::accept(
     capy::executor_ref d,
     std::stop_token token,
     std::error_code* ec,
-    io_object::implementation** impl_out)
+    io_object::implementation* peer)
 {
-    // Before anything is armed, so a throw leaves no reference, stop
-    // callback or work count behind.
-    auto& peer_wrapper =
-        static_cast<win_local_stream_socket&>(*svc_.construct());
+    auto& peer_wrapper = static_cast<win_local_stream_socket&>(*peer);
 
     acc_.object_ref_ = detail::object_ref(this);
 
     auto& op = acc_;
     op.reset();
     // reset() doesn't touch these -- a value left over from a prior
-    // accept() (e.g. the socket already handed to the user via
-    // *impl_out) must not survive into a completion this call fails
-    // before reassigning; do_complete's failure branch would destroy()
-    // whatever stale pointer it finds here.
+    // accept() must not survive into a completion this call fails
+    // before reassigning.
     op.peer_wrapper    = nullptr;
     op.accepted_socket = INVALID_SOCKET;
     op.listen_socket   = socket_;
     op.cont            = std::move(cont);
     op.ex              = d;
     op.ec_out          = ec;
-    op.impl_out        = impl_out;
     op.start(token);
 
     svc_.work_started();
@@ -412,7 +391,6 @@ win_local_stream_acceptor::accept(
 
     if (accepted == INVALID_SOCKET)
     {
-        svc_.destroy(&peer_wrapper);
         svc_.on_completion(&op, ::WSAGetLastError(), 0);
         return std::noop_coroutine();
     }
@@ -424,7 +402,6 @@ win_local_stream_acceptor::accept(
     {
         DWORD err = ::GetLastError();
         ::closesocket(accepted);
-        svc_.destroy(&peer_wrapper);
         svc_.on_completion(&op, err, 0);
         return std::noop_coroutine();
     }
@@ -436,7 +413,6 @@ win_local_stream_acceptor::accept(
     if (!accept_ex)
     {
         ::closesocket(accepted);
-        svc_.destroy(&peer_wrapper);
         op.peer_wrapper    = nullptr;
         op.accepted_socket = INVALID_SOCKET;
         svc_.on_completion(&op, WSAEOPNOTSUPP, 0);
@@ -457,7 +433,6 @@ win_local_stream_acceptor::accept(
         if (err != ERROR_IO_PENDING)
         {
             ::closesocket(accepted);
-            svc_.destroy(&peer_wrapper);
             op.peer_wrapper    = nullptr;
             op.accepted_socket = INVALID_SOCKET;
             svc_.on_completion(&op, err, 0);

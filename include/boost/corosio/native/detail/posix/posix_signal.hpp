@@ -93,16 +93,9 @@ class posix_signal final
     posix_signal_service& svc_;
     signal_registration* signals_ = nullptr;
     signal_op pending_op_;
-    bool waiting_   = false;
-    bool cancelled_ = false;
+    bool waiting_ = false;
 
-    /** Routes a stop request into the service's per-operation cancel.
-
-        Deliberately NOT `cancel_wait`: that sets the sticky `cancelled_`
-        latch, which belongs to `cancel()` and scopes to the whole set. A
-        stop token scopes to one wait, so a late fire must be a no-op
-        rather than poisoning the next wait.
-    */
+    /// Routes a stop request into the service's per-operation cancel.
     struct token_canceller
     {
         posix_signal* self;
@@ -130,9 +123,6 @@ class posix_signal final
         other op survives this because `coro_op::on_cancel()` defaults to
         `request_cancel()`, which sets a persistent flag the completion
         decode reads later; this is that flag for the signal path.
-
-        Distinct from `cancelled_` on purpose: `cancelled_` is the sticky
-        per-set latch `cancel()` owns, this is per-operation.
     */
     bool token_cancelled_ = false;
 
@@ -147,11 +137,7 @@ public:
 
         `destroy()` already calls `clear()` (empties the registration
         list) and `disarm_stop()` before the refcount reaches zero, so
-        those are asserted rather than re-cleared. `destroy()` also
-        calls `cancel()`, which deliberately latches `cancelled_` to
-        abort any wait still unwinding — that latch is this object's
-        to clear for its next, unrelated use, not something reset()
-        can skip by asserting it already false.
+        those are asserted rather than re-cleared.
 
         @pre refs_ == 0, registration list empty, no wait in flight.
     */
@@ -160,7 +146,6 @@ public:
         BOOST_COROSIO_ASSERT(signals_ == nullptr);
         BOOST_COROSIO_ASSERT(!waiting_);
         BOOST_COROSIO_ASSERT(!stop_cb_);
-        cancelled_       = false;
         token_cancelled_ = false;
     }
 

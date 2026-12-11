@@ -68,7 +68,13 @@ enum class tls_file_format
 */
 enum class tls_verify_mode
 {
-    /// Do not request or verify the peer certificate.
+    /** Do not request or verify the peer certificate.
+
+        This is the default. A client in this mode accepts any server
+        certificate. A name given to `set_hostname` is not checked
+        either, and a verify callback's verdict is ignored. Set `peer`
+        or `require_peer` to authenticate the server.
+    */
     none,
 
     /// Request and verify the peer certificate if presented.
@@ -141,6 +147,7 @@ class verify_context
     void* handle_;
     unsigned char const* der_;
     std::size_t der_len_;
+    int depth_;
 
 public:
     /** Construct from a native handle and the current certificate.
@@ -150,13 +157,35 @@ public:
         @param der Pointer to the DER encoding of the certificate under
             verification, or `nullptr` if unavailable.
         @param der_len Length of the DER encoding in bytes.
+        @param depth Position of the certificate in the chain; see
+            @ref depth.
     */
     verify_context(
-        void* handle, unsigned char const* der, std::size_t der_len) noexcept
+        void* handle,
+        unsigned char const* der,
+        std::size_t der_len,
+        int depth = 0) noexcept
         : handle_(handle)
         , der_(der)
         , der_len_(der_len)
+        , depth_(depth)
     {
+    }
+
+    /** Return the position of the certificate in the peer's chain.
+
+        The callback runs once for each certificate, from the trust
+        anchor down to the peer's own certificate. A check meant for the
+        peer's certificate alone, such as pinning it, applies only at
+        depth 0. It must accept the other certificates, which it has no
+        opinion on.
+
+        @return 0 for the peer's own certificate, increasing toward the
+            trust anchor.
+    */
+    int depth() const noexcept
+    {
+        return depth_;
     }
 
     /** Return the native verification handle.
@@ -192,6 +221,7 @@ public:
 namespace detail {
 struct tls_context_data;
 tls_context_data const& get_tls_context_data(tls_context const&) noexcept;
+bool is_empty_tls_context(tls_context const&) noexcept;
 } // namespace detail
 
 #ifdef _MSC_VER
@@ -213,6 +243,10 @@ tls_context_data const& get_tls_context_data(tls_context const&) noexcept;
     This class abstracts the configuration phase of TLS across the
     OpenSSL and WolfSSL backends. Portable code therefore works
     regardless of which TLS library is linked.
+
+    TLS 1.2 renegotiation follows the TLS library's defaults. A client
+    honors a server's request for it. A server refuses a client's
+    request on OpenSSL 3 and later but accepts it on OpenSSL 1.1.1.
 
     @par Modification After Stream Creation
 
@@ -244,6 +278,10 @@ class BOOST_COROSIO_DECL tls_context
 
     friend detail::tls_context_data const&
     detail::get_tls_context_data(tls_context const&) noexcept;
+    friend bool detail::is_empty_tls_context(tls_context const&) noexcept;
+
+    // A moved-from context is empty; configuring it starts over.
+    implementation& mutable_impl();
 
 public:
     /** Construct a default TLS context.
@@ -251,7 +289,10 @@ public:
         Creates a context with default settings suitable for TLS 1.2
         and TLS 1.3 connections. No certificates or trust anchors are
         loaded; call the appropriate methods to configure credentials
-        and verification.
+        and verification. The verify mode starts as
+        @ref tls_verify_mode::none, which authenticates no peer: a
+        client must set a trust anchor and `tls_verify_mode::peer` to
+        check the server.
 
         @par Example
         @par !example tls_context
@@ -275,7 +316,11 @@ public:
     tls_context& operator=(tls_context const& other) = default;
 
     /** Transfers ownership of the TLS context from another instance.
-        After the move, `other` is in a valid but empty state.
+
+        After the move, `other` is empty. Configuring it again starts
+        from the defaults of a newly constructed context; a stream
+        made from it while empty fails its handshake with
+        `errc::invalid_argument`.
 
         @param other The context to move from.
     */
@@ -283,7 +328,7 @@ public:
 
     /** Releases the current context's shared ownership and transfers
         ownership from another instance. After the move, `other` is
-        in a valid but empty state.
+        empty, as for the move constructor.
 
         @param other The context to move from.
 
@@ -314,7 +359,8 @@ public:
 
         @param format The encoding format of the certificate data.
 
-        @return Success. The certificate is recorded and decoded when the
+        @return Success, or `std::errc::value_too_large` for input of
+            2 GiB or more. The certificate is recorded and decoded when the
             native context is first built; a malformed certificate surfaces
             as a handshake failure.
 
@@ -334,7 +380,8 @@ public:
 
         @param format The encoding format of the file.
 
-        @return Success, or an error if the file could not be read. The
+        @return Success, or an error if the file could not be read or holds
+            2 GiB or more. The
             certificate is decoded when the native context is first built;
             a malformed certificate surfaces as a handshake failure.
 
@@ -356,7 +403,8 @@ public:
         @param chain The certificate chain data in PEM format (concatenated
             certificates).
 
-        @return Success. The chain is recorded and decoded when the native
+        @return Success, or `std::errc::value_too_large` for input of
+            2 GiB or more. The chain is recorded and decoded when the native
             context is first built; a malformed chain surfaces as a
             handshake failure.
 
@@ -372,7 +420,8 @@ public:
 
         @param filename Path to the certificate chain file.
 
-        @return Success, or an error if the file could not be read. The
+        @return Success, or an error if the file could not be read or holds
+            2 GiB or more. The
             chain is decoded when the native context is first built; a
             malformed chain surfaces as a handshake failure.
 
@@ -397,7 +446,8 @@ public:
 
         @param format The encoding format of the key data.
 
-        @return Success. The key is recorded and decoded when the native
+        @return Success, or `std::errc::value_too_large` for input of
+            2 GiB or more. The key is recorded and decoded when the native
         context is first built. Three faults surface only as a handshake
         failure: a malformed key, a missing password callback for an
         encrypted key, and a certificate mismatch.
@@ -421,7 +471,8 @@ public:
 
         @param format The encoding format of the file.
 
-        @return Success, or an error if the file could not be read. The
+        @return Success, or an error if the file could not be read or holds
+            2 GiB or more. The
             key is decoded when the native context is first built; a
             malformed key or a certificate mismatch surfaces as a
             handshake failure.
@@ -445,7 +496,8 @@ public:
 
         @param passphrase The password protecting the bundle.
 
-        @return Success. The bundle is recorded and decoded into the
+        @return Success, or `std::errc::value_too_large` for input of
+            2 GiB or more. The bundle is recorded and decoded into the
         certificate, private key, and chain when the native context is
         first built. A malformed bundle or a wrong passphrase surfaces as a
         handshake failure.
@@ -469,7 +521,8 @@ public:
 
         @param passphrase The password protecting the file.
 
-        @return Success, or an error if the file could not be read. The
+        @return Success, or an error if the file could not be read or holds
+            2 GiB or more. The
             bundle is decoded when the native context is first built; a
             malformed bundle or wrong passphrase surfaces as a handshake
             failure.
@@ -497,7 +550,8 @@ public:
 
         @param ca The CA certificate data in PEM format.
 
-        @return Success. The certificates are recorded and decoded when
+        @return Success, or `std::errc::value_too_large` for input of
+            2 GiB or more. The certificates are recorded and decoded when
             the native context is first built. Whether a malformed
             certificate fails the handshake depends on the backend. On
             OpenSSL, any one does. WolfSSL skips certificates it cannot
@@ -516,7 +570,8 @@ public:
 
         @param filename Path to a PEM file containing CA certificates.
 
-        @return Success, or an error if the file could not be read. The
+        @return Success, or an error if the file could not be read or holds
+            2 GiB or more. The
             certificates are decoded when the native context is first
             built. Malformed certificates are handled as described for
             `add_certificate_authority()`.
@@ -743,9 +798,11 @@ public:
 
         The callback receives the built-in verification result so far and
         a `verify_context` describing the certificate being verified. Return
-        `true` to accept the certificate, `false` to reject. Inspect the
-        certificate portably via `verify_context::certificate()` (its DER
-        encoding) — for example to pin a specific certificate.
+        `true` to accept the certificate, `false` to reject. The verdict
+        counts only when the verify mode is `peer` or `require_peer`;
+        under @ref tls_verify_mode::none the library ignores it. Inspect
+        the certificate portably via `verify_context::certificate()` (its
+        DER encoding) — for example to pin a specific certificate.
 
         @par Backend Support
 
@@ -766,6 +823,9 @@ public:
           a callback instead **fails the handshake** with
           `std::errc::function_not_supported`. Rebuild
           WolfSSL with `WOLFSSL_ALWAYS_VERIFY_CB`, or omit the callback.
+
+        @note The callback must not throw. It is called from inside the
+            TLS library, which cannot unwind an exception.
 
         @tparam Callback A callable with signature
             `bool( bool preverified, verify_context& ctx )`.
@@ -790,6 +850,9 @@ public:
         handshake when a client sends an SNI extension. The callback
         receives the requested hostname and can accept or reject the
         connection.
+
+        @note The callback must not throw. It is called from inside the
+            TLS library, which cannot unwind an exception.
 
         @tparam Callback A callable with signature
             `bool( std::string_view hostname )`.
@@ -831,9 +894,17 @@ public:
         from the URLs in a certificate's CRL Distribution Points
         extension.
 
-        @param crl The CRL data in DER or PEM format.
+        @param crl The CRL data in DER or PEM format. PEM data may hold
+            several CRLs; all of them are loaded. On WolfSSL a CRL loads
+            only if its issuer is already a trust anchor; one signed by
+            an intermediate CA fails the handshake. WolfSSL also holds
+            one CRL per issuer. One with a higher CRL number replaces
+            the held one, and any other from that issuer fails the
+            handshake. An issuer that splits its revocations across
+            several current CRLs is therefore not supported there.
 
-        @return Success. The CRL is recorded and decoded when the native
+        @return Success, or `std::errc::value_too_large` for input of
+            2 GiB or more. The CRL is recorded and decoded when the native
             context is first built; a malformed CRL surfaces as a
             handshake failure.
 
@@ -855,7 +926,8 @@ public:
 
         @param filename Path to a CRL file (DER or PEM format).
 
-        @return Success, or an error if the file could not be read. The
+        @return Success, or an error if the file could not be read or holds
+            2 GiB or more. The
             CRL is decoded when the native context is first built; a
             malformed CRL surfaces as a handshake failure.
 
@@ -882,12 +954,18 @@ public:
         @par !example set_revocation_policy
 
         @note Revocation is checked via CRLs supplied with @ref add_crl /
-            @ref add_crl_file. `soft_fail` accepts a certificate whose
-            status cannot be determined (missing/expired CRL) but rejects
-            one that is actually revoked; `hard_fail` also rejects unknown
-            status. OCSP-based revocation is not available (see the TLS
-            guide). On WolfSSL a non-disabled policy requires a `HAVE_CRL`
-            build, else the handshake fails with
+            @ref add_crl_file. Every certificate in the chain is checked,
+            so a revoked intermediate CA rejects the certificates it
+            issued; a self-signed trust anchor needs no CRL. `soft_fail`
+            accepts a certificate whose status cannot be determined
+            (missing/expired CRL) but rejects one that is actually
+            revoked. `hard_fail` also rejects unknown status, which
+            requires a CRL from the issuer of each certificate in the
+            chain. On WolfSSL `soft_fail` accepts only a missing CRL: an
+            expired one rejects, because WolfSSL does not look the
+            certificate up in it. OCSP-based revocation is not available
+            (see the TLS guide). On WolfSSL a non-disabled policy
+            requires a `HAVE_CRL` build, else the handshake fails with
             `std::errc::function_not_supported`.
 
         @see @ref tls_revocation_policy
@@ -904,6 +982,9 @@ public:
         Installs a callback that provides passwords for encrypted
         private keys and PKCS#12 files. The callback is invoked when
         loading encrypted key material.
+
+        @note The callback must not throw. It is called from inside the
+            TLS library, which cannot unwind an exception.
 
         @tparam Callback A callable with signature
             `std::string( std::size_t max_length, tls_password_purpose purpose )`.

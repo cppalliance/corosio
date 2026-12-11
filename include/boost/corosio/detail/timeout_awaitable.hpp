@@ -269,12 +269,11 @@ struct timeout_awaitable
         // inner op (e.g. a socket cancel issued from elsewhere)
         // landing in the same window as the deadline firing is
         // reported as a timeout.
+        // Only the error is rewritten: the payload is what the cancelled
+        // operation reported, so a composed read or write keeps the
+        // count of bytes it had already moved.
         if (fired && !parent && std::get<0>(r) == capy::cond::canceled)
-        {
-            std::remove_cvref_t<decltype(r)> t{};
-            std::get<0>(t) = make_error_code(capy::error::timeout);
-            return t;
-        }
+            std::get<0>(r) = make_error_code(capy::error::timeout);
         return r;
     }
 

@@ -208,6 +208,15 @@ class engine_driver
     // Zero while a write is in flight (that length is a local).
     std::size_t out_len_ = 0;
 
+    // Why the session can carry no data: the handshake failed, so the
+    // peer was never authenticated (yet a TLS 1.3 server can already
+    // encrypt). Reads and writes report it until reset().
+    std::error_code handshake_ec_;
+
+    // shutdown() was called: our close_notify is queued or sent, and
+    // data after it would be silently discarded by the peer.
+    bool shutdown_started_ = false;
+
     // A trailing flush that fails after the engine already accepted a
     // full payload cannot be reported alongside n == size (the stream
     // contract forbids error + full transfer, and capy::write's
@@ -566,12 +575,16 @@ public:
 
         alpn_selected_.clear();
         pending_flush_ec_ = {};
+        handshake_ec_     = {};
+        shutdown_started_ = false;
         used_             = false;
     }
 
-    capy::task<capy::results<std::size_t>> do_read_some(
-        capy::mutable_buffer buf)
+    capy::task<capy::results<std::size_t>>
+    do_read_some(capy::mutable_buffer buf)
     {
+        if (handshake_ec_)
+            co_return {handshake_ec_, 0};
         if (auto ec = take_pending_flush_ec())
             co_return {ec, 0};
 
@@ -655,9 +668,12 @@ public:
         }
     }
 
-    capy::task<capy::results<std::size_t>> do_write_some(
-        capy::const_buffer buf)
+    capy::task<capy::results<std::size_t>> do_write_some(capy::const_buffer buf)
     {
+        if (handshake_ec_)
+            co_return {handshake_ec_, 0};
+        if (shutdown_started_)
+            co_return {make_error_code(std::errc::broken_pipe), 0};
         if (auto ec = take_pending_flush_ec())
             co_return {ec, 0};
 
@@ -747,6 +763,14 @@ public:
 
     capy::task<capy::results<>> do_handshake(tls_role role)
     {
+        auto [ec] = co_await handshake_loop(role);
+        if (ec)
+            handshake_ec_ = ec;
+        co_return {ec};
+    }
+
+    capy::task<capy::results<>> handshake_loop(tls_role role)
+    {
         // Refuse the handshake while the engine's configuration is
         // unusable, before consuming any per-connection state.
         if (auto cec = eng_.check_context())
@@ -822,6 +846,9 @@ public:
 
     capy::task<capy::results<>> do_shutdown()
     {
+        if (handshake_ec_)
+            co_return {handshake_ec_};
+        shutdown_started_ = true;
         if (auto ec = take_pending_flush_ec())
             co_return {ec};
 

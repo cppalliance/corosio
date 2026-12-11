@@ -1024,24 +1024,40 @@ struct tcp_socket_test
 #else
         constexpr bool is_select = false;
 #endif
-#if BOOST_COROSIO_HAS_URING
-        constexpr bool is_uring =
-            std::is_same_v<std::remove_const_t<decltype(Backend)>, uring_t>;
+#if BOOST_COROSIO_HAS_IOCP
+        constexpr bool is_iocp =
+            std::is_same_v<std::remove_const_t<decltype(Backend)>, iocp_t>;
 #else
-        constexpr bool is_uring = false;
+        constexpr bool is_iocp = false;
 #endif
         if constexpr (!is_select)
         {
             // Never the cancel: that would say the reset reached
             // nothing and the bound is what ended the wait.
             BOOST_TEST(wait_ec != capy::cond::canceled);
-            // Whether the completion also names the error is the
-            // backend's own: the reactors read it out of SO_ERROR and
-            // IOCP substitutes an abort where that reads zero, while
-            // io_uring reports the poll's readiness with no error.
-            if constexpr (!is_uring)
+            // The reactors and io_uring report readiness and leave the
+            // reset for the next read; IOCP names it.
+            if constexpr (is_iocp)
                 BOOST_TEST(wait_ec);
+            else
+                BOOST_TEST(!wait_ec);
         }
+
+        // The wait must not consume the reset, or the read would see a
+        // clean end of stream.
+        ioc.restart();
+        std::error_code read_ec;
+        auto reader = [&]() -> capy::task<> {
+            char buf[8];
+            auto [ec, n] =
+                co_await s1.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+            std::ignore = n;
+            read_ec     = ec;
+        };
+        capy::run_async(ex)(reader());
+        ioc.run();
+        BOOST_TEST(read_ec);
+        BOOST_TEST(read_ec != capy::cond::eof);
 
         // The wait above is what the readiness machinery had to
         // survive; this one is what says it did.

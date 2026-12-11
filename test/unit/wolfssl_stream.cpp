@@ -178,6 +178,11 @@ struct wolfssl_stream_test
         test::testCaBundle(make_stream);
         test::testSni(make_stream);
         test::testSniCallback(make_stream);
+        test::testSniCallbackNotOnClient(make_stream);
+        test::testMovedFromContextFailsHandshake(make_stream);
+        test::testWriteAfterShutdownFails(make_stream);
+        test::testIoAfterFailedHandshakeFails(make_stream);
+        test::testPeerIntermediatesNotTrustedLater(make_stream);
         test::testHostnamePersistence(make_stream);
         test::testHostnameRedirect(make_stream);
         test::testHostnameClear(make_stream);
@@ -235,7 +240,9 @@ struct wolfssl_stream_test
         test::testPkcs12Chain(make_stream);
         test::testCertificateChain(make_stream);
         test::testDefaultVerifyPaths(make_stream);
-        test::testCrlRevocation(make_stream, wolfssl_supports_crl());
+        test::testCrlRevocation(
+            make_stream, wolfssl_supports_crl(),
+            /*intermediate_crls=*/false);
         test::testMtls(make_stream);
         test::testMoveSemantics(make_stream);
         test::testAbruptClose(make_stream);

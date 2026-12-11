@@ -17,6 +17,7 @@
 #include "stream_tests.hpp"
 #include <boost/corosio/delay.hpp>
 #include <boost/corosio/io_context.hpp>
+#include <boost/corosio/timeout.hpp>
 #include <boost/corosio/tls_stream.hpp>
 #include <boost/corosio/test/mocket.hpp>
 #include <boost/capy/ex/async_event.hpp>
@@ -37,6 +38,7 @@
 #include <stop_token>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 #include "test_suite.hpp"
 
@@ -1102,6 +1104,171 @@ testAlpnAccessorEmpty(StreamFactory make_stream)
     m2.close();
 }
 
+/** Data written after shutdown() follows our close_notify, so the
+    peer would discard it; the write must fail instead of succeed.
+*/
+template<typename StreamFactory>
+void
+testWriteAfterShutdownFails(StreamFactory make_stream)
+{
+    io_context ioc;
+    auto [s1, s2]   = must(corosio::test::make_socket_pair(ioc));
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    auto client     = make_stream(s1, client_ctx);
+    auto server     = make_stream(s2, server_ctx);
+    std::error_code wec;
+    std::size_t wn   = 1;
+    auto client_task = [&]() -> capy::task<> {
+        auto [hec] = co_await client.handshake(tls_role::client);
+        if (!BOOST_TEST(!hec))
+            co_return;
+        // The peer never answers, so the deadline ends the shutdown
+        // after our close_notify went out.
+        std::ignore =
+            co_await timeout(client.shutdown(), std::chrono::milliseconds(50));
+        auto [ec, n] =
+            co_await client.write_some(capy::const_buffer("late", 4));
+        wec = ec;
+        wn  = n;
+        s1.close();
+    };
+    auto server_task = [&]() -> capy::task<> {
+        std::ignore = co_await server.handshake(tls_role::server);
+        char buf[16];
+        std::ignore = co_await timeout(
+            server.read_some(capy::mutable_buffer(buf, sizeof(buf))),
+            std::chrono::milliseconds(500));
+    };
+    capy::run_async(ioc.get_executor())(client_task());
+    capy::run_async(ioc.get_executor())(server_task());
+    ioc.run();
+    BOOST_TEST(wec == std::errc::broken_pipe);
+    BOOST_TEST_EQ(wn, 0u);
+}
+
+/** A server whose handshake failed has authenticated no peer, so its
+    session must carry no data even where the TLS library could
+    already encrypt it.
+*/
+template<typename StreamFactory>
+void
+testIoAfterFailedHandshakeFails(StreamFactory make_stream)
+{
+    io_context ioc;
+    auto [s1, s2]   = must(corosio::test::make_socket_pair(ioc));
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    require_ok(server_ctx.add_certificate_authority(root_ca_cert_pem));
+    require_ok(server_ctx.set_verify_mode(tls_verify_mode::require_peer));
+    auto client = make_stream(s1, client_ctx);
+    auto server = make_stream(s2, server_ctx);
+
+    std::error_code hec;
+    std::error_code wec;
+    std::error_code rec;
+    auto server_task = [&]() -> capy::task<> {
+        auto [ec] = co_await server.handshake(tls_role::server);
+        hec       = ec;
+        auto [w, wn] =
+            co_await server.write_some(capy::const_buffer("SECRET", 6));
+        std::ignore = wn;
+        wec         = w;
+        char buf[16];
+        auto [r, rn] =
+            co_await server.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+        std::ignore = rn;
+        rec         = r;
+        s2.close();
+    };
+    auto client_task = [&]() -> capy::task<> {
+        std::ignore = co_await client.handshake(tls_role::client);
+        char buf[16];
+        std::ignore = co_await timeout(
+            client.read_some(capy::mutable_buffer(buf, sizeof(buf))),
+            std::chrono::milliseconds(500));
+        s1.close();
+    };
+    capy::run_async(ioc.get_executor())(server_task());
+    capy::run_async(ioc.get_executor())(client_task());
+    ioc.run();
+    BOOST_TEST(!!hec);
+    BOOST_TEST(wec == hec);
+    BOOST_TEST(rec == hec);
+}
+
+/** Intermediates a peer sends verify that peer only. A later
+    connection on the same context that presents its leaf alone must
+    not verify against an intermediate learned from an earlier peer.
+*/
+template<typename StreamFactory>
+void
+testPeerIntermediatesNotTrustedLater(StreamFactory make_stream)
+{
+    auto leaf_only_server = [] {
+        tls_context ctx;
+        require_ok(
+            ctx.use_certificate(chain_server_cert_pem, tls_file_format::pem));
+        require_ok(
+            ctx.use_private_key(chain_server_key_pem, tls_file_format::pem));
+        require_ok(ctx.set_verify_mode(tls_verify_mode::none));
+        return ctx;
+    };
+    auto client_ctx = make_rootonly_client_context();
+    {
+        io_context ioc;
+        run_tls_test(
+            ioc, client_ctx, make_fullchain_server_context(), make_stream,
+            make_stream);
+    }
+    {
+        io_context ioc;
+        run_tls_test_fail(
+            ioc, client_ctx, leaf_only_server(), make_stream, make_stream);
+    }
+}
+
+/** The servername callback is a server-side hook; a client-role
+    handshake on a context carrying one never consults it.
+*/
+template<typename StreamFactory>
+void
+testSniCallbackNotOnClient(StreamFactory make_stream)
+{
+    io_context ioc;
+    auto client_ctx = make_client_context();
+    int called      = 0;
+    client_ctx.set_servername_callback([&called](std::string_view) {
+        ++called;
+        return false;
+    });
+    auto with_hostname = [&](auto& s, tls_context const& ctx) {
+        auto tls = make_stream(s, ctx);
+        tls.set_hostname("www.example.com");
+        return tls;
+    };
+    run_tls_test(
+        ioc, client_ctx, make_server_context(), with_hostname, make_stream);
+    BOOST_TEST_EQ(called, 0);
+}
+
+/** A stream made from a moved-from context has no configuration to
+    apply, so its handshake fails rather than run unauthenticated.
+*/
+template<typename StreamFactory>
+void
+testMovedFromContextFailsHandshake(StreamFactory make_stream)
+{
+    io_context ioc;
+    auto client_ctx = make_client_context();
+    tls_context taken(std::move(client_ctx));
+    std::error_code client_ec;
+    run_tls_test_fail(
+        ioc, client_ctx, make_server_context(), make_stream, make_stream,
+        &client_ec);
+    BOOST_TEST(client_ec == std::errc::invalid_argument);
+}
+
 /** Test CRL-based revocation.
 
     The server presents a leaf that a CRL revokes.
@@ -1109,8 +1276,13 @@ testAlpnAccessorEmpty(StreamFactory make_stream)
     When @p crl_supported (OpenSSL, or WolfSSL built with HAVE_CRL):
       1. hard_fail with the CRL loaded rejects the revoked leaf.
       2. soft_fail with no CRL loaded accepts (status unknown is allowed).
+      3. Every CRL of a PEM bundle is loaded, not just the first.
     Otherwise (WolfSSL without HAVE_CRL): any revocation request fails the
     handshake with function_not_supported rather than skip the check.
+
+    When @p intermediate_crls also holds (OpenSSL), revocation covers the
+    whole chain with CRLs an intermediate signed. WolfSSL loads a CRL
+    only once its issuer is a trust anchor, so such a CRL fails its setup.
 
     On every build, a CRL that parses as neither PEM nor DER fails the
     handshake closed rather than being silently dropped (which would let
@@ -1118,7 +1290,8 @@ testAlpnAccessorEmpty(StreamFactory make_stream)
 */
 template<typename StreamFactory>
 void
-testCrlRevocation(StreamFactory make_stream, bool crl_supported)
+testCrlRevocation(
+    StreamFactory make_stream, bool crl_supported, bool intermediate_crls)
 {
     auto revoked_server = []() {
         tls_context ctx;
@@ -1158,6 +1331,58 @@ testCrlRevocation(StreamFactory make_stream, bool crl_supported)
             auto server_ctx = revoked_server();
             run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
         }
+        // 3. Every CRL of a PEM bundle is loaded: the root's revoking CRL
+        //    comes second, so loading only the intermediate's would leave
+        //    soft_fail to accept the revoked leaf. The intermediate is
+        //    trusted too, since WolfSSL loads a CRL only from an anchor.
+        {
+            io_context ioc;
+            tls_context client_ctx;
+            require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+            require_ok(
+                client_ctx.add_certificate_authority(intermediate_cert_pem));
+            require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+            std::ignore = client_ctx.add_crl(
+                std::string(intermediate_crl_pem) + revoked_crl_pem);
+            client_ctx.set_revocation_policy(tls_revocation_policy::soft_fail);
+            auto server_ctx = revoked_server();
+            run_tls_test_fail(
+                ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
+        // The same bundle, repeated CRL or not, admits a chain neither
+        // CRL revokes, even under hard_fail: a rejected bundle would
+        // fail it.
+        for (bool repeat : {false, true})
+        {
+            io_context ioc;
+            tls_context client_ctx;
+            require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+            require_ok(
+                client_ctx.add_certificate_authority(intermediate_cert_pem));
+            require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+            std::string bundle(intermediate_crl_pem);
+            if (repeat)
+                bundle += intermediate_crl_pem;
+            bundle += revoked_crl_pem;
+            require_ok(client_ctx.add_crl(bundle));
+            client_ctx.set_revocation_policy(tls_revocation_policy::hard_fail);
+            auto server_ctx = make_fullchain_server_context();
+            run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
+        // Two CRLs from one issuer with the same CRL number: the second,
+        // which revokes the intermediate, must not be dropped.
+        {
+            io_context ioc;
+            tls_context client_ctx;
+            require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+            require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+            require_ok(client_ctx.add_crl(
+                std::string(revoked_crl_pem) + intermediate_revoked_crl_pem));
+            client_ctx.set_revocation_policy(tls_revocation_policy::soft_fail);
+            auto server_ctx = make_fullchain_server_context();
+            run_tls_test_fail(
+                ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
     }
     else
     {
@@ -1167,6 +1392,79 @@ testCrlRevocation(StreamFactory make_stream, bool crl_supported)
         auto server_ctx = revoked_server();
         run_tls_test_fail(
             ioc, client_ctx, server_ctx, make_stream, make_stream);
+    }
+
+    // A revoked intermediate rejects its leaf even when only the root's
+    // CRL is loaded: the leaf's own status is unknown, which soft_fail
+    // tolerates, but the intermediate's is not.
+    if (crl_supported)
+    {
+        io_context ioc;
+        tls_context client_ctx;
+        require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+        require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+        std::ignore = client_ctx.add_crl(intermediate_revoked_crl_pem);
+        client_ctx.set_revocation_policy(tls_revocation_policy::soft_fail);
+        auto server_ctx = make_fullchain_server_context();
+        run_tls_test_fail(
+            ioc, client_ctx, server_ctx, make_stream, make_stream);
+    }
+
+    if (crl_supported && intermediate_crls)
+    {
+        auto chain_client = [](tls_revocation_policy policy, bool revoked) {
+            tls_context ctx;
+            require_ok(ctx.add_certificate_authority(root_ca_cert_pem));
+            require_ok(ctx.set_verify_mode(tls_verify_mode::peer));
+            std::ignore = ctx.add_crl(intermediate_crl_pem);
+            if (revoked)
+                std::ignore = ctx.add_crl(intermediate_revoked_crl_pem);
+            ctx.set_revocation_policy(policy);
+            return ctx;
+        };
+        // 3. A revoked intermediate CA rejects the leaf it issued.
+        for (auto policy :
+             {tls_revocation_policy::hard_fail,
+              tls_revocation_policy::soft_fail})
+        {
+            io_context ioc;
+            auto client_ctx = chain_client(policy, true);
+            auto server_ctx = make_fullchain_server_context();
+            run_tls_test_fail(
+                ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
+        // 4. Its status is unknown without the root's CRL: soft_fail
+        //    accepts, hard_fail rejects.
+        {
+            io_context ioc;
+            auto client_ctx =
+                chain_client(tls_revocation_policy::soft_fail, false);
+            auto server_ctx = make_fullchain_server_context();
+            run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
+        {
+            io_context ioc;
+            auto client_ctx =
+                chain_client(tls_revocation_policy::hard_fail, false);
+            auto server_ctx = make_fullchain_server_context();
+            run_tls_test_fail(
+                ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
+        // 5. Every CRL of a PEM bundle is loaded: with only the first,
+        //    the revoked leaf's status would be unknown and soft_fail
+        //    would accept it.
+        {
+            io_context ioc;
+            tls_context client_ctx;
+            require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+            require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+            std::ignore = client_ctx.add_crl(
+                std::string(intermediate_crl_pem) + revoked_crl_pem);
+            client_ctx.set_revocation_policy(tls_revocation_policy::soft_fail);
+            auto server_ctx = revoked_server();
+            run_tls_test_fail(
+                ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
     }
 
     // A supplied CRL that parses as neither PEM nor DER must fail the
@@ -1716,6 +2014,51 @@ testVerifyCallbackOnSuccess(StreamFactory make_stream)
         auto server_ctx = make_server_context();
         run_tls_test_fail(
             ioc, client_ctx, server_ctx, make_stream, make_stream);
+    }
+
+    // depth() is 0 for the peer's own certificate and grows toward the
+    // anchor, so a pin checked at depth 0 alone accepts a real chain.
+    {
+        std::vector<unsigned char> leaf;
+        int max_depth = -1;
+        {
+            io_context ioc;
+            tls_context client_ctx;
+            require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+            require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+            client_ctx.set_verify_callback(
+                [&](bool preverified, verify_context& vc) -> bool {
+                    if (vc.depth() > max_depth)
+                        max_depth = vc.depth();
+                    if (vc.depth() == 0)
+                    {
+                        auto der = vc.certificate();
+                        leaf.assign(der.begin(), der.end());
+                    }
+                    return preverified;
+                });
+            auto server_ctx = make_fullchain_server_context();
+            run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
+        }
+        BOOST_TEST(!leaf.empty());
+        BOOST_TEST(max_depth >= 1);
+
+        io_context ioc;
+        tls_context client_ctx;
+        require_ok(client_ctx.add_certificate_authority(root_ca_cert_pem));
+        require_ok(client_ctx.set_verify_mode(tls_verify_mode::peer));
+        client_ctx.set_verify_callback(
+            [&leaf](bool preverified, verify_context& vc) -> bool {
+                if (!preverified)
+                    return false;
+                if (vc.depth() != 0)
+                    return true;
+                auto der = vc.certificate();
+                return std::vector<unsigned char>(der.begin(), der.end()) ==
+                    leaf;
+            });
+        auto server_ctx = make_fullchain_server_context();
+        run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
     }
 
     // Content-based pinning: reject unless the leaf DER matches an expected

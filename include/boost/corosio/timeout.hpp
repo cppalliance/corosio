@@ -26,9 +26,11 @@ namespace boost::corosio {
     Starts the awaitable with an interposed stop token and arms a
     timer. If the awaitable finishes first, its result is returned
     as-is (success, error, or exception). If the deadline passes
-    first, the awaitable is cancelled and a `results` whose
-    `ec` compares equal to `capy::cond::timeout` (with a
-    default-initialized payload) is produced.
+    first, the awaitable is cancelled and its result is returned
+    with `ec` replaced by one that compares equal to
+    `capy::cond::timeout`. The payload is what the cancelled awaitable
+    reported: a read or write, composed or not, keeps the count of
+    bytes it transferred before the deadline.
 
     Exceptions from the inner awaitable always propagate to the caller.
 
@@ -59,9 +61,7 @@ namespace boost::corosio {
 */
 template<capy::ContextAwaitable A, typename Rep, typename Period>
     requires detail::is_results_v<
-                 std::remove_cvref_t<capy::awaitable_result_t<A>>> &&
-    std::is_default_constructible_v<
-                 std::remove_cvref_t<capy::awaitable_result_t<A>>>
+        std::remove_cvref_t<capy::awaitable_result_t<A>>>
 [[nodiscard]] auto
 timeout(A a, std::chrono::duration<Rep, Period> dur)
 {
@@ -100,9 +100,7 @@ timeout(A a, std::chrono::duration<Rep, Period> dur)
 */
 template<capy::ContextAwaitable A>
     requires detail::is_results_v<
-                 std::remove_cvref_t<capy::awaitable_result_t<A>>> &&
-    std::is_default_constructible_v<
-                 std::remove_cvref_t<capy::awaitable_result_t<A>>>
+        std::remove_cvref_t<capy::awaitable_result_t<A>>>
 [[nodiscard]] auto
 timeout(A a, std::chrono::steady_clock::time_point tp)
 {

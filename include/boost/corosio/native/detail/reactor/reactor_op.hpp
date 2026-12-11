@@ -380,11 +380,8 @@ struct reactor_accept_op : Base
     /// File descriptor of the accepted connection.
     int accepted_fd = -1;
 
-    /// Pointer to the peer socket implementation.
+    /// The caller's closed socket impl that receives the connection.
     io_object::implementation* peer_impl = nullptr;
-
-    /// Output pointer for the accepted implementation.
-    io_object::implementation** impl_out = nullptr;
 
     /// Peer address storage filled by accept.
     sockaddr_storage peer_storage{};
@@ -397,7 +394,6 @@ struct reactor_accept_op : Base
         Base::reset();
         accepted_fd  = -1;
         peer_impl    = nullptr;
-        impl_out     = nullptr;
         peer_storage = {};
         peer_addrlen = 0;
     }

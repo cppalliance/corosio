@@ -243,6 +243,13 @@ public:
 
 /** Allow local address reuse (SO_REUSEADDR).
 
+    On POSIX this lets a listener rebind an address whose earlier
+    connections are still in `TIME_WAIT`. On Windows the option is
+    weaker than it sounds. Any later socket that also sets it may bind
+    the same address and port and take incoming connections from yours.
+    Set `SO_EXCLUSIVEADDRUSE` through `native_handle()` on a Windows
+    listener that must not be shared.
+
     @par Example
     @par !example reuse_address
 */

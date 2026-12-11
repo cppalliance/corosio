@@ -234,6 +234,7 @@ protected:
         desc_state_.wait_error_op     = nullptr;
         desc_state_.read_ready        = false;
         desc_state_.write_ready       = false;
+        desc_state_.urgent_pending    = false;
         BOOST_COROSIO_ASSERT(!desc_state_.object_ref_);
         BOOST_COROSIO_ASSERT(!desc_state_.retired_ref_);
         BOOST_COROSIO_ASSERT(!desc_state_.dropped_ref_);

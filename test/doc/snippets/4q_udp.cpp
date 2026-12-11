@@ -55,6 +55,7 @@ namespace capy    = boost::capy;
 #include <cstring>
 #include <stop_token>
 #include <system_error>
+#include <tuple>
 
 #include "test_suite.hpp"
 
@@ -130,8 +131,10 @@ echo(corosio::io_context& ioc)
     corosio::udp_socket sock(ioc);
     if (auto ec = sock.open(corosio::family::v4))
         co_return;
-    if (auto ec =
-            sock.bind(corosio::endpoint(corosio::ipv4_address::any(), 9000)))
+    // Loopback only: an echo server open to the network reflects
+    // spoofed traffic at whoever the source address names.
+    if (auto ec = sock.bind(
+            corosio::endpoint(corosio::ipv4_address::loopback(), 9000)))
         co_return;
 
     char buf[1500];
@@ -140,13 +143,14 @@ echo(corosio::io_context& ioc)
         corosio::endpoint sender;
         auto [rec, n] = co_await sock.recv_from(
             capy::mutable_buffer(buf, sizeof(buf)), sender);
+        if (rec == capy::cond::canceled)
+            co_return;
+        // An error here or from the reply concerns one datagram (an
+        // unreachable sender, say); the server keeps going.
         if (rec)
-            co_return;
+            continue;
 
-        if (auto [sec, sn] =
-                co_await sock.send_to(capy::const_buffer(buf, n), sender);
-            sec)
-            co_return;
+        std::ignore = co_await sock.send_to(capy::const_buffer(buf, n), sender);
     }
 }
 // end::echo[]
@@ -302,7 +306,7 @@ struct udp_test
     {
         // A pre-signaled stop token makes every path through echo()
         // terminate: bind failure returns, and an in-flight recv_from
-        // completes with the canceled error.
+        // completes with the canceled error, which ends the loop.
         corosio::io_context ioc;
         std::stop_source ss;
         ss.request_stop();

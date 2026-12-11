@@ -10,7 +10,7 @@
 = Echo Server Tutorial
 :page-mode: tutorial
 
-This tutorial builds a production-quality echo server using the cpp:tcp_server[]
+This tutorial builds an echo server using the cpp:tcp_server[]
 framework. We'll explore worker pools, connection lifecycle, and the launcher
 pattern.
 

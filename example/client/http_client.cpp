@@ -18,15 +18,36 @@
 #include <boost/capy/io/write.hpp>
 
 // end::assume[]
+#include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <iostream>
+#include <ostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
 // tag::assume[]
 namespace corosio = boost::corosio;
 namespace capy    = boost::capy;
+using namespace std::chrono_literals;
 // end::assume[]
+
+// Write text the server chose with control characters escaped, so it
+// cannot move the cursor, retitle the terminal or fake earlier output.
+void
+print_escaped(std::ostream& os, std::string_view s)
+{
+    static constexpr char hex[] = "0123456789abcdef";
+    for (unsigned char c : s)
+    {
+        if (c == '\n' || c == '\t' || (c >= 0x20 && c < 0x7f))
+            os << static_cast<char>(c);
+        else if (c != '\r')
+            os << "\\x" << hex[c >> 4] << hex[c & 0xf];
+    }
+    os << '\n';
+}
 
 // tag::build_request[]
 std::string
@@ -53,15 +74,21 @@ do_request(corosio::io_stream& stream, std::string_view host)
         ec)
         throw std::system_error(ec);
 
-    // Read the entire response until EOF, one fixed chunk at a time
+    // Read the response until EOF, one fixed chunk at a time. The server
+    // decides how much it sends and how slowly, so cap the size and bound
+    // each read.
     // tag::read_loop[]
+    constexpr std::size_t max_response = 1024 * 1024;
     std::string response;
     for (;;)
     {
         char chunk[4096];
-        auto [ec, n] = co_await capy::read(
-            stream, capy::mutable_buffer(chunk, sizeof(chunk)));
+        auto [ec, n] = co_await corosio::timeout(
+            capy::read(stream, capy::mutable_buffer(chunk, sizeof(chunk))),
+            30s);
         response.append(chunk, n);
+        if (response.size() > max_response)
+            throw std::length_error("response too large");
         if (ec)
         {
             // EOF is expected when the server closes the connection
@@ -72,7 +99,7 @@ do_request(corosio::io_stream& stream, std::string_view host)
     }
     // end::read_loop[]
 
-    std::cout << response << std::endl;
+    print_escaped(std::cout, response);
 }
 // end::do_request[]
 

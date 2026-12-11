@@ -40,6 +40,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <utility>
 
 /*
     POSIX Resolver Service
@@ -74,9 +75,10 @@
     Forward resolution:
     1. resolve() sets up op_, posts work to the thread pool
     2. Pool thread runs getaddrinfo() (blocking)
-    3. Pool thread stores results in op_.stored_results
+    3. Pool thread keeps the addrinfo list in op_.results
     4. Pool thread calls svc_.post(&op_) to queue completion
     5. Scheduler invokes op_() which resumes the coroutine
+    6. The resumed coroutine converts the list via take_results()
 
     Reverse resolution follows the same pattern using getnameinfo().
 
@@ -168,9 +170,6 @@ public:
 
     struct resolve_op : coro_op
     {
-        /// Where the endpoints are handed back.
-        std::vector<endpoint>* out = nullptr;
-
         /// The service whose context counts this op as work.
         posix_resolver_service* svc = nullptr;
 
@@ -179,12 +178,24 @@ public:
         std::string service;
         resolve_flags flags = resolve_flags::none;
 
-        // Result storage (populated by worker thread)
-        std::vector<endpoint> stored_results;
-        int gai_error = 0;
-        int sys_errno = 0;
+        // The lookup's own list, kept until take_results() converts it
+        // on the awaiter's thread, or the op is reused or destroyed.
+        addrinfo* results = nullptr;
+        int gai_error     = 0;
+        int sys_errno     = 0;
 
         resolve_op() = default;
+
+        ~resolve_op() override
+        {
+            free_results();
+        }
+
+        void free_results() noexcept
+        {
+            if (results)
+                ::freeaddrinfo(std::exchange(results, nullptr));
+        }
 
         void reset() noexcept;
         void operator()() override;
@@ -195,9 +206,6 @@ public:
 
     struct reverse_resolve_op : coro_op
     {
-        /// Where the name is handed back.
-        endpoint_name* result_out = nullptr;
-
         /// The service whose context counts this op as work.
         posix_resolver_service* svc = nullptr;
 
@@ -205,9 +213,10 @@ public:
         endpoint ep;
         reverse_flags flags = reverse_flags::none;
 
-        // Result storage (populated by worker thread)
-        std::string stored_host;
-        std::string stored_service;
+        // Filled by getnameinfo on the worker thread; take_name() copies
+        // them out on the awaiter's thread.
+        char host[NI_MAXHOST]{};
+        char service[NI_MAXSERV]{};
         int gai_error = 0;
         int sys_errno = 0;
 
@@ -236,9 +245,9 @@ public:
 
     /** Reset for recycling.
 
-        Both ops' own `reset()` already clears `host`/`service`/
-        `stored_host`/`stored_service` via `.clear()` (preserving their
-        allocated capacity — the whole point of recycling), run at the
+        Both ops' own `reset()` already clears their inputs and results
+        (keeping the input strings' capacity, the whole point of
+        recycling), run at the
         top of the next `resolve()`/`reverse_resolve()`. refs_ cannot
         reach zero while a resolve is in flight (the pool op's
         `object_ref` holds a reference for the duration), so asserting
@@ -260,8 +269,9 @@ public:
         std::string_view service,
         resolve_flags flags,
         std::stop_token,
-        std::error_code*,
-        std::vector<endpoint>*) override;
+        std::error_code*) override;
+
+    std::vector<endpoint> take_results() override;
 
     std::coroutine_handle<> reverse_resolve(
         capy::coro_chain&&,
@@ -269,8 +279,9 @@ public:
         endpoint const& ep,
         reverse_flags flags,
         std::stop_token,
-        std::error_code*,
-        endpoint_name*) override;
+        std::error_code*) override;
+
+    endpoint_name take_name() override;
 
     void cancel() noexcept override;
 

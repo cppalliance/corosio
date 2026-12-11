@@ -354,7 +354,10 @@ verify_callback(corosio::tls_context& ctx)
             if (!preverified)
                 return false; // chain did not verify
 
-            auto der = verify_ctx.certificate(); // DER of the current cert
+            if (verify_ctx.depth() != 0)
+                return true; // the pin covers only the peer's own cert
+
+            auto der = verify_ctx.certificate();
             return der.size() == expected_pin.size() &&
                 std::equal(der.begin(), der.end(), expected_pin.begin());
         });

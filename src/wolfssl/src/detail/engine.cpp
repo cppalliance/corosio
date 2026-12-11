@@ -26,8 +26,18 @@
 #include <wolfssl/wolfcrypt/asn_public.h>
 #include <wolfssl/wolfcrypt/pkcs12.h>
 
+// wolfSSL_CertManagerUnloadIntermediateCerts, which keeps CAs a peer sent
+// from being trusted by later sessions, first appeared in 5.7.0.
+#if LIBWOLFSSL_VERSION_HEX < 0x05007000
+#error "corosio's WolfSSL backend requires WolfSSL 5.7.0 or later"
+#endif
+
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace boost::corosio {
@@ -143,21 +153,16 @@ wolfssl_sni_callback(WOLFSSL* ssl, int* /* alert */, void* arg)
 #if defined(HAVE_CRL)
 // CRL error callback for the soft-fail revocation policy.
 //
-// WolfSSL invokes this ONLY when it cannot determine a certificate's
-// revocation status because no CRL entry was found for it (ret ==
-// CRL_MISSING, or an expired/undecodable CRL). Returning non-zero overrides
-// that error to success. A certificate that is actually listed in a loaded
-// CRL is rejected before this path (CRL_CERT_REVOKED), so it still fails
-// closed. This mirrors the soft_fail contract: tolerate "status unknown",
-// still reject "revoked".
+// WolfSSL invokes this when no usable CRL entry was found for a
+// certificate. Returning non-zero overrides that error to success. Only
+// a missing CRL is waived: for an expired CRL WolfSSL reports
+// CRL_CERT_DATE_ERR without looking the serial up, so waiving it would
+// accept a certificate the expired CRL lists as revoked.
 static int
 wolfssl_crl_soft_fail_cb(
-    int /*ret*/,
-    WOLFSSL_CRL* /*crl*/,
-    WOLFSSL_CERT_MANAGER* /*cm*/,
-    void* /*ctx*/)
+    int ret, WOLFSSL_CRL* /*crl*/, WOLFSSL_CERT_MANAGER* /*cm*/, void* /*ctx*/)
 {
-    return 1; // override missing/unknown-status CRL error -> accept
+    return ret == CRL_MISSING ? 1 : 0;
 }
 #endif
 
@@ -238,7 +243,8 @@ wolfssl_verify_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
         }
     }
 
-    verify_context vc(store, der, der_len);
+    verify_context vc(
+        store, der, der_len, wolfSSL_X509_STORE_CTX_get_error_depth(store));
     return cd->verify_callback(preverified != 0, vc) ? 1 : 0;
 }
 #endif // WOLFSSL_ALWAYS_VERIFY_CB
@@ -291,6 +297,23 @@ public:
     // from the immutable protocol list. Installed per-session (client offer
     // / server candidates); caching it avoids rebuilding per connection.
     std::string alpn_list_;
+
+    // WolfSSL adds every CA certificate a peer sends, once it verifies,
+    // to the context's certificate manager, where later sessions would
+    // trust it without its validity dates and skip revocation checks
+    // for it. Handshake steps hold this shared; dropping the learned
+    // CAs holds it exclusively, so no step loses the intermediates it
+    // added before verifying the leaf.
+    std::shared_mutex chain_ca_mutex_;
+
+    void forget_peer_cas() noexcept
+    {
+        std::unique_lock lock(chain_ca_mutex_);
+        for (WOLFSSL_CTX* ctx : {client_ctx_, server_ctx_})
+            if (ctx)
+                std::ignore = wolfSSL_CertManagerUnloadIntermediateCerts(
+                    wolfSSL_CTX_GetCertManager(ctx));
+    }
 
     void apply_common_settings(WOLFSSL_CTX* ctx, tls_context_data const& cd)
     {
@@ -393,6 +416,8 @@ public:
 #endif
                     if (ca)
                         wc_FreeCertList(ca, nullptr);
+                    if (pkey)
+                        secure_erase(pkey, pkeySz);
                     XFREE(pkey, nullptr, DYNAMIC_TYPE_PKCS);
                     XFREE(cert, nullptr, DYNAMIC_TYPE_PKCS);
                 }
@@ -456,6 +481,7 @@ public:
                             ctx, der_buf.data(), der_len,
                             WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
                         setup_error_ = setup_error_ ? setup_error_ : 1;
+                    secure_erase(der_buf.data(), der_buf.size());
                 }
                 else
                 {
@@ -484,7 +510,9 @@ public:
                                 WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
                             setup_error_ = setup_error_ ? setup_error_ : 1;
                     }
+                    secure_erase(der_buf.data(), der_buf.size());
                 }
+                secure_erase(password);
             }
             else
             {
@@ -578,24 +606,15 @@ public:
         // is absent, engine::init fails closed instead).
         if (cd.revocation != tls_revocation_policy::disabled)
         {
-            if (wolfSSL_CTX_EnableCRL(ctx, WOLFSSL_CRL_CHECK) !=
+            // Every certificate in the chain: a revoked intermediate CA
+            // must not keep issuing trusted certificates.
+            if (wolfSSL_CTX_EnableCRL(
+                    ctx, WOLFSSL_CRL_CHECK | WOLFSSL_CRL_CHECKALL) !=
                 WOLFSSL_SUCCESS)
                 setup_error_ = setup_error_ ? setup_error_ : 1;
             for (auto const& crl : cd.crls)
-            {
-                auto const* buf =
-                    reinterpret_cast<unsigned char const*>(crl.data());
-                auto const sz = static_cast<long>(crl.size());
-                // Accept PEM or DER (the documented contract): try PEM, then
-                // DER. A supplied CRL that parses as neither must not be
-                // silently dropped, so record it for a fail-closed handshake.
-                if (wolfSSL_CTX_LoadCRLBuffer(
-                        ctx, buf, sz, WOLFSSL_FILETYPE_PEM) !=
-                        WOLFSSL_SUCCESS &&
-                    wolfSSL_CTX_LoadCRLBuffer(
-                        ctx, buf, sz, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS)
+                if (!load_crl(ctx, crl))
                     setup_error_ = setup_error_ ? setup_error_ : 1;
-            }
             // soft_fail tolerates an undeterminable revocation status (no CRL
             // loaded for a cert). Without this, WolfSSL's WOLFSSL_CRL_CHECK
             // hard-fails with CRL_MISSING; the callback downgrades that to
@@ -607,6 +626,50 @@ public:
         }
 #endif
     }
+
+#if defined(HAVE_CRL)
+    /** Load one CRL entry, PEM or DER, into @p ctx.
+
+        A PEM entry may hold several CRLs. WolfSSL parses only the first
+        of a buffer, so each block goes in on its own; one dropped would
+        leave its certificates' status unknown, which soft_fail accepts.
+        A block repeated within the entry is loaded once. WolfSSL keeps
+        one CRL per issuer: a higher CRL number replaces the held one,
+        anything else is rejected. The rejection fails the entry, since
+        skipping the CRL could drop revocations the held one lacks.
+
+        @return `false` if any CRL of the entry fails to load.
+    */
+    static bool load_crl(WOLFSSL_CTX* ctx, std::string_view crl) noexcept
+    {
+        auto load = [ctx](std::string_view s, int type) {
+            return wolfSSL_CTX_LoadCRLBuffer(
+                       ctx, reinterpret_cast<unsigned char const*>(s.data()),
+                       static_cast<long>(s.size()), type) == WOLFSSL_SUCCESS;
+        };
+
+        constexpr std::string_view begin = "-----BEGIN X509 CRL-----";
+        constexpr std::string_view end   = "-----END X509 CRL-----";
+        std::size_t pos                  = crl.find(begin);
+        if (pos == std::string_view::npos)
+            return load(crl, WOLFSSL_FILETYPE_PEM) ||
+                load(crl, WOLFSSL_FILETYPE_ASN1);
+        do
+        {
+            auto const stop = crl.find(end, pos);
+            if (stop == std::string_view::npos)
+                return false;
+            auto const next  = stop + end.size();
+            auto const block = crl.substr(pos, next - pos);
+            if (crl.substr(0, pos).find(block) == std::string_view::npos &&
+                !load(block, WOLFSSL_FILETYPE_PEM))
+                return false;
+            pos = crl.find(begin, next);
+        }
+        while (pos != std::string_view::npos);
+        return true;
+    }
+#endif
 
     explicit wolfssl_native_context(tls_context_data const& cd)
         : client_ctx_(nullptr)
@@ -772,6 +835,8 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
 {
     if (ssl_)
         return {};
+    if (is_empty_tls_context(ctx))
+        return std::make_error_code(std::errc::invalid_argument);
 
     auto& cd     = get_tls_context_data(ctx);
     auto* native = get_wolfssl_native_context(cd);
@@ -793,6 +858,7 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
             ? std::error_code(native->setup_error_, wolfssl_category())
             : std::make_error_code(std::errc::invalid_argument);
 
+    native_ = native;
     WOLFSSL_CTX* native_ctx =
         (role == tls_role::client) ? native->client_ctx_ : native->server_ctx_;
 
@@ -977,6 +1043,7 @@ engine::reset()
     in_len_                = 0;
     out_len_               = 0;
     received_close_notify_ = false;
+    shutdown_dropped_data_ = false;
 }
 
 void
@@ -998,12 +1065,24 @@ engine::perform(engine_op op, void* data, std::size_t len)
     switch (op)
     {
     case engine_op::handshake_client:
-        ret = wolfSSL_connect(ssl_);
-        break;
     case engine_op::handshake_server:
-        ret = wolfSSL_accept(ssl_);
+    {
+        {
+            std::shared_lock lock(native_->chain_ca_mutex_);
+            ret = op == engine_op::handshake_client ? wolfSSL_connect(ssl_)
+                                                    : wolfSSL_accept(ssl_);
+        }
+        int const herr =
+            ret == WOLFSSL_SUCCESS ? 0 : wolfSSL_get_error(ssl_, ret);
+        if (herr != WOLFSSL_ERROR_WANT_READ && herr != WOLFSSL_ERROR_WANT_WRITE)
+            native_->forget_peer_cas();
         break;
+    }
     case engine_op::read:
+        if (shutdown_dropped_data_)
+            return {
+                engine_want::done,
+                std::error_code(APP_DATA_READY, wolfssl_category()), 0};
         ret = wolfSSL_read(ssl_, data, static_cast<int>(len));
         break;
     case engine_op::write:
@@ -1070,6 +1149,7 @@ engine::perform(engine_op op, void* data, std::size_t len)
                        wolfSSL_read(ssl_, sink, sizeof(sink)) > 0)
                 {
                 }
+                shutdown_dropped_data_ = true;
                 return {
                     pending_output() > 0 ? engine_want::output_then_done
                                          : engine_want::done,

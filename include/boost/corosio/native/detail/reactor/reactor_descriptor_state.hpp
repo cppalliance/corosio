@@ -75,6 +75,15 @@ struct reactor_descriptor_state
     /// True if a write edge event arrived before an op was registered.
     bool write_ready = false;
 
+    /** The last exceptional event was urgent data, not a fault.
+
+        select reports pending urgent data as exceptional until a read
+        passes the mark, level-triggered, so it stops watching the
+        exceptional set for this fd until a read completes; otherwise
+        one urgent byte spins the loop while a read is parked.
+    */
+    bool urgent_pending = false;
+
     /// Event mask set during registration (no mutex needed).
     std::uint32_t registered_events = 0;
 
@@ -189,13 +198,12 @@ reactor_descriptor_state::invoke_deferred_io()
             ev |= reactor_event_read | reactor_event_write;
 
             // SO_ERROR clears on read, so take it only for a parked op
-            // that reports it. A readiness wait reports readiness and
-            // leaves the error for the next read or write to name, as
-            // asio does; reading it here with nothing to report it to
-            // would turn a reset into a clean EOF.
-            bool const reports_error =
-                read_op || write_op || connect_op || wait_error_op;
-            socklen_t len = sizeof(err);
+            // that reports it. A wait reports readiness and leaves the
+            // error for the next read or write to name; reading it here
+            // with nothing to report it to would turn a reset into a
+            // clean EOF.
+            bool const reports_error = read_op || write_op || connect_op;
+            socklen_t len            = sizeof(err);
             if (reports_error &&
                 ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
             {
@@ -209,6 +217,8 @@ reactor_descriptor_state::invoke_deferred_io()
             // write on that is wrong, so an I/O operation completes only
             // on a real (non-zero) error. wait(error) still names a code
             // below.
+            if (err == 0 && !wait_error_op)
+                urgent_pending = true;
         }
 
         if (ev & reactor_event_read)
@@ -227,7 +237,8 @@ reactor_descriptor_state::invoke_deferred_io()
                 }
                 else
                 {
-                    read_op = nullptr;
+                    read_op        = nullptr;
+                    urgent_pending = false;
                     local_ops.push(rd);
                 }
             }
@@ -252,7 +263,8 @@ reactor_descriptor_state::invoke_deferred_io()
                 }
                 else
                 {
-                    wait_read_op = nullptr;
+                    wait_read_op   = nullptr;
+                    urgent_pending = false;
                     local_ops.push(wo);
                 }
             }
@@ -325,10 +337,15 @@ reactor_descriptor_state::invoke_deferred_io()
         {
             if (wait_error_op)
             {
-                // wait(error) fired on the exceptional condition; name a
-                // code even when the kernel exposed none (e.g. urgent
-                // data leaves SO_ERROR == 0).
-                int const werr = err ? err : EIO;
+                // A socket's next read or write names the condition. A
+                // non-socket has no such operation to report a hangup,
+                // so the wait names EIO; SO_TYPE tells the two apart
+                // without consuming anything.
+                int werr      = 0;
+                int type      = 0;
+                socklen_t len = sizeof(type);
+                if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
+                    werr = (errno == ENOTSOCK) ? EIO : errno;
                 wait_error_op->complete(werr, 0);
                 local_ops.push(std::exchange(wait_error_op, nullptr));
             }
