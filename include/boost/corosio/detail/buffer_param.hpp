@@ -377,7 +377,12 @@ public:
 
         @param bs The buffer sequence to adapt.
     */
-    template<capy::ConstBufferSequence BS>
+    // The same-type guard must come first: copying a buffer_param would
+    // otherwise ask whether buffer_param is a ConstBufferSequence, which
+    // asks whether it is copy constructible, which recurses.
+    template<class BS>
+        requires(!std::is_same_v<BS, buffer_param>) &&
+        capy::ConstBufferSequence<BS>
     buffer_param(BS const& bs) noexcept
     {
         using seq_type = std::remove_cvref_t<BS>;
