@@ -1547,6 +1547,120 @@ void test_prefilled_socket_fastpath_benchmark()
               << " ns/op (allocs=" << fn_op_allocs << ")\n";
 }
 
+// Supplies a pmr allocator and records the frame allocator installed when
+// it is called. A coroutine it starts there must not take its frame from
+// that allocator, which the frame can outlive.
+struct frame_allocator_probe
+{
+    using receiver_concept = ex::receiver_t;
+
+    using executor_type = corosio::io_context::executor_type;
+
+    struct env_t
+    {
+        executor_type ctx_ex;
+        std::pmr::polymorphic_allocator<std::byte> alloc;
+
+        auto query(corosio_exec::get_context_executor_t const&) const noexcept
+            -> executor_type const&
+        {
+            return ctx_ex;
+        }
+
+        auto query(ex::get_allocator_t const&) const noexcept
+            -> std::pmr::polymorphic_allocator<std::byte>
+        {
+            return alloc;
+        }
+    };
+
+    env_t env;
+    std::pmr::memory_resource** seen;
+    bool* called;
+
+    auto get_env() const noexcept -> env_t
+    {
+        return env;
+    }
+
+    void record() noexcept
+    {
+        *seen = capy::get_current_frame_allocator();
+        *called = true;
+    }
+
+    void set_value() && noexcept { record(); }
+    void set_error(std::error_code) && noexcept { record(); }
+    void set_error(std::exception_ptr) && noexcept { record(); }
+    void set_stopped() && noexcept { record(); }
+};
+
+void test_receiver_runs_without_frame_allocator()
+{
+    std::pmr::monotonic_buffer_resource arena;
+    std::pmr::polymorphic_allocator<std::byte> alloc(&arena);
+    auto* outer = std::pmr::new_delete_resource();
+
+    // 4d-1: completion inside start(), where the bridge installs the
+    // receiver's allocator for frames made during await_suspend
+    {
+        corosio::io_context ioc;
+        std::pmr::memory_resource* seen = &arena;
+        bool called = false;
+        auto op = ex::connect(
+            corosio_exec::async_delay(std::chrono::milliseconds(0)),
+            frame_allocator_probe{
+                {ioc.get_executor(), alloc}, &seen, &called});
+        capy::set_current_frame_allocator(outer);
+        ex::start(op);
+        corosio_exec::check(called && seen == nullptr);
+        corosio_exec::check(capy::get_current_frame_allocator() == outer);
+    }
+
+    // 4d-2: completion after the delay is posted and run
+    {
+        corosio::io_context ioc;
+        std::pmr::memory_resource* seen = &arena;
+        bool called = false;
+        auto op = ex::connect(
+            corosio_exec::async_delay(std::chrono::milliseconds(1)),
+            frame_allocator_probe{
+                {ioc.get_executor(), alloc}, &seen, &called});
+        capy::set_current_frame_allocator(outer);
+        ex::start(op);
+        ioc.run();
+        corosio_exec::check(called && seen == nullptr);
+        corosio_exec::check(capy::get_current_frame_allocator() == outer);
+    }
+
+    // 4d-3: completion from an in-place abandon when the io_context is
+    // destroyed with the delay still pending, by a caller that has the
+    // receiver's allocator installed
+    {
+        using op_t = decltype(ex::connect(
+            corosio_exec::async_delay(std::chrono::seconds(60)),
+            std::declval<frame_allocator_probe>()));
+        std::pmr::memory_resource* seen = &arena;
+        bool called = false;
+        corosio_exec::lazy_op<op_t> op;
+        {
+            corosio::io_context ioc;
+            ex::start(op.emplace_from([&] {
+                return ex::connect(
+                    corosio_exec::async_delay(std::chrono::seconds(60)),
+                    frame_allocator_probe{
+                        {ioc.get_executor(), alloc}, &seen, &called});
+            }));
+            capy::set_current_frame_allocator(&arena);
+        }
+        corosio_exec::check(called && seen == nullptr);
+        corosio_exec::check(capy::get_current_frame_allocator() == &arena);
+    }
+
+    capy::set_current_frame_allocator(nullptr);
+    std::cout << "[Demo 4d] receivers run without the chain's frame allocator\n";
+}
+
 } // namespace
 
 int main()
@@ -1554,5 +1668,6 @@ int main()
     test_pmr_propagation_and_foreign_scheduler();
     test_sizeof_and_allocation_audit();
     test_prefilled_socket_fastpath_benchmark();
+    test_receiver_runs_without_frame_allocator();
     return EXIT_SUCCESS;
 }
