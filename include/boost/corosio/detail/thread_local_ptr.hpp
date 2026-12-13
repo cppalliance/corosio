@@ -15,15 +15,6 @@
 
 #include <type_traits>
 
-// Detect thread-local storage mechanism
-#if !defined(BOOST_COROSIO_TLS_KEYWORD)
-#if defined(_MSC_VER)
-#define BOOST_COROSIO_TLS_KEYWORD __declspec(thread)
-#elif defined(__GNUC__) || defined(__clang__)
-#define BOOST_COROSIO_TLS_KEYWORD __thread
-#endif
-#endif
-
 namespace boost::corosio::detail {
 
 /** A thread-local pointer.
@@ -36,9 +27,9 @@ namespace boost::corosio::detail {
     The storage is static per type T. All instances of
     `thread_local_ptr<T>` share the same underlying slot.
 
-    The implementation uses the most efficient available mechanism:
-    1. Compiler keyword (__declspec(thread) or __thread) - enforces POD
-    2. C++11 thread_local (fallback)
+    The pointer uses C++20 `inline static constinit thread_local`,
+    guaranteeing constant initialization with no dynamic TLS init
+    guard across MSVC, GCC, and Clang.
 
     @tparam T The pointed-to type.
 
@@ -69,17 +60,10 @@ namespace boost::corosio::detail {
     before threads exit to avoid memory leaks.
 */
 template<class T>
-class thread_local_ptr;
-
-#if defined(BOOST_COROSIO_TLS_KEYWORD)
-
-// Use compiler-specific keyword (__declspec(thread) or __thread)
-// Most efficient: static linkage, no dynamic init, enforces POD
-
-template<class T>
 class thread_local_ptr
 {
-    static BOOST_COROSIO_TLS_KEYWORD T* ptr_;
+    BOOST_COROSIO_SYMBOL_VISIBLE inline static constinit thread_local T* ptr_ =
+        nullptr;
 
 public:
     thread_local_ptr()  = default;
@@ -137,61 +121,6 @@ public:
         return p;
     }
 };
-
-template<class T>
-BOOST_COROSIO_SYMBOL_VISIBLE BOOST_COROSIO_TLS_KEYWORD T*
-    thread_local_ptr<T>::ptr_ = nullptr;
-
-#else
-
-// Use C++11 thread_local keyword (fallback)
-
-template<class T>
-class thread_local_ptr
-{
-    static thread_local T* ptr_;
-
-public:
-    thread_local_ptr()  = default;
-    ~thread_local_ptr() = default;
-
-    thread_local_ptr(thread_local_ptr const&)            = delete;
-    thread_local_ptr& operator=(thread_local_ptr const&) = delete;
-
-    T* get() const noexcept
-    {
-        return ptr_;
-    }
-
-    void set(T* p) noexcept
-    {
-        ptr_ = p;
-    }
-
-    T& operator*() const noexcept
-    {
-        return *ptr_;
-    }
-
-    T* operator->() const noexcept
-        requires std::is_class_v<T>
-    {
-        return ptr_;
-    }
-
-    // NOLINTNEXTLINE(misc-unconventional-assign-operator)
-    T* operator=(T* p) noexcept
-    {
-        ptr_ = p;
-        return p;
-    }
-};
-
-template<class T>
-BOOST_COROSIO_SYMBOL_VISIBLE thread_local T* thread_local_ptr<T>::ptr_ =
-    nullptr;
-
-#endif
 
 } // namespace boost::corosio::detail
 
