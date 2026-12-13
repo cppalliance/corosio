@@ -434,10 +434,8 @@ struct epoll_faults
     */
     void testServerBackoffOnForeignExecutor()
     {
-        // Outlives ioc: sessions left queued at shutdown were allocated
-        // through the pool's frame allocator.
-        capy::thread_pool pool(1);
         io_context ioc(epoll);
+        capy::thread_pool pool(1);
         std::atomic<int> served{0};
 
         class closing_worker : public tcp_server::worker_base
@@ -461,11 +459,13 @@ struct epoll_faults
 
             void run(tcp_server::launcher launch) override
             {
-                served_.fetch_add(1);
                 launch(ctx_.get_executor(), [](tcp_socket* s) -> capy::task<> {
                     s->close();
                     co_return;
                 }(&sock_));
+                // Counted only once the session holds work on ctx_, so
+                // the driver's stop cannot let ioc.run() return first.
+                served_.fetch_add(1);
             }
         };
 
