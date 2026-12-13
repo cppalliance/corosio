@@ -791,7 +791,7 @@ public:
     {
         // The innermost scheduler answers the common case without a
         // virtual call or a frame walk.
-        return detail::running_scheduler.get() == ctx_->sched_ ||
+        return detail::running_scheduler == ctx_->sched_ ||
             ctx_->sched_->running_in_this_thread();
     }
 

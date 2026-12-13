@@ -14,7 +14,6 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/except.hpp>
-#include <boost/corosio/detail/thread_local_ptr.hpp>
 
 #include <boost/capy/ex/work.hpp>
 #include <boost/capy/ex/execution_context.hpp>
@@ -238,7 +237,8 @@ private:
     here with one compare. Nested runs of other schedulers are still
     answered by the scheduler's own frame stack.
 */
-inline thread_local_ptr<scheduler const> running_scheduler;
+BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local scheduler const*
+    running_scheduler = nullptr;
 
 /** RAII guard marking a scheduler as innermost on this thread.
 
@@ -251,15 +251,15 @@ class running_scheduler_guard
 public:
     /// Construct the guard, making @p s the innermost scheduler.
     explicit running_scheduler_guard(scheduler const* s) noexcept
-        : prev_(running_scheduler.get())
+        : prev_(running_scheduler)
     {
-        running_scheduler.set(s);
+        running_scheduler = s;
     }
 
     /// Destroy the guard, restoring the previous innermost scheduler.
     ~running_scheduler_guard()
     {
-        running_scheduler.set(prev_);
+        running_scheduler = prev_;
     }
 
     running_scheduler_guard(running_scheduler_guard const&)            = delete;

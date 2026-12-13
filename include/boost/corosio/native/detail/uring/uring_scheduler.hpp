@@ -25,7 +25,6 @@
 #include <boost/corosio/detail/except.hpp>
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
-#include <boost/corosio/detail/thread_local_ptr.hpp>
 #include <boost/corosio/detail/timer_service.hpp>
 #include <boost/corosio/native/detail/uring/uring_op.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
@@ -979,7 +978,7 @@ uring_scheduler::interrupt_reactor() const noexcept
 
     // Under unsafe_io a single thread runs the ring; when that thread is
     // the caller it is not in a kernel wait.
-    if (!reactor_io_locking_ && running_scheduler.get() == this)
+    if (!reactor_io_locking_ && running_scheduler == this)
         return;
 
     std::uint64_t v = 1;
@@ -1075,12 +1074,13 @@ struct uring_scheduler_frame
     }
 };
 
-inline thread_local_ptr<uring_scheduler_frame> tl_running_scheduler_frame_;
+BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local uring_scheduler_frame*
+    tl_running_scheduler_frame_ = nullptr;
 
 inline uring_scheduler_frame*
 uring_find_frame(uring_scheduler const* self) noexcept
 {
-    for (auto* f = tl_running_scheduler_frame_.get(); f != nullptr; f = f->prev)
+    for (auto* f = tl_running_scheduler_frame_; f != nullptr; f = f->prev)
     {
         if (f->sched == self)
             return f;
@@ -1094,20 +1094,17 @@ struct uring_run_guard
     running_scheduler_guard running_;
 
     explicit uring_run_guard(uring_scheduler const* self) noexcept
-        : frame_(
-              self,
-              tl_running_scheduler_frame_.get(),
-              self->inline_budget_max())
+        : frame_(self, tl_running_scheduler_frame_, self->inline_budget_max())
         , running_(self)
     {
-        tl_running_scheduler_frame_.set(&frame_);
+        tl_running_scheduler_frame_ = &frame_;
         self->runner_entered();
     }
 
     ~uring_run_guard() noexcept
     {
         frame_.sched->runner_exited();
-        tl_running_scheduler_frame_.set(frame_.prev);
+        tl_running_scheduler_frame_ = frame_.prev;
     }
 };
 

@@ -17,7 +17,6 @@
 
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/corosio/detail/scheduler_op.hpp>
-#include <boost/corosio/detail/thread_local_ptr.hpp>
 #include <boost/corosio/detail/timer_service.hpp>
 #include <boost/corosio/native/detail/reactor/reactor_defer_policy.hpp>
 
@@ -106,13 +105,14 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE reactor_scheduler_context
 };
 
 /// Thread-local context stack for reactor schedulers.
-inline thread_local_ptr<reactor_scheduler_context> reactor_context_stack;
+BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local reactor_scheduler_context*
+    reactor_context_stack = nullptr;
 
 /// Find the context frame for a scheduler on this thread.
 inline reactor_scheduler_context*
 reactor_find_context(reactor_scheduler const* self) noexcept
 {
-    for (auto* c = reactor_context_stack.get(); c != nullptr; c = c->next)
+    for (auto* c = reactor_context_stack; c != nullptr; c = c->next)
     {
         if (c->key == self)
             return c;
@@ -447,10 +447,10 @@ struct reactor_thread_context_guard
     /// Construct the guard, pushing a frame for @a sched.
     explicit reactor_thread_context_guard(
         reactor_scheduler const* sched) noexcept
-        : frame_(sched, reactor_context_stack.get())
+        : frame_(sched, reactor_context_stack)
         , running_(sched)
     {
-        reactor_context_stack.set(&frame_);
+        reactor_context_stack = &frame_;
     }
 
     /** Destroy the guard, popping the frame.
@@ -461,7 +461,7 @@ struct reactor_thread_context_guard
     */
     ~reactor_thread_context_guard() noexcept
     {
-        reactor_context_stack.set(frame_.next);
+        reactor_context_stack = frame_.next;
     }
 };
 

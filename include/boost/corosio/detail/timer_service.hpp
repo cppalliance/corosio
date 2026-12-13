@@ -17,7 +17,6 @@
 #include <boost/corosio/detail/object_pool.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
-#include <boost/corosio/detail/thread_local_ptr.hpp>
 #include <boost/capy/error.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
@@ -284,7 +283,8 @@ private:
 // take the pool lock to move it in and out of live tracking.
 // Cleared by timer_service_invalidate_cache() during shutdown.
 
-inline thread_local_ptr<timer::implementation> tl_cached_impl;
+BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local timer::implementation*
+    tl_cached_impl = nullptr;
 
 // The POD TLS slot above never runs destructors, so a short-lived
 // run() thread would leak its cached impl. Each push arms this
@@ -297,8 +297,8 @@ struct tl_cache_owner
 {
     ~tl_cache_owner()
     {
-        delete tl_cached_impl.get();
-        tl_cached_impl.set(nullptr);
+        delete tl_cached_impl;
+        tl_cached_impl = nullptr;
     }
 };
 
@@ -311,10 +311,10 @@ arm_tl_cache_cleanup() noexcept
 inline timer::implementation*
 try_pop_tl_cache(timer_service* svc) noexcept
 {
-    auto* impl = tl_cached_impl.get();
+    auto* impl = tl_cached_impl;
     if (impl)
     {
-        tl_cached_impl.set(nullptr);
+        tl_cached_impl = nullptr;
         if (impl->svc_ == svc)
             return impl;
         // Stale impl from a destroyed service
@@ -326,10 +326,10 @@ try_pop_tl_cache(timer_service* svc) noexcept
 inline bool
 try_push_tl_cache(timer::implementation* impl) noexcept
 {
-    if (!tl_cached_impl.get())
+    if (!tl_cached_impl)
     {
         arm_tl_cache_cleanup();
-        tl_cached_impl.set(impl);
+        tl_cached_impl = impl;
         return true;
     }
     return false;
@@ -338,8 +338,8 @@ try_push_tl_cache(timer::implementation* impl) noexcept
 inline void
 timer_service_invalidate_cache() noexcept
 {
-    delete tl_cached_impl.get();
-    tl_cached_impl.set(nullptr);
+    delete tl_cached_impl;
+    tl_cached_impl = nullptr;
 }
 
 // timer_service out-of-class member function definitions

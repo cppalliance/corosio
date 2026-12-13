@@ -32,7 +32,6 @@
 #include <boost/corosio/detail/timer_service.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
 #include <boost/corosio/detail/except.hpp>
-#include <boost/corosio/detail/thread_local_ptr.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -233,7 +232,8 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE scheduler_context
     scheduler_context* next;
 };
 
-inline thread_local_ptr<scheduler_context> context_stack;
+BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local scheduler_context*
+    context_stack = nullptr;
 
 struct thread_context_guard
 {
@@ -241,15 +241,15 @@ struct thread_context_guard
     running_scheduler_guard running_;
 
     explicit thread_context_guard(win_scheduler const* ctx) noexcept
-        : frame_{ctx, context_stack.get()}
+        : frame_{ctx, context_stack}
         , running_(ctx)
     {
-        context_stack.set(&frame_);
+        context_stack = &frame_;
     }
 
     ~thread_context_guard() noexcept
     {
-        context_stack.set(frame_.next);
+        context_stack = frame_.next;
     }
 };
 
@@ -386,7 +386,7 @@ win_scheduler::post(capy::work_item&& w) const
 inline bool
 win_scheduler::running_in_this_thread() const noexcept
 {
-    for (auto* c = iocp::context_stack.get(); c != nullptr; c = c->next)
+    for (auto* c = iocp::context_stack; c != nullptr; c = c->next)
         if (c->key == this)
             return true;
     return false;
