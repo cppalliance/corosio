@@ -200,8 +200,6 @@ struct bounded_run_test
         std::ignore = ioc.poll();
         BOOST_TEST(!resumed);
 
-        // Wait outside the context for the byte to be readable, so the
-        // poll below is certain to find it.
         char const c = 'x';
         BOOST_TEST_EQ(::send(s2.native_handle(), &c, 1, 0), 1);
         pollfd pfd{};
@@ -209,8 +207,18 @@ struct bounded_run_test
         pfd.events = POLLIN;
         BOOST_TEST_EQ(::poll(&pfd, 1, -1), 1);
 
-        ioc.restart();
-        std::ignore = one ? ioc.poll_one() : ioc.poll();
+        // On Darwin ::poll can report the byte before kqueue does, so one
+        // pass may find nothing. Without the fix, no number of polls
+        // completes the read.
+        auto const deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!resumed && std::chrono::steady_clock::now() < deadline)
+        {
+            ioc.restart();
+            std::ignore = one ? ioc.poll_one() : ioc.poll();
+            if (!resumed)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         BOOST_TEST(resumed);
         BOOST_TEST(!rec);
     }
