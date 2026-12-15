@@ -402,6 +402,116 @@ struct repost_awaitable
     void await_resume() const noexcept {}
 };
 
+// Runs to completion without an owner; between iterations its handle
+// lives in a parking_lot.
+struct eager_coro
+{
+    struct promise_type
+    {
+        eager_coro get_return_object() noexcept
+        {
+            return {};
+        }
+
+        std::suspend_never initial_suspend() noexcept
+        {
+            return {};
+        }
+
+        std::suspend_never final_suspend() noexcept
+        {
+            return {};
+        }
+
+        void return_void() {}
+
+        void unhandled_exception()
+        {
+            std::terminate();
+        }
+    };
+};
+
+struct parking_lot
+{
+    std::atomic<void*> addr{nullptr};
+
+    BOOST_CAPY_NOINLINE void park(std::coroutine_handle<> h)
+    {
+        addr.store(h.address(), std::memory_order_release);
+    }
+
+    std::coroutine_handle<> take() noexcept
+    {
+        void* p;
+        while (!(p = addr.exchange(nullptr, std::memory_order_acquire)))
+            std::this_thread::yield();
+        return std::coroutine_handle<>::from_address(p);
+    }
+};
+
+struct park_awaitable
+{
+    parking_lot* lot;
+
+    bool await_ready() const noexcept
+    {
+        return false;
+    }
+
+    void await_suspend(std::coroutine_handle<> h)
+    {
+        lot->park(h);
+    }
+
+    void await_resume() const noexcept {}
+};
+
+BOOST_CAPY_NOINLINE bool
+outlined_running_in_this_thread(io_context::executor_type const& ex) noexcept
+{
+    return ex.running_in_this_thread();
+}
+
+// A TLS read at the head of a loop lets the optimizer hoist its address
+// above the first suspension (llvm/llvm-project#81937).
+inline eager_coro
+check_running_loop(
+    io_context::executor_type ex,
+    parking_lot* lot,
+    bool* inlined,
+    bool* outlined,
+    int n)
+{
+    for (int i = 0;;)
+    {
+        inlined[i]  = ex.running_in_this_thread();
+        outlined[i] = outlined_running_in_this_thread(ex);
+        if (++i == n)
+            break;
+        co_await park_awaitable{lot};
+    }
+}
+
+// Parks until it runs on ex's thread. The TLS read is the loop's exit
+// test, the shape loop rotation hoisted (llvm/llvm-project#81937).
+inline eager_coro
+wait_for_context(
+    io_context::executor_type ex,
+    parking_lot* lot,
+    int n,
+    int* rounds,
+    std::atomic<bool>* finished)
+{
+    while (!ex.running_in_this_thread())
+    {
+        if (++*rounds == n)
+            break;
+        co_await park_awaitable{lot};
+    }
+    finished->store(true);
+}
+
 // Keeps the ready queue non-empty until `done` is set.
 inline counter_coro
 spin_until(io_context::executor_type ex, bool const& done)
@@ -1370,6 +1480,73 @@ struct io_context_test
         BOOST_TEST(during == true);
     }
 
+    void testRunningInThisThreadAcrossThreadHops()
+    {
+        constexpr int n = 4;
+        io_context a(Backend);
+        io_context b(Backend);
+        auto exa          = a.get_executor();
+        bool inlined[n]   = {};
+        bool outlined[n]  = {};
+        parking_lot lot;
+
+        // a's thread stays inside run(), so a remains its innermost
+        // scheduler while the coroutine resumes here inside b.run().
+        exa.on_work_started();
+        std::thread ta([&] { a.run(); });
+        post_fn(exa, [&] {
+            check_running_loop(exa, &lot, inlined, outlined, n);
+        });
+        for (int i = 1; i < n; ++i)
+        {
+            b.get_executor().post(lot.take());
+            b.run();
+            b.restart();
+        }
+        exa.on_work_finished();
+        ta.join();
+
+        BOOST_TEST(outlined[0]);
+        for (int i = 1; i < n; ++i)
+            BOOST_TEST(!outlined[i]);
+        for (int i = 0; i < n; ++i)
+            BOOST_TEST(inlined[i] == outlined[i]);
+    }
+
+    void testRunningInThisThreadLoopCondition()
+    {
+        constexpr int n = 4;
+        io_context b(Backend);
+        auto exb = b.get_executor();
+        parking_lot lot;
+        int rounds = 0;
+        std::atomic<bool> in_run{false};
+        std::atomic<bool> finished{false};
+
+        // The coroutine starts on t1 before t1 runs b, then resumes only
+        // here, where b never runs, so every round must see false.
+        exb.on_work_started();
+        std::thread t1([&] {
+            wait_for_context(exb, &lot, n, &rounds, &finished);
+            b.run();
+        });
+        post_fn(exb, [&] { in_run = true; });
+        auto h = lot.take();
+        while (!in_run)
+            std::this_thread::yield();
+        for (;;)
+        {
+            h.resume();
+            if (finished)
+                break;
+            h = lot.take();
+        }
+        exb.on_work_finished();
+        t1.join();
+
+        BOOST_TEST(rounds == n);
+    }
+
     void testMultithreaded()
     {
         io_context ioc(Backend);
@@ -1785,6 +1962,8 @@ struct io_context_test
         testRunOneForWithOutstandingWork();
         testRunForWithLaterTimer();
         testExecutorRunningInThisThread();
+        testRunningInThisThreadAcrossThreadHops();
+        testRunningInThisThreadLoopCondition();
         testMultithreaded();
         testHintOneIsThreadSafe();
         testHintOneWakesPeers();
