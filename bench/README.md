@@ -11,9 +11,10 @@
 All suites build into a single `corosio_bench` binary, selected at
 runtime via `--library`. Categories: `io_context`, `socket_throughput`,
 `socket_latency`, `http_server`, `accept_churn`, `fan_out`,
-`local_socket_throughput`, `local_socket_latency` (the last two are POSIX
-only). Run `corosio_bench --list` for the exact set of benchmarks in each
-category on your build — some are gated by backend or platform.
+`socket_wait`, `local_socket_throughput`, `local_socket_latency` (the
+last two are POSIX only). Run `corosio_bench --list` for the exact set of
+benchmarks in each category on your build — some are gated by backend or
+platform.
 
 ## Building
 
