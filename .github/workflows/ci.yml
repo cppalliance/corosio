@@ -159,11 +159,15 @@ jobs:
           ref: ${{ steps.capy-ref.outputs.ref }}
           path: capy-root
 
+      # clang64 links against UCRT, so its TLS libraries come from the same
+      # MSYS2 environment rather than mingw64 or the vcpkg mingw triplet.
       - name: Setup MSYS2 (MinGW Clang)
-        if: matrix.compiler == 'mingw'
+        if: matrix.msys2 == 'clang64'
         shell: bash
         run: |
-          /c/msys64/usr/bin/pacman.exe -S --noconfirm mingw-w64-clang-x86_64-clang
+          /c/msys64/usr/bin/pacman.exe -S --noconfirm \
+            mingw-w64-clang-x86_64-clang \
+            ${{ !matrix.execution && 'mingw-w64-clang-x86_64-openssl mingw-w64-clang-x86_64-wolfssl' || '' }}
           echo "C:/msys64/clang64/bin" >> "$GITHUB_PATH"
 
       - name: Clone Boost
@@ -235,7 +239,7 @@ jobs:
       #   - Linux: system libssl-dev
       # ARM builds skip vcpkg/WolfSSL (no container support, system libssl-dev still available)
       - name: Create vcpkg.json
-        if: ${{ !contains(matrix.runs-on, 'arm') && !matrix.execution }}
+        if: ${{ !contains(matrix.runs-on, 'arm') && !matrix.execution && !matrix.msys2 }}
         shell: bash
         run: |
           cat > corosio-root/vcpkg.json << 'EOF'
@@ -282,7 +286,7 @@ jobs:
       # Install OpenSSL for MinGW via MSYS2 (pre-built, fast)
       # MSVC uses the pre-installed OpenSSL at C:\Program Files\OpenSSL
       - name: Install OpenSSL (MinGW)
-        if: ${{ matrix.compiler == 'mingw' && !matrix.execution }}
+        if: ${{ matrix.compiler == 'mingw' && !matrix.execution && !matrix.msys2 }}
         shell: bash
         run: |
           C:/msys64/usr/bin/pacman.exe -S --noconfirm mingw-w64-x86_64-openssl
@@ -290,7 +294,7 @@ jobs:
           echo "C:/msys64/mingw64/bin" >> $GITHUB_PATH
 
       - name: Setup vcpkg
-        if: ${{ !contains(matrix.runs-on, 'arm') && !matrix.execution }}
+        if: ${{ !contains(matrix.runs-on, 'arm') && !matrix.execution && !matrix.msys2 }}
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: ${{ github.workspace }}/vcpkg
@@ -303,7 +307,7 @@ jobs:
       # the boost_corosio_openssl/wolfssl targets become <build>no and the TLS
       # tests are skipped.
       - name: Set vcpkg paths (Windows)
-        if: ${{ matrix.windows && !contains(matrix.runs-on, 'arm') && !matrix.execution }}
+        if: ${{ matrix.windows && !contains(matrix.runs-on, 'arm') && !matrix.execution && !matrix.msys2 }}
         id: vcpkg-paths-windows
         shell: bash
         run: |
@@ -381,6 +385,20 @@ jobs:
           fi
           echo "CMAKE_OPENSSL_ROOT=${openssl_root}" >> $GITHUB_ENV
 
+      - name: Set TLS paths (MSYS2)
+        if: ${{ matrix.msys2 && !matrix.execution }}
+        id: tls-paths-msys2
+        shell: bash
+        run: |
+          root="C:/msys64/${{ matrix.msys2 }}"
+          echo "openssl_root=${root}" >> $GITHUB_OUTPUT
+          echo "openssl_libpath=${root}/lib" >> $GITHUB_OUTPUT
+          echo "WOLFSSL_INCLUDE=${root}/include" >> $GITHUB_ENV
+          echo "WOLFSSL_LIBRARY_PATH=${root}/lib" >> $GITHUB_ENV
+          echo "CMAKE_WOLFSSL_INCLUDE=${root}/include" >> $GITHUB_ENV
+          echo "CMAKE_WOLFSSL_LIBRARY=${root}/lib/libwolfssl.dll.a" >> $GITHUB_ENV
+          echo "CMAKE_OPENSSL_ROOT=${root}" >> $GITHUB_ENV
+
       - name: Set vcpkg paths (Linux)
         if: ${{ matrix.linux && !contains(matrix.runs-on, 'arm') && !matrix.execution }}
         id: vcpkg-paths-linux
@@ -453,8 +471,8 @@ jobs:
         if: ${{ matrix.windows && !contains(matrix.runs-on, 'arm') && !matrix.standalone-cmake && !matrix.coverage && !matrix.time-trace && !matrix.superproject-cmake && !matrix.clang-tidy }}
         shell: bash
         run: |
-          openssl_root="${{ steps.vcpkg-paths-windows.outputs.openssl_root }}"
-          openssl_libpath="${{ steps.vcpkg-paths-windows.outputs.openssl_libpath }}"
+          openssl_root="${{ steps.vcpkg-paths-windows.outputs.openssl_root || steps.tls-paths-msys2.outputs.openssl_root }}"
+          openssl_libpath="${{ steps.vcpkg-paths-windows.outputs.openssl_libpath || steps.tls-paths-msys2.outputs.openssl_libpath }}"
           triplet="${{ matrix.vcpkg-triplet }}"
 
           echo "OpenSSL root: ${openssl_root}"
@@ -465,7 +483,7 @@ jobs:
           {
             echo "# OpenSSL configuration for B2 (system-installed)"
             echo "# WolfSSL uses WOLFSSL_INCLUDE and WOLFSSL_LIBRARY_PATH env vars"
-            if [[ "${triplet}" == *"mingw"* ]]; then
+            if [[ "${triplet}" == *"mingw"* || "${{ matrix.compiler }}" == "mingw" ]]; then
               # MinGW: OpenSSL from MSYS2, default lib names work
               echo "using openssl : : <include>\"${openssl_root}/include\" <search>\"${openssl_libpath}\" ;"
             else

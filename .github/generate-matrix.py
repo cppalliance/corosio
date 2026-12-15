@@ -74,6 +74,8 @@ def make_entry(compiler_family, spec, **overrides):
         entry["vcpkg-triplet"] = spec["vcpkg_triplet"]
     if spec.get("msvc_toolset"):
         entry["msvc-toolset"] = spec["msvc_toolset"]
+    if spec.get("msys2"):
+        entry["msys2"] = spec["msys2"]
 
     # CMake builds only on earliest/latest compilers, unless explicitly disabled
     if spec.get("build_cmake") is False:
@@ -96,11 +98,13 @@ def generate_name(compiler_family, entry):
         "gcc": "GCC",
         "clang": "Clang",
         "msvc": "MSVC",
-        "mingw": "MinGW Clang",
+        "mingw": "MinGW",
         "clang-cl": "Clang-CL",
         "apple-clang": "Apple-Clang",
     }
     prefix = name_map.get(compiler_family, compiler_family)
+    if compiler_family == "mingw":
+        prefix += " Clang" if "clang" in entry.get("cxx", "") else " GCC"
 
     version = entry["version"]
     if version != "*":

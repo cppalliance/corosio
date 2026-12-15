@@ -35,7 +35,7 @@ target_link_libraries(my_app Boost::corosio)
 ## Requirements
 
 - CMake 3.14 or later
-- C++20 compiler (GCC 12+, Clang 17+, MSVC 14.34+)
+- C++20 compiler (GCC 12+, Clang 17+, MSVC 14.44+)
 - Ninja (recommended) or other CMake generator
 
 ## License

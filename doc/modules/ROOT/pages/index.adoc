@@ -84,10 +84,11 @@ and xref:4.guide/4b.concurrent-programming.adoc[Concurrent Programming] for back
 
 * GCC 12+
 * Clang 17+
-* Apple Clang (latest Xcode on macOS 14, 15, 26)
-* MSVC 14.34+ (Visual Studio 2022 17.4+)
+* Apple Clang (macOS 15+)
+* MSVC 14.44+ (Visual Studio 2022 17.14+)
 * Clang-CL (Visual Studio 2022)
-* MinGW (latest)
+* MinGW GCC and MinGW Clang (MSYS2)
+* Clang on FreeBSD 14.3 and 15.0
 
 === Platform Support
 
