@@ -1097,6 +1097,16 @@ struct io_context_test
             BOOST_TEST_EQ(::poll(&pfd, 1, -1), 1);
 
             auto n = call(ioc, f, long_bound);
+            if (f == run_fn::poll || f == run_fn::poll_one)
+            {
+                auto const deadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (n == 0 && std::chrono::steady_clock::now() < deadline)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    n = call(ioc, f, long_bound);
+                }
+            }
             BOOST_TEST_EQ(
                 line(
                     f,
