@@ -403,17 +403,19 @@ struct repost_awaitable
 };
 
 // Runs to completion without an owner; between iterations its handle
-// lives in a parking_lot.
-struct eager_coro
+// lives in a parking_lot. Starts suspended so its ramp returns before the
+// frame moves to another thread: GCC's ramp updates a non-atomic frame
+// refcount after the body first suspends.
+struct parked_coro
 {
     struct promise_type
     {
-        eager_coro get_return_object() noexcept
+        parked_coro get_return_object() noexcept
         {
-            return {};
+            return {std::coroutine_handle<promise_type>::from_promise(*this)};
         }
 
-        std::suspend_never initial_suspend() noexcept
+        std::suspend_always initial_suspend() noexcept
         {
             return {};
         }
@@ -430,6 +432,8 @@ struct eager_coro
             std::terminate();
         }
     };
+
+    std::coroutine_handle<promise_type> h;
 };
 
 struct parking_lot
@@ -475,7 +479,7 @@ outlined_running_in_this_thread(io_context::executor_type const& ex) noexcept
 
 // A TLS read at the head of a loop lets the optimizer hoist its address
 // above the first suspension (llvm/llvm-project#81937).
-inline eager_coro
+inline parked_coro
 check_running_loop(
     io_context::executor_type ex,
     parking_lot* lot,
@@ -495,7 +499,7 @@ check_running_loop(
 
 // Parks until it runs on ex's thread. The TLS read is the loop's exit
 // test, the shape loop rotation hoisted (llvm/llvm-project#81937).
-inline eager_coro
+inline parked_coro
 wait_for_context(
     io_context::executor_type ex,
     parking_lot* lot,
@@ -1495,7 +1499,7 @@ struct io_context_test
         exa.on_work_started();
         std::thread ta([&] { a.run(); });
         post_fn(exa, [&] {
-            check_running_loop(exa, &lot, inlined, outlined, n);
+            check_running_loop(exa, &lot, inlined, outlined, n).h.resume();
         });
         for (int i = 1; i < n; ++i)
         {
@@ -1527,7 +1531,7 @@ struct io_context_test
         // here, where b never runs, so every round must see false.
         exb.on_work_started();
         std::thread t1([&] {
-            wait_for_context(exb, &lot, n, &rounds, &finished);
+            wait_for_context(exb, &lot, n, &rounds, &finished).h.resume();
             b.run();
         });
         post_fn(exb, [&] { in_run = true; });
