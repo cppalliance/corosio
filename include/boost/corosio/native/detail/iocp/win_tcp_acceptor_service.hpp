@@ -50,31 +50,31 @@ class BOOST_COROSIO_DECL win_tcp_acceptor_service final
 public:
     using key_type = win_tcp_acceptor_service;
 
-    explicit win_tcp_acceptor_service(capy::execution_context& ctx);
+    inline explicit win_tcp_acceptor_service(capy::execution_context& ctx);
 
-    io_object::implementation* construct() override;
+    inline io_object::implementation* construct() override;
 
-    void destroy(io_object::implementation* p) override;
+    inline void destroy(io_object::implementation* p) override;
 
-    void close(io_object::handle& h) override;
+    inline void close(io_object::handle& h) override;
 
     /** Create the acceptor socket without binding or listening. */
-    std::error_code open_acceptor_socket(
+    inline std::error_code open_acceptor_socket(
         tcp_acceptor::implementation& impl, int family, int type, int protocol);
 
     /** Adopt an existing listening socket. */
-    std::error_code
+    inline std::error_code
     assign_socket(tcp_acceptor::implementation& impl, native_handle_type fd);
 
     /** Bind an open acceptor to a local endpoint. */
-    std::error_code
+    inline std::error_code
     bind_acceptor(tcp_acceptor::implementation& impl, endpoint ep);
 
     /** Start listening for incoming connections. */
-    std::error_code
+    inline std::error_code
     listen_acceptor(tcp_acceptor::implementation& impl, int backlog);
 
-    void shutdown() override;
+    inline void shutdown() override;
 
 private:
     win_tcp_service& svc_;

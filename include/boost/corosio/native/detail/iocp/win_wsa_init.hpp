@@ -39,8 +39,8 @@ namespace boost::corosio::detail {
 class BOOST_COROSIO_DECL win_wsa_init
 {
 protected:
-    win_wsa_init();
-    ~win_wsa_init();
+    inline win_wsa_init();
+    inline ~win_wsa_init();
 
     win_wsa_init(win_wsa_init const&)            = delete;
     win_wsa_init& operator=(win_wsa_init const&) = delete;

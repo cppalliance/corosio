@@ -322,7 +322,7 @@ public:
         @return An awaitable that completes with `results<>`.
     */
     // Defined below wait_awaitable, which needs timer complete.
-    wait_awaitable wait();
+    inline wait_awaitable wait();
 
     /** Publish a hook-driven wait.
 

@@ -57,33 +57,33 @@ class BOOST_COROSIO_DECL win_scheduler final
     : public scheduler
 {
 public:
-
-    win_scheduler(capy::execution_context& ctx, int concurrency_hint = -1);
-    ~win_scheduler();
+    inline win_scheduler(
+        capy::execution_context& ctx, int concurrency_hint = -1);
+    inline ~win_scheduler();
     win_scheduler(win_scheduler const&)            = delete;
     win_scheduler& operator=(win_scheduler const&) = delete;
 
-    void shutdown() override;
-    void post(std::coroutine_handle<> h) const override;
-    void post(scheduler_op* h) const override;
-    void post(capy::work_item&&) const override;
-    bool running_in_this_thread() const noexcept override;
-    void stop() override;
-    bool stopped() const noexcept override;
-    void restart() override;
-    std::size_t run() override;
-    std::size_t run_one() override;
-    std::size_t wait_one(long usec) override;
-    std::size_t poll() override;
-    std::size_t poll_one() override;
+    inline void shutdown() override;
+    inline void post(std::coroutine_handle<> h) const override;
+    inline void post(scheduler_op* h) const override;
+    inline void post(capy::work_item&&) const override;
+    inline bool running_in_this_thread() const noexcept override;
+    inline void stop() override;
+    inline bool stopped() const noexcept override;
+    inline void restart() override;
+    inline std::size_t run() override;
+    inline std::size_t run_one() override;
+    inline std::size_t wait_one(long usec) override;
+    inline std::size_t poll() override;
+    inline std::size_t poll_one() override;
 
     void* native_handle() const noexcept
     {
         return iocp_;
     }
 
-    void work_started() noexcept override;
-    void work_finished() noexcept override;
+    inline void work_started() noexcept override;
+    inline void work_finished() noexcept override;
 
     void configure_threading(threading_config cfg) noexcept override
     {
@@ -106,48 +106,49 @@ public:
 
     /** Signal that an overlapped I/O operation is now pending.
         Coordinates with do_one() via the ready_ CAS protocol. */
-    void on_pending(overlapped_op* op) const;
+    inline void on_pending(overlapped_op* op) const;
 
     /** Post an immediate completion with pre-stored results.
         Used for sync errors and noop paths. */
-    void on_completion(overlapped_op* op, DWORD error, DWORD bytes) const;
+    inline void
+    on_completion(overlapped_op* op, DWORD error, DWORD bytes) const;
 
     // Timer service integration
-    void update_timeout();
+    inline void update_timeout();
 
 private:
-    void on_timer_service_attached(timer_service& svc) override;
+    inline void on_timer_service_attached(timer_service& svc) override;
 
     /// Destroy every packet and deferred entry still queued, without
     /// running them; stops once the port is empty.
-    void sweep_port() noexcept;
+    inline void sweep_port() noexcept;
 
     // Posts an allocated wrapper when PQCS fails, which survives the
     // caller and preserves work_item ownership for teardown.
-    void post_deferred(capy::work_item&& w) const;
+    inline void post_deferred(capy::work_item&& w) const;
 
-    static void on_timer_changed(void* ctx);
-    static unsigned long
+    inline static void on_timer_changed(void* ctx);
+    inline static unsigned long
     timer_timeout_ms(timer_service& svc, unsigned long timeout_ms) noexcept;
-    void post_deferred_completions(op_queue& ops);
+    inline void post_deferred_completions(op_queue& ops);
 
     // Set stopped_ and post the shutdown packet; returns the Win32
     // error of a failed post, or 0.
-    unsigned long post_stop() noexcept;
+    inline unsigned long post_stop() noexcept;
 
     // Post the shutdown packet unless one is in flight; returns the
     // Win32 error of a failed post, or 0.
-    unsigned long post_wakeup() noexcept;
+    inline unsigned long post_wakeup() noexcept;
 
     // Retry a recorded wakeup that could not be queued, throwing if
     // the retry fails too.
-    void report_stop_failure();
+    inline void report_stop_failure();
 
     // Record a failed wakeup for the next run or poll call to retry,
     // then throw it.
-    [[noreturn]] void throw_wakeup_failure(unsigned long err);
-    std::size_t do_one(unsigned long timeout_ms);
-    std::size_t do_one_wait(unsigned long timeout_ms, bool& took_wake);
+    [[noreturn]] inline void throw_wakeup_failure(unsigned long err);
+    inline std::size_t do_one(unsigned long timeout_ms);
+    inline std::size_t do_one_wait(unsigned long timeout_ms, bool& took_wake);
 
     // Cache line 1: read-mostly state after construction/configuration.
     void* iocp_;
@@ -192,10 +193,10 @@ public:
         expressed natively in IOCP (datagram-read, acceptor-read,
         error-wait).
     */
-    win_wait_reactor& wait_reactor();
+    inline win_wait_reactor& wait_reactor();
 
     /// Cancel a parked wait op. Safe to call from any thread.
-    void cancel_wait(overlapped_op* op) noexcept;
+    inline void cancel_wait(overlapped_op* op) noexcept;
 };
 
 BOOST_COROSIO_MSVC_WARNING_POP

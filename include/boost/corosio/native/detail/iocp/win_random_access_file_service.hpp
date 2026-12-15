@@ -52,20 +52,21 @@ class BOOST_COROSIO_DECL win_random_access_file_service final
 public:
     using key_type = win_random_access_file_service;
 
-    explicit win_random_access_file_service(capy::execution_context& ctx);
-    ~win_random_access_file_service();
+    inline explicit win_random_access_file_service(
+        capy::execution_context& ctx);
+    inline ~win_random_access_file_service();
 
     win_random_access_file_service(win_random_access_file_service const&) =
         delete;
     win_random_access_file_service&
     operator=(win_random_access_file_service const&) = delete;
 
-    io_object::implementation* construct() override;
-    void destroy(io_object::implementation* p) override;
-    void close(io_object::handle& h) override;
-    void shutdown() override;
+    inline io_object::implementation* construct() override;
+    inline void destroy(io_object::implementation* p) override;
+    inline void close(io_object::handle& h) override;
+    inline void shutdown() override;
 
-    std::error_code open_file(
+    inline std::error_code open_file(
         random_access_file::implementation& impl,
         std::filesystem::path const& path,
         file_base::flags mode) override;
@@ -75,7 +76,7 @@ public:
         @return true if data-only flush succeeded, false if
         caller should fall back to FlushFileBuffers.
     */
-    bool try_flush_data(HANDLE h) noexcept;
+    inline bool try_flush_data(HANDLE h) noexcept;
 
 private:
     // NtFlushBuffersFileEx support for data-only sync

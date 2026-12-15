@@ -167,7 +167,7 @@ class BOOST_COROSIO_DECL win_signals final
 public:
     using key_type = win_signals;
 
-    io_object::implementation* construct() override;
+    inline io_object::implementation* construct() override;
 
     void destroy(io_object::implementation* p) override
     {
@@ -182,10 +182,10 @@ public:
 
         @param ctx Reference to the owning execution_context.
     */
-    explicit win_signals(capy::execution_context& ctx);
+    inline explicit win_signals(capy::execution_context& ctx);
 
     /** Destroy the signal service. */
-    ~win_signals();
+    inline ~win_signals();
 
     win_signals(win_signals const&)            = delete;
     win_signals& operator=(win_signals const&) = delete;
@@ -197,8 +197,7 @@ public:
         freed when their handles release them, or when the service is
         destroyed if a handle outlives it.
     */
-    void shutdown() override;
-
+    inline void shutdown() override;
 
     /** Add a signal to a signal set.
 
@@ -207,7 +206,7 @@ public:
         @param flags The flags to apply (ignored on Windows).
         @return Success, or an error.
     */
-    std::error_code
+    inline std::error_code
     add_signal(win_signal& impl, int signal_number, signal_set::flags_t flags);
 
     /** Remove a signal from a signal set.
@@ -216,20 +215,20 @@ public:
         @param signal_number The signal to unregister.
         @return Success, or an error.
     */
-    std::error_code remove_signal(win_signal& impl, int signal_number);
+    inline std::error_code remove_signal(win_signal& impl, int signal_number);
 
     /** Remove all signals from a signal set.
 
         @param impl The signal implementation to clear.
         @return Success, or an error.
     */
-    std::error_code clear_signals(win_signal& impl);
+    inline std::error_code clear_signals(win_signal& impl);
 
     /** Cancel pending wait operations.
 
         @param impl The signal implementation to cancel.
     */
-    void cancel_wait(win_signal& impl) noexcept;
+    inline void cancel_wait(win_signal& impl) noexcept;
 
     /** Cancel an in-flight wait on behalf of a stop token.
 
@@ -237,7 +236,7 @@ public:
         yet parked and leaves the stop callback armed: it runs inside
         that callback, whose destructor would wait for it.
     */
-    void cancel_wait_token(win_signal& impl) noexcept;
+    inline void cancel_wait_token(win_signal& impl) noexcept;
 
     /** Clear the per-operation stop flag before a new wait arms.
 
@@ -256,7 +255,7 @@ public:
         @param impl The signal implementation.
         @param op The operation to start.
     */
-    void start_wait(win_signal& impl, signal_op* op);
+    inline void start_wait(win_signal& impl, signal_op* op);
 
     /** Deliver a signal to all registered handlers.
 
@@ -264,20 +263,20 @@ public:
 
         @param signal_number The signal that occurred.
     */
-    static void deliver_signal(int signal_number);
+    inline static void deliver_signal(int signal_number);
 
     /** Notify scheduler of pending work. */
-    void work_started() noexcept;
+    inline void work_started() noexcept;
 
     /** Notify scheduler that work completed. */
-    void work_finished() noexcept;
+    inline void work_finished() noexcept;
 
     /** Post an operation for completion. */
-    void post(signal_op* op);
+    inline void post(signal_op* op);
 
 private:
-    static void add_service(win_signals* service);
-    static void remove_service(win_signals* service);
+    inline static void add_service(win_signals* service);
+    inline static void remove_service(win_signals* service);
 
     win_scheduler& sched_;
     BOOST_COROSIO_MSVC_WARNING_PUSH
