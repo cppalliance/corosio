@@ -15,6 +15,7 @@
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/except.hpp>
 
+#include <boost/capy/detail/config.hpp>
 #include <boost/capy/ex/work.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
@@ -239,6 +240,21 @@ private:
 */
 BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local scheduler const*
     running_scheduler = nullptr;
+
+/** Return the innermost scheduler running on this thread, or null.
+
+    Code that can be inlined into a coroutine reads the slot through
+    this function, so a compiler that would otherwise keep one
+    thread's slot address across a suspension recomputes it after
+    the coroutine resumes on another thread.
+
+    @return The innermost running scheduler, or `nullptr`.
+*/
+BOOST_CAPY_TLS_NOINLINE inline scheduler const*
+current_running_scheduler() noexcept
+{
+    return running_scheduler;
+}
 
 /** RAII guard marking a scheduler as innermost on this thread.
 
