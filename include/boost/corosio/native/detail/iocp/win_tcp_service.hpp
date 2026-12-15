@@ -66,11 +66,11 @@ class BOOST_COROSIO_DECL win_tcp_service final
 public:
     using key_type = win_tcp_service;
 
-    io_object::implementation* construct() override;
+    inline io_object::implementation* construct() override;
 
-    void destroy(io_object::implementation* p) override;
+    inline void destroy(io_object::implementation* p) override;
 
-    void close(io_object::handle& h) override;
+    inline void close(io_object::handle& h) override;
 
     /** Construct the socket service.
 
@@ -79,21 +79,21 @@ public:
 
         @param ctx Reference to the owning execution_context.
     */
-    explicit win_tcp_service(capy::execution_context& ctx);
+    inline explicit win_tcp_service(capy::execution_context& ctx);
 
     win_tcp_service(win_tcp_service const&)            = delete;
     win_tcp_service& operator=(win_tcp_service const&) = delete;
 
     /** Shut down the service. */
-    void shutdown() override;
+    inline void shutdown() override;
 
     /** Create and register a socket with the IOCP.
 
         @param impl The socket implementation to initialize.
         @return Error code, or success.
     */
-    std::error_code open_socket(
-        win_tcp_socket& impl, int family, int type, int protocol);
+    inline std::error_code
+    open_socket(win_tcp_socket& impl, int family, int type, int protocol);
 
     /** Adopt an existing socket handle into an implementation.
 
@@ -106,7 +106,8 @@ public:
         @param fd The native socket handle to adopt.
         @return Error code, or success.
     */
-    std::error_code assign_socket(win_tcp_socket& impl, native_handle_type fd);
+    inline std::error_code
+    assign_socket(win_tcp_socket& impl, native_handle_type fd);
 
     /** Bind a stream socket to a local endpoint.
 
@@ -114,12 +115,12 @@ public:
         @param ep The local endpoint to bind to.
         @return Error code, or success.
     */
-    std::error_code bind_socket(win_tcp_socket& impl, endpoint ep);
+    inline std::error_code bind_socket(win_tcp_socket& impl, endpoint ep);
 
     /** Pop a recycled acceptor or news one, with the service reference
         held. Used by `win_tcp_acceptor_service::construct()`.
     */
-    win_tcp_acceptor* acquire_acceptor_impl();
+    inline win_tcp_acceptor* acquire_acceptor_impl();
 
     /** Create an acceptor socket without binding or listening.
 
@@ -133,7 +134,7 @@ public:
         @param protocol Protocol number (e.g. `IPPROTO_TCP`).
         @return Error code, or success.
     */
-    std::error_code open_acceptor_socket(
+    inline std::error_code open_acceptor_socket(
         win_tcp_acceptor& impl, int family, int type, int protocol);
 
     /** Adopt an existing listening socket into an acceptor.
@@ -147,7 +148,7 @@ public:
             on success.
         @return Error code, or success.
     */
-    std::error_code
+    inline std::error_code
     assign_acceptor_socket(win_tcp_acceptor& impl, native_handle_type fd);
 
     /** Bind an open acceptor to a local endpoint.
@@ -156,7 +157,7 @@ public:
         @param ep The local endpoint to bind to.
         @return Error code, or success.
     */
-    std::error_code bind_acceptor(win_tcp_acceptor& impl, endpoint ep);
+    inline std::error_code bind_acceptor(win_tcp_acceptor& impl, endpoint ep);
 
     /** Start listening for incoming connections.
 
@@ -164,10 +165,10 @@ public:
         @param backlog The listen backlog.
         @return Error code, or success.
     */
-    std::error_code listen_acceptor(win_tcp_acceptor& impl, int backlog);
+    inline std::error_code listen_acceptor(win_tcp_acceptor& impl, int backlog);
 
     /** Return the IOCP handle. */
-    void* native_handle() const noexcept;
+    inline void* native_handle() const noexcept;
 
     /** Return the ConnectEx function pointer. */
     LPFN_CONNECTEX connect_ex() const noexcept
@@ -188,19 +189,20 @@ public:
     }
 
     /** Post an overlapped operation for completion. */
-    void post(overlapped_op* op);
+    inline void post(overlapped_op* op);
 
     /** Signal that an overlapped I/O is now pending (CAS protocol). */
-    void on_pending(overlapped_op* op) noexcept;
+    inline void on_pending(overlapped_op* op) noexcept;
 
     /** Post an immediate completion with pre-stored results. */
-    void on_completion(overlapped_op* op, DWORD error, DWORD bytes) noexcept;
+    inline void
+    on_completion(overlapped_op* op, DWORD error, DWORD bytes) noexcept;
 
     /** Notify scheduler of pending I/O work. */
-    void work_started() noexcept;
+    inline void work_started() noexcept;
 
     /** Notify scheduler that I/O work completed. */
-    void work_finished() noexcept;
+    inline void work_finished() noexcept;
 
     /** Return the owning IOCP scheduler. */
     win_scheduler& scheduler() noexcept
@@ -209,7 +211,7 @@ public:
     }
 
 private:
-    void load_extension_functions();
+    inline void load_extension_functions();
 
     win_scheduler& sched_;
     void* iocp_;

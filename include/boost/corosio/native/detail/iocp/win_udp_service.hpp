@@ -50,37 +50,38 @@ class BOOST_COROSIO_DECL win_udp_service final
     friend class win_udp_socket;
 
 public:
-    io_object::implementation* construct() override;
+    inline io_object::implementation* construct() override;
 
-    void destroy(io_object::implementation* p) override;
+    inline void destroy(io_object::implementation* p) override;
 
-    void close(io_object::handle& h) override;
+    inline void close(io_object::handle& h) override;
 
-    explicit win_udp_service(capy::execution_context& ctx);
+    inline explicit win_udp_service(capy::execution_context& ctx);
 
     win_udp_service(win_udp_service const&)            = delete;
     win_udp_service& operator=(win_udp_service const&) = delete;
 
-    void shutdown() override;
+    inline void shutdown() override;
 
-    std::error_code open_datagram_socket(
+    inline std::error_code open_datagram_socket(
         udp_socket::implementation& impl,
         int family,
         int type,
         int protocol) override;
-    std::error_code assign_socket(
+    inline std::error_code assign_socket(
         udp_socket::implementation& impl, native_handle_type fd) override;
-    std::error_code
+    inline std::error_code
     bind_datagram(udp_socket::implementation& impl, endpoint ep) override;
 
-    std::error_code open_socket(
-        win_udp_socket& impl, int family, int type, int protocol);
+    inline std::error_code
+    open_socket(win_udp_socket& impl, int family, int type, int protocol);
 
-    void post(overlapped_op* op);
-    void on_pending(overlapped_op* op) noexcept;
-    void on_completion(overlapped_op* op, DWORD error, DWORD bytes) noexcept;
-    void work_started() noexcept;
-    void work_finished() noexcept;
+    inline void post(overlapped_op* op);
+    inline void on_pending(overlapped_op* op) noexcept;
+    inline void
+    on_completion(overlapped_op* op, DWORD error, DWORD bytes) noexcept;
+    inline void work_started() noexcept;
+    inline void work_finished() noexcept;
 
     /** Return the owning IOCP scheduler. */
     win_scheduler& scheduler() noexcept

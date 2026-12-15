@@ -45,32 +45,33 @@ class BOOST_COROSIO_DECL win_local_stream_acceptor_service final
     : public local_stream_acceptor_service
 {
 public:
-    explicit win_local_stream_acceptor_service(capy::execution_context& ctx);
+    inline explicit win_local_stream_acceptor_service(
+        capy::execution_context& ctx);
 
-    io_object::implementation* construct() override;
+    inline io_object::implementation* construct() override;
 
-    void destroy(io_object::implementation* p) override;
+    inline void destroy(io_object::implementation* p) override;
 
-    void close(io_object::handle& h) override;
+    inline void close(io_object::handle& h) override;
 
-    std::error_code open_acceptor_socket(
+    inline std::error_code open_acceptor_socket(
         local_stream_acceptor::implementation& impl,
         int family,
         int type,
         int protocol) override;
 
-    std::error_code assign_socket(
+    inline std::error_code assign_socket(
         local_stream_acceptor::implementation& impl,
         native_handle_type fd) override;
 
-    std::error_code bind_acceptor(
+    inline std::error_code bind_acceptor(
         local_stream_acceptor::implementation& impl,
         corosio::local_endpoint ep) override;
 
-    std::error_code listen_acceptor(
+    inline std::error_code listen_acceptor(
         local_stream_acceptor::implementation& impl, int backlog) override;
 
-    void shutdown() override;
+    inline void shutdown() override;
 
 private:
     win_local_stream_service& svc_;

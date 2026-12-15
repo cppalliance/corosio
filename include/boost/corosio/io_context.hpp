@@ -457,7 +457,7 @@ public:
 
         @return An executor associated with this context.
     */
-    executor_type get_executor() const noexcept;
+    inline executor_type get_executor() const noexcept;
 
     /** Signal the context to stop processing.
 

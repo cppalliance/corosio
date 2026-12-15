@@ -55,7 +55,7 @@ class BOOST_COROSIO_DECL win_resolver_service final
 public:
     using key_type = win_resolver_service;
 
-    io_object::implementation* construct() override;
+    inline io_object::implementation* construct() override;
 
     void destroy(io_object::implementation* p) override
     {
@@ -68,25 +68,25 @@ public:
 
         @param ctx Reference to the owning execution_context.
     */
-    explicit win_resolver_service(capy::execution_context& ctx);
+    inline explicit win_resolver_service(capy::execution_context& ctx);
 
     /** Destroy the resolver service. */
-    ~win_resolver_service();
+    inline ~win_resolver_service();
 
     win_resolver_service(win_resolver_service const&)            = delete;
     win_resolver_service& operator=(win_resolver_service const&) = delete;
 
     /** Shut down the service. */
-    void shutdown() override;
+    inline void shutdown() override;
 
     /** Post an operation for completion. */
-    void post(overlapped_op* op);
+    inline void post(overlapped_op* op);
 
     /** Notify scheduler of pending I/O work. */
-    void work_started() noexcept;
+    inline void work_started() noexcept;
 
     /** Notify scheduler that I/O work completed. */
-    void work_finished() noexcept;
+    inline void work_finished() noexcept;
 
     /** Return the resolver thread pool.
 

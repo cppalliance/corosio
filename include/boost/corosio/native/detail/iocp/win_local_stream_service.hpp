@@ -49,56 +49,57 @@ class BOOST_COROSIO_DECL win_local_stream_service final
     friend class win_local_stream_acceptor;
 
 public:
-    io_object::implementation* construct() override;
+    inline io_object::implementation* construct() override;
 
-    void destroy(io_object::implementation* p) override;
+    inline void destroy(io_object::implementation* p) override;
 
-    void close(io_object::handle& h) override;
+    inline void close(io_object::handle& h) override;
 
-    explicit win_local_stream_service(capy::execution_context& ctx);
+    inline explicit win_local_stream_service(capy::execution_context& ctx);
 
     win_local_stream_service(win_local_stream_service const&) = delete;
     win_local_stream_service&
     operator=(win_local_stream_service const&) = delete;
 
-    void shutdown() override;
+    inline void shutdown() override;
 
-    std::error_code open_socket(
+    inline std::error_code open_socket(
         local_stream_socket::implementation& impl,
         int family,
         int type,
         int protocol) override;
 
-    std::error_code assign_socket(
+    inline std::error_code assign_socket(
         local_stream_socket::implementation& impl,
         native_handle_type fd) override;
 
-    std::error_code open_socket_internal(
+    inline std::error_code open_socket_internal(
         win_local_stream_socket& impl, int family, int type, int protocol);
 
-    win_local_stream_acceptor* acquire_acceptor_impl();
+    inline win_local_stream_acceptor* acquire_acceptor_impl();
 
-    std::error_code open_acceptor_socket(
+    inline std::error_code open_acceptor_socket(
         win_local_stream_acceptor& impl, int family, int type, int protocol);
 
-    std::error_code assign_acceptor_socket(
+    inline std::error_code assign_acceptor_socket(
         win_local_stream_acceptor& impl, native_handle_type fd);
 
-    std::error_code
+    inline std::error_code
     bind_acceptor(win_local_stream_acceptor& impl, corosio::local_endpoint ep);
 
-    std::error_code
+    inline std::error_code
     listen_acceptor(win_local_stream_acceptor& impl, int backlog);
 
-    void* native_handle() const noexcept;
-    LPFN_CONNECTEX connect_ex() const noexcept;
-    LPFN_ACCEPTEX accept_ex() const noexcept;
+    inline void* native_handle() const noexcept;
+    inline LPFN_CONNECTEX connect_ex() const noexcept;
+    inline LPFN_ACCEPTEX accept_ex() const noexcept;
 
-    void post(overlapped_op* op);
-    void on_pending(overlapped_op* op) noexcept;
-    void on_completion(overlapped_op* op, DWORD error, DWORD bytes) noexcept;
-    void work_started() noexcept;
-    void work_finished() noexcept;
+    inline void post(overlapped_op* op);
+    inline void on_pending(overlapped_op* op) noexcept;
+    inline void
+    on_completion(overlapped_op* op, DWORD error, DWORD bytes) noexcept;
+    inline void work_started() noexcept;
+    inline void work_finished() noexcept;
 
     /** Return the owning IOCP scheduler. */
     win_scheduler& scheduler() noexcept
