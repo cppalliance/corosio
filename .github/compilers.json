@@ -101,7 +101,7 @@
       "is_earliest": true
     },
     {
-      "version": "14.51",
+      "version": "14.52",
       "cxxstd": "20",
       "latest_cxxstd": "20",
       "runs_on": "windows-2025-vs2026",
@@ -123,6 +123,34 @@
       "latest_cxxstd": "20",
       "runs_on": "windows-11-vs2026-arm",
       "b2_toolset": "msvc-14.5"
+    }
+  ],
+  "mingw": [
+    {
+      "version": "*",
+      "cxxstd": "20",
+      "latest_cxxstd": "20",
+      "cxx": "g++",
+      "cc": "gcc",
+      "runs_on": "windows-2025",
+      "b2_toolset": "gcc",
+      "generator": "MinGW Makefiles",
+      "shared": false,
+      "is_latest": true,
+      "is_earliest": true,
+      "coverage": true,
+      "vcpkg_triplet": "x64-mingw-static"
+    },
+    {
+      "version": "*",
+      "cxxstd": "20,23",
+      "latest_cxxstd": "23",
+      "runs_on": "windows-2022",
+      "cxx": "clang++",
+      "cc": "clang",
+      "b2_toolset": "clang",
+      "build_cmake": false,
+      "msys2": "clang64"
     }
   ],
   "clang-cl": [
@@ -161,23 +189,6 @@
       "b2_toolset": "clang",
       "is_latest": true,
       "coverage": true
-    }
-  ],
-  "mingw": [
-    {
-      "version": "*",
-      "cxxstd": "20",
-      "latest_cxxstd": "20",
-      "cxx": "g++",
-      "cc": "gcc",
-      "runs_on": "windows-2025",
-      "b2_toolset": "gcc",
-      "generator": "MinGW Makefiles",
-      "shared": false,
-      "is_latest": true,
-      "is_earliest": true,
-      "coverage": true,
-      "vcpkg_triplet": "x64-mingw-static"
     }
   ]
 }
