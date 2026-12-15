@@ -57,6 +57,13 @@ bench::benchmark_suite make_accept_churn_suite();
 template<auto Backend>
 bench::benchmark_suite make_fan_out_suite();
 
+/** Create the socket readiness-wait benchmark suite.
+
+    @tparam Backend A backend tag value (e.g., `epoll`).
+*/
+template<auto Backend>
+bench::benchmark_suite make_socket_wait_suite();
+
 /** Create the Unix socket throughput benchmark suite.
 
     @tparam Backend A backend tag value (e.g., `epoll`).
