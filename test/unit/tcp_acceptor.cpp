@@ -183,6 +183,22 @@ native_accept_blocking(native_handle_type h)
 #endif
 }
 
+// Accept without blocking, as a library that owns the listener does
+// once a wait reports it readable.
+native_handle_type
+native_try_accept(native_handle_type h)
+{
+#if BOOST_COROSIO_HAS_IOCP
+    u_long nonblocking = 1;
+    ::ioctlsocket(static_cast<SOCKET>(h), FIONBIO, &nonblocking);
+    return static_cast<native_handle_type>(
+        ::accept(static_cast<SOCKET>(h), nullptr, nullptr));
+#else
+    return static_cast<native_handle_type>(
+        ::accept(static_cast<int>(h), nullptr, nullptr));
+#endif
+}
+
 } // namespace
 
 // Acceptor-specific tests
@@ -1850,6 +1866,132 @@ struct tcp_acceptor_test
         close_native_socket(client);
     }
 
+    // A read wait reports a connection without taking it, so a library
+    // driving its own listener accepts natively after each wait. A wait
+    // that consumed the connection would leave the native accept empty
+    // and the next wait completing at once, forever.
+    void testWaitReadLeavesConnectionForNativeAccept()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        std::uint16_t port = 0;
+        auto lfd           = make_native_listener(false, port);
+        BOOST_TEST(lfd != invalid_native_socket);
+
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.assign(lfd));
+
+        // One connection queued before the wait, one arriving while it
+        // is in flight.
+        native_handle_type clients[2] = {
+            invalid_native_socket, invalid_native_socket};
+        for (int i = 0; i < 2; ++i)
+        {
+            std::error_code wait_ec;
+            bool wait_done = false;
+            auto waiter    = [&]() -> capy::task<> {
+                auto [wec] = co_await acc.wait(wait_type::read);
+                wait_ec    = wec;
+                wait_done  = true;
+            };
+
+            if (i == 0)
+            {
+                clients[i] = make_native_socket(AF_INET, SOCK_STREAM);
+                BOOST_TEST(native_connect_loopback(clients[i], port, false));
+            }
+            capy::run_async(ex)(waiter());
+            std::ignore = ioc.poll();
+            ioc.restart();
+            if (i == 1)
+            {
+                BOOST_TEST(!wait_done);
+                clients[i] = make_native_socket(AF_INET, SOCK_STREAM);
+                BOOST_TEST(native_connect_loopback(clients[i], port, false));
+            }
+            ioc.run();
+            ioc.restart();
+
+            BOOST_TEST(wait_done);
+            BOOST_TEST(!wait_ec);
+
+            auto peer = native_try_accept(acc.native_handle());
+            BOOST_TEST(peer != invalid_native_socket);
+            if (peer != invalid_native_socket)
+                close_native_socket(peer);
+        }
+
+        for (auto c : clients)
+            close_native_socket(c);
+    }
+
+    // A read wait completes only while an accept would not block. A
+    // parked accept that takes the connection leaves the wait beside it
+    // parked, and the next connection completes it.
+    void testWaitReadBesideParkedAccept()
+    {
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open());
+        test::must_ok(acc.set_option(socket_option::reuse_address(true)));
+        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+        auto port = acc.local_endpoint().port();
+
+        tcp_socket peer(ioc);
+        std::error_code aec, wec;
+        bool accepted = false;
+        bool waited   = false;
+        auto accepter = [&]() -> capy::task<> {
+            auto [ec] = co_await acc.accept(peer);
+            aec       = ec;
+            accepted  = true;
+        };
+        auto waiter = [&]() -> capy::task<> {
+            auto [ec] = co_await acc.wait(wait_type::read);
+            wec       = ec;
+            waited    = true;
+        };
+        capy::run_async(ex)(accepter());
+        capy::run_async(ex)(waiter());
+        std::ignore = ioc.poll();
+        BOOST_TEST(!accepted);
+        BOOST_TEST(!waited);
+
+        auto first = make_native_socket(AF_INET, SOCK_STREAM);
+        BOOST_TEST(native_connect_loopback(first, port, false));
+        while (!accepted && ioc.run_one() != 0)
+        {
+        }
+        std::ignore = ioc.poll();
+        BOOST_TEST(accepted);
+        BOOST_TEST(!aec);
+        BOOST_TEST(peer.is_open());
+        BOOST_TEST(!waited);
+
+        auto second = make_native_socket(AF_INET, SOCK_STREAM);
+        BOOST_TEST(native_connect_loopback(second, port, false));
+        ioc.run();
+        ioc.restart();
+        BOOST_TEST(waited);
+        BOOST_TEST(!wec);
+
+        bool accepted_second = false;
+        auto server          = [&]() -> capy::task<> {
+            auto [ec, p]    = co_await acc.accept();
+            accepted_second = !ec;
+        };
+        capy::run_async(ex)(server());
+        ioc.run();
+        BOOST_TEST(accepted_second);
+
+        close_native_socket(first);
+        close_native_socket(second);
+    }
+
     // Writability carries no meaning for a listener; the wait must
     // fail the same way on every backend instead of completing
     // immediately on some and never on others.
@@ -2507,6 +2649,8 @@ struct tcp_acceptor_test
         testAssignListeningSocket();
         testWaitReadPreexistingBacklog();
         testWaitReadAdoptedBacklog();
+        testWaitReadLeavesConnectionForNativeAccept();
+        testWaitReadBesideParkedAccept();
         testWaitWriteUnsupported();
         testAssignOverListeningAcceptor();
         testAssignAfterRelease();

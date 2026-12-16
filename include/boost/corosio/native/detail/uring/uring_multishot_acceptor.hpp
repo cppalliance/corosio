@@ -37,7 +37,9 @@
 #include <system_error>
 #include <utility>
 
+#include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -60,6 +62,24 @@ fd_is_listening(int fd) noexcept
     if (::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &alen) != 0)
         return true;
     return accepting != 0;
+}
+
+/** Check whether a listener has a connection in its backlog.
+
+    @param fd The listening descriptor.
+    @return True unless a zero-timeout poll reports nothing to accept.
+*/
+inline bool
+fd_has_backlog(int fd) noexcept
+{
+    ::pollfd p{fd, POLLIN, 0};
+    int r;
+    do
+    {
+        r = ::poll(&p, 1, 0);
+    }
+    while (r < 0 && errno == EINTR);
+    return r != 0;
 }
 
 template<class Derived, class ImplBase, class Endpoint, class AcceptorService>
@@ -105,9 +125,6 @@ protected:
         /// The stop callback is armed before the node is queued, so
         /// cancel_waiter must not unlink a node it never queued.
         bool queued = false;
-        /// A readiness wait rather than an accept: completion
-        /// observes a pending connection without consuming it.
-        bool peek = false;
 
         accept_node() noexcept
         {
@@ -130,6 +147,64 @@ protected:
         }
     };
 
+    /** Read wait: a poll that leaves the connection in the backlog.
+
+        A caller waits on a listener so that it, or a library it
+        drives, can accept natively; the wait must not take the
+        connection. A live arming does take it, so while one is live
+        the poll may never see the backlog become non-empty. A delivery
+        that queues a connection here therefore cancels the poll, and a
+        cancellation the delivery asked for reports readiness.
+
+        The wait completes only while an accept would not block, as on
+        the reactors: readiness that an accept consumed before the
+        handler ran polls again.
+    */
+    struct read_poll_op : uring_wait_op
+    {
+        uring_multishot_acceptor_base* owner = nullptr;
+        /// A delivery cancelled this poll (guarded by the owner's
+        /// `mutex_`).
+        bool delivered = false;
+
+        read_poll_op() noexcept
+        {
+            this->template bind_handler<&do_handler>();
+        }
+
+        static void do_handler(
+            void* sched,
+            scheduler_op* base,
+            std::uint32_t bytes,
+            std::uint32_t error) noexcept
+        {
+            auto* self  = static_cast<read_poll_op*>(base);
+            auto* owner = self->owner;
+            bool delivered;
+            bool held;
+            {
+                conditionally_enabled_mutex::scoped_lock lk(owner->mutex_);
+                owner->read_polling_ = false;
+                delivered            = std::exchange(self->delivered, false);
+                held                 = !owner->ready_fds_.empty();
+            }
+            bool const cancelled =
+                self->cancelled.load(std::memory_order_acquire);
+            if (delivered && self->res == -ECANCELED && !cancelled)
+                self->res = POLLIN;
+            bool const readable = self->res > 0 &&
+                (self->res & (POLLERR | POLLHUP | POLLNVAL)) == 0;
+            if (sched && readable && !cancelled && !held &&
+                !fd_has_backlog(self->fd))
+            {
+                owner->sched_->work_started_for_io();
+                owner->submit_read_poll();
+                return;
+            }
+            uring_wait_op::do_handler(sched, base, bytes, error);
+        }
+    };
+
     int fd_             = -1;
     mutable int family_ = AF_UNSPEC;
     uring_scheduler* sched_;
@@ -147,13 +222,10 @@ protected:
     /// allocate nothing.
     intrusive_list<accept_node> free_nodes_;
     intrusive_list<ready_fd_node> free_ready_;
-    /// Single parked readiness wait (guarded by `mutex_`). A live
-    /// arming drains the kernel queue as connections arrive, so a
-    /// listener's readiness lives in `ready_fds_`, not in `poll()`;
-    /// the wait arms if needed and completes on the next delivery.
-    accept_node* read_wait_ = nullptr;
-    /// Error-wait slot; read waits complete from the delivery queue.
-    /// See wait().
+    read_poll_op read_poll_;
+    /// `read_poll_` is with the kernel (guarded by `mutex_`).
+    bool read_polling_ = false;
+    /// Error-wait slot; read waits poll through `read_poll_`.
     uring_wait_op wait_op_;
     /// Ended armings, kept for the next one (guarded by `mutex_`).
     /// Survives impl recycling like `free_nodes_`; entries hold no
@@ -188,6 +260,7 @@ private:
         , acceptor_svc_(&acceptor_svc)
         , mutex_(!sched.scheduler_locking_disabled())
     {
+        read_poll_.owner = this;
     }
 
 protected:
@@ -212,7 +285,6 @@ protected:
         }
         n->owner       = static_cast<Derived*>(this);
         n->queued      = false;
-        n->peek        = false;
         n->err         = 0;
         n->accepted_fd = -1;
         n->ec_out      = nullptr;
@@ -431,7 +503,7 @@ public:
 
     /** Stop accepting and flush every SQE naming the listener.
 
-        Disowns the arming and cancels it with the readiness wait, so
+        Disowns the arming and cancels it with the readiness waits, so
         the caller may then close or hand off the descriptor. The
         connections already taken from it are closed: they belong to
         the descriptor going away, not to whatever the acceptor opens
@@ -472,13 +544,6 @@ public:
             }
             while (auto* w = keep.pop_front())
                 waiters_.push_back(w);
-            if (read_wait_ &&
-                !read_wait_->cancelled.exchange(
-                    true, std::memory_order_acq_rel))
-            {
-                claimed.push_back(read_wait_);
-                read_wait_ = nullptr;
-            }
         }
         while (auto* w = claimed.pop_front())
         {
@@ -497,7 +562,7 @@ public:
         std::error_code* ec) override
     {
         // Closed-object contract: complete with bad_file_descriptor
-        // instead of parking a waiter no accept machinery will signal.
+        // without submitting an operation on the descriptor.
         if (fd_ < 0)
         {
             auto* op   = acquire_node();
@@ -508,12 +573,9 @@ public:
             sched_->post(op);
             return std::noop_coroutine();
         }
-        // A live arming drains the kernel queue as connections
-        // arrive, so a poll on the listener would miss them; read
-        // waits complete from the delivery queue.
         if (w == wait_type::read)
         {
-            park_read_wait(std::move(cont), ex, token, ec);
+            start_read_wait(std::move(cont), ex, token, ec);
             return std::noop_coroutine();
         }
         // Writability carries no meaning for a listening socket;
@@ -528,8 +590,6 @@ public:
             sched_->post(op);
             return std::noop_coroutine();
         }
-        // Errors are not consumed by the accept machinery, so the
-        // error wait still polls the descriptor.
         wait_op_.prepare(
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
             POLLPRI | POLLERR | POLLHUP, token);
@@ -561,7 +621,8 @@ public:
         BOOST_COROSIO_ASSERT(local_endpoint_ == Endpoint{});
         BOOST_COROSIO_ASSERT(ready_fds_.empty());
         BOOST_COROSIO_ASSERT(waiters_.empty());
-        BOOST_COROSIO_ASSERT(read_wait_ == nullptr);
+        BOOST_COROSIO_ASSERT(!read_polling_);
+        BOOST_COROSIO_ASSERT(!read_poll_.stop_cb);
         BOOST_COROSIO_ASSERT(!wait_op_.stop_cb);
         BOOST_COROSIO_ASSERT(armed_ == nullptr);
         family_  = AF_UNSPEC;
@@ -591,11 +652,6 @@ public:
             // on_accept_cqe_impl to surface operation_aborted.
             while (auto* w = waiters_.pop_front())
                 drained.push_back(w);
-            if (read_wait_)
-            {
-                drained.push_back(read_wait_);
-                read_wait_ = nullptr;
-            }
         }
 
         while (auto* w = drained.pop_front())
@@ -609,88 +665,57 @@ public:
         return arming;
     }
 
-    /** Park a readiness wait, or complete it if a connection is
-        already queued.
+    /** Start a read wait on the listener.
 
-        A live arming consumes the kernel queue as connections arrive,
-        so a poll on the listener would miss them; readiness is the
-        impl's ready queue plus future deliveries, and a parked wait
-        arms if no arming is live.
+        Completes at once when a connection is already queued here.
+        Otherwise it polls the descriptor, so the connection stays in
+        the kernel backlog for whoever accepts it; see `read_poll_op`.
     */
-    void park_read_wait(
+    void start_read_wait(
         capy::coro_chain&& cont,
         capy::executor_ref ex,
         std::stop_token const& token,
         std::error_code* ec) noexcept
     {
-        auto* w   = acquire_node();
-        w->cont   = std::move(cont);
-        w->ex     = ex;
-        w->ec_out = ec;
-        w->peek   = true;
+        read_poll_.prepare(
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
+            POLLIN, token);
+        sched_->work_started_for_io();
+        submit_read_poll();
+    }
 
+    /** Hand `read_poll_` to the kernel, or complete it when it need
+        not wait.
+
+        @pre A `work_started()` backs the op.
+    */
+    void submit_read_poll() noexcept
+    {
         bool ready   = false;
         bool aborted = false;
-        {
+        auto r = uring_try_submit_op_if(*sched_, &read_poll_, [&]() noexcept {
             conditionally_enabled_mutex::scoped_lock lk(mutex_);
-            if (closing_)
-            {
+            // cancel() queues its kernel cancel under the ring
+            // mutex held here, so a request it made before this
+            // check would find no SQE to cancel.
+            if (closing_ ||
+                read_poll_.cancelled.load(std::memory_order_acquire))
                 aborted = true;
-            }
             else if (!ready_fds_.empty())
-            {
                 ready = true;
-            }
-        }
-        if (ready || aborted)
-        {
-            if (aborted)
-                w->cancelled.store(true, std::memory_order_release);
-            sched_->post(w);
+            else
+                read_polling_ = true;
+            return read_polling_;
+        });
+        if (r == uring_guarded_submit::submitted)
             return;
-        }
-
-        // Same protocol as accept parking: arm the callback before
-        // the node is visible and outside `mutex_` (a pre-stopped
-        // token invokes the canceller synchronously, and the
-        // canceller takes `mutex_`).
-        w->start(token);
-
-        // Once parked the node may complete and release the last
-        // reference the caller's frame relied on.
-        detail::object_ref keep(this);
-        bool was_cancelled = false;
-        bool parked        = false;
-        bool arm           = false;
-        {
-            conditionally_enabled_mutex::scoped_lock lk(mutex_);
-            if (w->cancelled.load(std::memory_order_acquire) || closing_)
-            {
-                was_cancelled = true;
-            }
-            else if (ready_fds_.empty())
-            {
-                w->queued = true;
-                sched_->work_started();
-                read_wait_ = w;
-                parked     = true;
-                arm        = armed_ == nullptr;
-            }
-            // else: a connection arrived while the callback was armed;
-            // complete as ready below.
-        }
-        if (parked)
-        {
-            // Readiness here means a future delivery, so the wait
-            // needs an arming to bring one.
-            if (arm)
-                start_multishot();
-            return;
-        }
-
-        w->stop_cb.reset();
-        w->cancelled.store(was_cancelled, std::memory_order_release);
-        sched_->post(w);
+        if (aborted)
+            read_poll_.cancelled.store(true, std::memory_order_release);
+        else if (ready)
+            read_poll_.res = POLLIN;
+        else
+            read_poll_.res = -EAGAIN;
+        sched_->post_deferred(&read_poll_);
     }
 
     std::error_code set_option(
@@ -750,7 +775,7 @@ public:
 
     /** Arm an accept on the current descriptor.
 
-        Called when an accept or wait parks with no arming live, so the
+        Called when an accept parks with no arming live, so the
         kernel takes connections only while one is asked for. The op is
         handed to the kernel with a reference on this acceptor; the
         caller must hold one. Refused when closing or when an arming is
@@ -812,13 +837,6 @@ public:
             }
             while (auto* w = keep.pop_front())
                 waiters_.push_back(w);
-            if (read_wait_ &&
-                !read_wait_->cancelled.exchange(
-                    true, std::memory_order_acq_rel))
-            {
-                claimed.push_back(read_wait_);
-                read_wait_ = nullptr;
-            }
         }
 
         while (auto* w = claimed.pop_front())
@@ -994,16 +1012,7 @@ public:
             if (!w->queued)
                 return; // not queued yet; the parking path observes
                         // `cancelled` and completes the node
-            if (w->peek)
-            {
-                if (read_wait_ != w)
-                    return; // already claimed by a delivery
-                read_wait_ = nullptr;
-            }
-            else
-            {
-                waiters_.remove(w);
-            }
+            waiters_.remove(w);
             sched_->cancel_posting_begin();
         }
         // `cancelled` is already true (the claim that routed here);
@@ -1017,12 +1026,13 @@ public:
     }
 
 private:
-    /// Cancel this acceptor's readiness wait, if one is in flight.
+    /// Cancel this acceptor's readiness waits, if any are in flight.
     void cancel_wait_op() noexcept
     {
         wait_op_.request_cancel();
+        read_poll_.request_cancel();
         if (fd_ >= 0)
-            sched_->cancel_ops({&wait_op_});
+            sched_->cancel_ops({&wait_op_, &read_poll_});
     }
 
     /** Submit @p op as the live arming, or recycle it.
@@ -1091,13 +1101,12 @@ private:
             conditionally_enabled_mutex::scoped_lock lk(self->mutex_);
             if (self->armed_ == op)
             {
-                // Only an accept or wait still parked renews the
-                // arming; the next one to park arms otherwise. Each
-                // error that ends an arming is delivered to a parked
-                // accept, so a failure the kernel repeats at once
-                // cannot outlast them.
-                rearm = live && !self->closing_ &&
-                    (!self->waiters_.empty() || self->read_wait_);
+                // Only an accept still parked renews the arming; the
+                // next one to park arms otherwise. Each error that
+                // ends an arming is delivered to a parked accept, so
+                // a failure the kernel repeats at once cannot outlast
+                // them.
+                rearm = live && !self->closing_ && !self->waiters_.empty();
                 if (!rearm)
                     self->armed_ = nullptr;
             }
@@ -1121,8 +1130,8 @@ protected:
         bool const refused = err == EINVAL && !more && op->multishot &&
             fd_is_listening(op->listen_fd);
 
-        accept_node* matched      = nullptr;
-        accept_node* claimed_peek = nullptr;
+        accept_node* matched = nullptr;
+        bool signal_poll     = false;
         intrusive_list<accept_node> closing_waiters;
         bool cap = false;
         {
@@ -1139,17 +1148,6 @@ protected:
                 err = 0;
             }
             bool const event = new_fd >= 0 || err != 0;
-            if (!stale && event && read_wait_ &&
-                !read_wait_->cancelled.exchange(
-                    true, std::memory_order_acq_rel))
-            {
-                // A parked readiness wait observes the delivery
-                // without consuming it; the connection still flows
-                // to a waiter or the ready queue below. An error
-                // completes it too: the next accept reports it.
-                claimed_peek = read_wait_;
-                read_wait_   = nullptr;
-            }
             if (stale)
             {
                 if (new_fd >= 0)
@@ -1187,6 +1185,12 @@ protected:
             {
                 push_ready_locked(new_fd);
             }
+            if (!stale && !ready_fds_.empty() && read_polling_ &&
+                !read_poll_.delivered)
+            {
+                read_poll_.delivered = true;
+                signal_poll          = true;
+            }
             if (!stale && more && !capped_ && ready_count_ >= max_ready)
             {
                 capped_ = true;
@@ -1196,17 +1200,12 @@ protected:
 
         if (cap)
             sched_->cancel_op_reaping_locked(op);
+        if (signal_poll)
+            sched_->cancel_op_reaping_locked(&read_poll_);
 
         // Each claim's exchange set `cancelled`; after reset() has
         // quiesced any in-flight canceller, restore the flag to the
         // real completion status before posting.
-        if (claimed_peek)
-        {
-            claimed_peek->stop_cb.reset();
-            claimed_peek->cancelled.store(false, std::memory_order_release);
-            sched_->post_deferred(claimed_peek);
-        }
-
         if (matched)
         {
             matched->stop_cb.reset();

@@ -698,15 +698,15 @@ enum class uring_guarded_submit
     sq_full
 };
 
-/** Submit an uncounted op if @p admit allows it.
+/** Submit an op if @p admit allows it.
 
     `admit` runs under the ring mutex before an SQE is taken. A cancel
     flushed under that mutex (`flush_after_cancel`) therefore either
     runs before the check, which then sees the owner's closing state,
     or follows this op's SQE in the submission queue and cancels it.
 
-    @pre No `work_started()` backs this submission, so a full SQ is
-        reported to the caller rather than queued as the op's completion.
+    A full SQ is reported to the caller rather than queued as the op's
+    completion; a caller whose op a `work_started()` backs posts it.
 
     @param sched The scheduler owning the ring.
     @param op The operation to submit.
