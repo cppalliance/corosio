@@ -1291,6 +1291,85 @@ struct reactor_paths_test
         // itself is the contract under test.
     }
 
+    // Data and a reset that arrive in one event for a parked read must
+    // come back in the kernel's order: the data, then the reset.
+    void testParkedReadDataBeforeReset()
+    {
+        io_context ioc(Backend);
+        auto ex       = ioc.get_executor();
+        auto [s1, s2] = test::must(test::make_socket_pair(ioc));
+
+        constexpr std::string_view payload = "data before reset";
+        char buf[64]                       = {};
+        std::size_t first_n                = 0;
+        std::error_code first_ec;
+        std::error_code second_ec;
+        bool data_landed  = false;
+        bool ack_landed   = false;
+        bool reset_landed = false;
+
+        auto reader = [&]() -> capy::task<> {
+            auto [ec, n] =
+                co_await s1.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+            first_ec = ec;
+            first_n  = n;
+            auto [ec2, n2] =
+                co_await s1.read_some(capy::mutable_buffer(buf, sizeof(buf)));
+            std::ignore = n2;
+            second_ec   = ec2;
+        };
+        // Polls `s` for up to 10 s until it reports `events`.
+        auto await_event = [](tcp_socket& s, short events) {
+            pollfd pfd{};
+            pfd.fd     = s.native_handle();
+            pfd.events = events;
+            for (int i = 0; i < 1000; ++i)
+                if (::poll(&pfd, 1, 10) > 0 && (pfd.revents & events))
+                    return true;
+            return false;
+        };
+        // Runs after the read parks, and holds the io thread until the
+        // data and the reset have both landed, so the reactor sees them
+        // in one event.
+        auto resetter = [&]() -> capy::task<> {
+            BOOST_TEST_EQ(
+                ::send(s2.native_handle(), payload.data(), payload.size(), 0),
+                static_cast<ssize_t>(payload.size()));
+            data_landed = await_event(s1, POLLIN);
+            // FreeBSD takes a reset only at the sequence it last acked,
+            // and it delays the ack of the payload. An early reset gets a
+            // challenge ACK, and the closed port's answer to it is rate
+            // limited and never resent. A byte back from s1 carries the
+            // ack, so the reset from s2 is taken when it arrives.
+            if (data_landed)
+            {
+                char const ack = 'a';
+                BOOST_TEST_EQ(::send(s1.native_handle(), &ack, 1, 0), 1);
+                ack_landed = await_event(s2, POLLIN);
+            }
+            if (ack_landed)
+            {
+                s2.close();
+                reset_landed = await_event(s1, POLLHUP);
+            }
+            // Free the parked read so the run ends; the checks below fail.
+            if (!reset_landed)
+                s1.close();
+            co_return;
+        };
+
+        capy::run_async(ex)(reader());
+        capy::run_async(ex)(resetter());
+        ioc.run();
+
+        BOOST_TEST(data_landed);
+        BOOST_TEST(ack_landed);
+        BOOST_TEST(reset_landed);
+        BOOST_TEST(!first_ec);
+        BOOST_TEST_EQ(std::string_view(buf, first_n), payload);
+        BOOST_TEST(second_ec == std::errc::connection_reset);
+    }
+
     // A zero-length datagram must satisfy wait_read: readiness
     // reflects a queued datagram, not a byte count, and the probe
     // must not treat an empty payload as not-ready.
@@ -2171,6 +2250,7 @@ struct reactor_paths_test
 #if BOOST_COROSIO_POSIX
         testConnectPendingNotFalselyCompleted();
         testWaitErrorPreexisting();
+        testParkedReadDataBeforeReset();
         testWaitReadZeroLengthDatagram();
         testIoContextOptionsMaxEventsZero();
         testLocalStreamAssignWrongFamily();

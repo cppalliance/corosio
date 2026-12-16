@@ -545,14 +545,45 @@ struct reactor_common_faults
         }
     }
 
-    /* An error arriving on a descriptor with an operation parked on it.
+    /* A reset arriving with a read parked.
 
-       The dispatch has a separate arm per parked op kind, each of
-       which completes the op with the error instead of running its
-       I/O. The SO_ERROR probe is faulted so what the op reports is the
-       armed code rather than whatever the kernel recorded — the same
-       trick testErrorEventSoError uses for the plain read arm.
+       The read runs its own syscall, which names the reset, so the
+       dispatch must not read SO_ERROR for it. The probe is faulted, so
+       a read of it would show as an injected EBADF.
     */
+    void testErrorEventOnParkedRead()
+    {
+        io_context ioc(Backend);
+        auto [c, peer] = must(test::make_socket_pair(ioc));
+        std::stop_source guard;
+        std::error_code rec;
+        bool probe_fired = false;
+        auto reader      = [&]() -> capy::task<> {
+            fault_scope probe(sys::getsockopt, EBADF);
+            char buf[4];
+            auto [ec, n] = co_await c.read_some(capy::mutable_buffer(buf, 4));
+            std::ignore  = n;
+            rec          = ec;
+            probe_fired  = probe.fired();
+            guard.request_stop();
+        };
+        // No data comes before the reset, so the reset lands at the
+        // sequence c last acked, and every kernel takes it on arrival.
+        auto trigger = [&]() -> capy::task<> {
+            peer.close();
+            co_return;
+        };
+        bool expired = false;
+        capy::run_async(ioc.get_executor())(reader());
+        capy::run_async(ioc.get_executor())(trigger());
+        capy::run_async(
+            ioc.get_executor(), guard.get_token())(stop_guard(ioc, expired));
+        ioc.run();
+        BOOST_TEST(!expired);
+        BOOST_TEST(!probe_fired);
+        BOOST_TEST(rec == std::errc::connection_reset);
+    }
+
     /* A reset arriving with only a readiness wait parked.
 
        A readiness wait reports readiness and leaves SO_ERROR for the
@@ -632,15 +663,11 @@ struct reactor_common_faults
        reports a skip rather than asserting on a dispatch that never
        ran.
 
-       The BSD family never reaches the arm at all. A reset delivered
-       to a parked write surfaces there as writability rather than as
-       an error condition, on kqueue and on select alike, so the op
-       re-runs its I/O and reports the real error instead of the
-       faulted probe's. The trigger that does raise an error condition
-       on the write side is testErrorEventOnWritableWrite's, which runs
-       everywhere and covers the same two arms; what these two add is
-       the reset, and only where a reset reaches them.
+       The BSD family never reaches the error arm: a reset on a parked
+       write surfaces there as writability, on kqueue and on select
+       alike.
     */
+    /// The write-direction twin of testErrorEventOnParkedRead.
     void testErrorEventOnParkedWrite()
     {
         io_context ioc(Backend);
@@ -661,13 +688,15 @@ struct reactor_common_faults
             wec          = ec;
             probe_fired  = probe.fired();
             done         = true;
-            peer.close();
             guard.request_stop();
         };
         auto trigger = [&]() -> capy::task<> {
             parked = !done;
             if (parked)
-                raise_error_condition(peer);
+            {
+                test::must_ok(peer.set_option(socket_option::linger(true, 0)));
+                peer.close();
+            }
             co_return;
         };
         bool expired = false;
@@ -682,8 +711,10 @@ struct reactor_common_faults
             skip_unfillable("testErrorEventOnParkedWrite");
             return;
         }
-        BOOST_TEST(probe_fired);
-        BOOST_TEST(wec == std::errc::bad_file_descriptor);
+        BOOST_TEST(!probe_fired);
+        BOOST_TEST(
+            wec == std::errc::connection_reset ||
+            wec == std::errc::broken_pipe);
         BOOST_TEST(c.is_open());
     }
 
@@ -831,12 +862,8 @@ struct reactor_common_faults
        that: it raises select's except set on a descriptor that is
        writable in its own right.
 
-       The SO_ERROR probe is left unfaulted on purpose. Out-of-band data
-       leaves no socket error behind, so the probe reads back zero -- and
-       a healthy socket must not be faulted for it
-       (reactor_descriptor_state::invoke_deferred_io). The write simply
-       re-runs its I/O and completes normally, on a socket that is in no
-       way broken.
+       Out-of-band data is not a fault: the write re-runs its I/O and
+       completes normally, on a socket that is in no way broken.
     */
     void testErrorEventOnWritableWrite()
     {
@@ -1429,69 +1456,6 @@ struct reactor_common_faults
         BOOST_TEST(s_local == acc.local_endpoint());
     }
 
-    void testErrorEventSoError()
-    {
-        io_context ioc(Backend);
-        tcp_acceptor acc(ioc, loopback());
-        std::error_code rec;
-        auto body = [&]() -> capy::task<> {
-            tcp_socket c(ioc), s(ioc);
-            {
-                auto [ec] = co_await c.connect(acc.local_endpoint());
-                BOOST_TEST(!ec);
-            }
-            {
-                auto [ec] = co_await acc.accept(s);
-                BOOST_TEST(!ec);
-            }
-            if constexpr (is_select)
-            {
-                // select() reports an exceptional condition only for
-                // out-of-band data; a RST shows up as plain readability
-                // and never reaches the SO_ERROR probe. One OOB byte is
-                // the portable way to raise the except set.
-                char oob = '!';
-                BOOST_TEST_EQ(::send(s.native_handle(), &oob, 1, MSG_OOB), 1);
-            }
-            else
-            {
-                // SO_LINGER 0 makes close send a RST, which surfaces as
-                // an error event on the parked reader.
-                test::must_ok(s.set_option(socket_option::linger(true, 0)));
-            }
-            // Nothing else on this path reads a socket option, so the
-            // armed getsockopt is the reactor's SO_ERROR probe.
-            fault_scope f1(sys::recv, EAGAIN);
-            fault_scope f2(sys::getsockopt, EBADF);
-            // The frame only holds a pointer to the closure, so the
-            // name has to outlive the read below, not just the spawn.
-            [[maybe_unused]] auto closer = [&]() -> capy::task<> {
-                s.close();
-                co_return;
-            };
-            if constexpr (!is_select)
-            {
-                capy::run_async(ioc.get_executor())(closer());
-            }
-            char buf[4];
-            auto [ec, n] = co_await c.read_some(capy::mutable_buffer(buf, 4));
-            std::ignore  = n;
-            rec          = ec;
-            BOOST_TEST(f1.fired());
-            BOOST_TEST(f2.fired());
-            if constexpr (is_select)
-            {
-                // The OOB byte keeps the except set raised, so the
-                // socket that raised it has to go before the run loop
-                // is asked for another pass.
-                s.close();
-            }
-        };
-        capy::run_async(ioc.get_executor())(body());
-        ioc.run();
-        BOOST_TEST(rec == std::errc::bad_file_descriptor);
-    }
-
     void testDatagramFails()
     {
         io_context ioc(Backend);
@@ -1678,7 +1642,7 @@ struct reactor_common_faults
         testStreamIoFails();
         testDeferredWriteFails();
         testShutdownAndWaitFails();
-        testErrorEventSoError();
+        testErrorEventOnParkedRead();
         testErrorEventOnParkedWaitRead();
         testErrorEventOnParkedWaitError();
 #if defined(__linux__)
