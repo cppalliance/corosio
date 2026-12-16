@@ -197,26 +197,15 @@ reactor_descriptor_state::invoke_deferred_io()
             // should be handled here.
             ev |= reactor_event_read | reactor_event_write;
 
-            // SO_ERROR clears on read, so take it only for a parked op
-            // that reports it. A wait reports readiness and leaves the
-            // error for the next read or write to name; reading it here
-            // with nothing to report it to would turn a reset into a
-            // clean EOF.
-            bool const reports_error = read_op || write_op || connect_op;
-            socklen_t len            = sizeof(err);
-            if (reports_error &&
+            // SO_ERROR clears on read, so take it only for a parked
+            // connect, and give a failed connect's error to every parked
+            // op. Otherwise a read or write runs its own syscall, which
+            // returns the data queued before a reset and then the reset.
+            socklen_t len = sizeof(err);
+            if (connect_op &&
                 ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
-            {
-                // Non-socket fd (pipe, chardev, ...): no SO_ERROR, so
-                // let the op's own syscall name the real failure.
-                err = (errno == ENOTSOCK) ? 0 : errno;
-            }
-            // select raises its exceptional set for out-of-band/urgent
-            // data as well as for genuine faults; on a healthy socket the
-            // probe then reads SO_ERROR == 0. Faulting a pending read or
-            // write on that is wrong, so an I/O operation completes only
-            // on a real (non-zero) error. wait(error) still names a code
-            // below.
+                err = errno;
+            // Not a connect failure: on select, urgent data.
             if (err == 0 && !wait_error_op)
                 urgent_pending = true;
         }
