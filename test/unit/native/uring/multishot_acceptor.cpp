@@ -865,9 +865,9 @@ struct multishot_acceptor_test
         reap(ioc);
     }
 
-    // A read wait that parks arms the listener on its own, completes
-    // when a connection arrives, and leaves it for the next accept.
-    void testReadWaitArms()
+    // A read wait does not arm the listener: the connection that
+    // completes it stays in the backlog for a native accept.
+    void testReadWaitLeavesBacklog()
     {
         native_io_context<uring> ioc;
         tcp_acceptor acc(ioc, endpoint(ipv4_address::loopback(), 0));
@@ -886,10 +886,13 @@ struct multishot_acceptor_test
         for (int i = 0; i < 10000 && !ready; ++i)
             poll_once(ioc);
         BOOST_TEST(ready);
-        // The client and the connection the wait's arming took.
-        BOOST_TEST_EQ(open_fds(), before + 2);
+        // The client only.
+        BOOST_TEST_EQ(open_fds(), before + 1);
 
-        BOOST_TEST_EQ(accept_one(ioc, acc), local_port(c));
+        int fd = ::accept4(acc.native_handle(), nullptr, nullptr, 0);
+        BOOST_TEST_GE(fd, 0);
+        if (fd >= 0)
+            ::close(fd);
 
         ::close(c);
         acc.close();
@@ -1418,7 +1421,7 @@ struct multishot_acceptor_test
         testUnclaimedConnectionsStayInBacklog();
         testUnclaimedConnectionsBounded();
         testDescriptorLimitGoesQuiet();
-        testReadWaitArms();
+        testReadWaitLeavesBacklog();
         testReopenDropsOldConnections();
         testLocalStreamBounded();
         testMultishotBatchDistinctPeers();

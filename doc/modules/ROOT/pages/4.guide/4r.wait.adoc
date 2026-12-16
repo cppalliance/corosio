@@ -104,6 +104,12 @@ A connection already queued when the wait begins completes it
 immediately — including on an adopted acceptor whose backlog predates
 the adoption.
 
+The wait itself never takes a connection, so the one that completes it
+stays in the listen backlog. A C library that owns the listening
+descriptor can then call `accept()` on it. On io_uring, this holds only
+while the acceptor's own `accept()` leaves that descriptor alone (see
+<<backend-notes>>).
+
 == Cancellation
 
 `wait()` honors the stop token of its `co_await` environment and the
@@ -143,6 +149,7 @@ Acceptors are the exception: writability has no meaning for an
 acceptor, so `wait(wait_type::write)` on one fails
 with `errc::operation_not_supported` on every backend.
 
+[#backend-notes]
 == Backend Notes
 
 On Linux (epoll) and BSD/macOS (kqueue) a wait registers interest in
@@ -152,9 +159,11 @@ through the select-loop's fd sets, whose write set includes fds with a
 parked write wait.
 
 On Linux (io_uring) a wait submits a one-shot `IORING_OP_POLL_ADD` and
-performs no I/O. An acceptor's read wait is the exception. Multishot
-accept drains the kernel backlog as connections arrive. The wait
-therefore completes once multishot accept has queued a connection.
+performs no I/O. An acceptor's `accept()` uses multishot accept. It may
+go on taking connections from the backlog after that `accept()`
+completes, holding them for the next one. Once it has run, a native
+`accept()` on the same descriptor can find the backlog empty while a
+read wait still reports a connection.
 
 On Windows (IOCP), stream-socket `wait(wait_type::read)` uses a zero-byte
 `WSARecv`: the kernel signals completion when data is available
