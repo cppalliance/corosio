@@ -64,6 +64,7 @@
 
 #include "context.hpp"
 #include "must.hpp"
+#include "wait_helpers.hpp"
 #include "test_suite.hpp"
 
 namespace boost::corosio {
@@ -151,24 +152,8 @@ send_byte(Socket& s)
         ::send(static_cast<SOCKET>(s.native_handle()), &byte, 1, 0), 1);
 }
 
-// Run handlers until `flag` is set. Bounds a hang, not a timing
-// assertion.
-void
-pump_until(io_context& ioc, bool const& flag)
-{
-    while (!flag && ioc.run_one_for(std::chrono::seconds(5)) != 0)
-    {
-    }
-    ioc.restart();
-}
-
-// Run for a moment, to show that something stays pending.
-void
-settle(io_context& ioc)
-{
-    std::ignore = ioc.run_for(std::chrono::milliseconds(50));
-    ioc.restart();
-}
+using test::pump_until;
+using test::settle;
 
 // Runs a function when resumed. An exception from the function leaves
 // the frame suspended at its end, for the caller to destroy.
