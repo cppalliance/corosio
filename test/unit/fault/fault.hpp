@@ -174,6 +174,8 @@ enum class sys
     ConnectEx,
     NtSetInformationFile,
     NtFlushBuffersFileEx,
+    NtCreateFile,
+    NtDeviceIoControlFile,
     count_
 };
 
@@ -435,12 +437,12 @@ public:
     false, which is what lets one portable test skip loudly instead of
     asserting `fired()` on an arm that can never fire.
 
-    @param which The entry point to ask about. On Windows the four
+    @param which The entry point to ask about. On Windows the six
         reached through a pointer the OS hands out (`AcceptEx`,
-        `ConnectEx`, `NtSetInformationFile`, `NtFlushBuffersFileEx`)
-        answer for the hook that substitutes that pointer;
-        `uring_sqe_full` is not a symbol and answers for the liburing
-        shadows it works through.
+        `ConnectEx`, `NtSetInformationFile`, `NtFlushBuffersFileEx`,
+        `NtCreateFile`, `NtDeviceIoControlFile`) answer for the hook
+        that substitutes that pointer; `uring_sqe_full` is not a symbol
+        and answers for the liburing shadows it works through.
 
     @return `true` if a hook for `which` is installed and reachable.
 */

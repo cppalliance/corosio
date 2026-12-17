@@ -10,8 +10,9 @@
 
 // IOCP paths no other suite drives: per-op cancellation hooks for the
 // write/connect/wait directions, teardown with overlapped ops still in
-// flight, close with a second handle to the socket open, assign
-// validation, and the receive-direction shutdowns.
+// flight, close with a second handle to the socket open, several waits
+// pending on one socket, assign validation, and the receive-direction
+// shutdowns.
 
 #include <boost/corosio/detail/platform.hpp>
 
@@ -40,15 +41,21 @@
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/error.hpp>
+#include <boost/capy/ex/await_context.hpp>
+#include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
 #include <atomic>
 #include <chrono>
+#include <coroutine>
 #include <csignal>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <system_error>
@@ -115,6 +122,91 @@ duplicate_socket(native_handle_type h)
     return ::WSASocketW(
         FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, FROM_PROTOCOL_INFO, &info, 0,
         WSA_FLAG_OVERLAPPED);
+}
+
+// Send one byte to a loopback UDP port from a socket of its own.
+void
+send_datagram_to(std::uint16_t port)
+{
+    SOCKET const s = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    sockaddr_in to{};
+    to.sin_family      = AF_INET;
+    to.sin_port        = htons(port);
+    to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    char const byte    = 'x';
+    BOOST_TEST_EQ(
+        ::sendto(
+            s, &byte, 1, 0, reinterpret_cast<sockaddr const*>(&to), sizeof(to)),
+        1);
+    ::closesocket(s);
+}
+
+// Send one byte on the native handle of a connected stream socket.
+template<class Socket>
+void
+send_byte(Socket& s)
+{
+    char const byte = 'x';
+    BOOST_TEST_EQ(
+        ::send(static_cast<SOCKET>(s.native_handle()), &byte, 1, 0), 1);
+}
+
+// Run handlers until `flag` is set. Bounds a hang, not a timing
+// assertion.
+void
+pump_until(io_context& ioc, bool const& flag)
+{
+    while (!flag && ioc.run_one_for(std::chrono::seconds(5)) != 0)
+    {
+    }
+    ioc.restart();
+}
+
+// Run for a moment, to show that something stays pending.
+void
+settle(io_context& ioc)
+{
+    std::ignore = ioc.run_for(std::chrono::milliseconds(50));
+    ioc.restart();
+}
+
+// Runs a function when resumed. An exception from the function leaves
+// the frame suspended at its end, for the caller to destroy.
+struct fn_coro
+{
+    struct promise_type
+    {
+        fn_coro get_return_object()
+        {
+            return {std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+
+        std::suspend_always initial_suspend() noexcept
+        {
+            return {};
+        }
+        std::suspend_always final_suspend() noexcept
+        {
+            return {};
+        }
+
+        void return_void() {}
+
+        void unhandled_exception()
+        {
+            throw;
+        }
+    };
+
+    std::coroutine_handle<promise_type> h;
+};
+
+// Not inlined: MSVC 14.44 crashes when it optimises the inlined ramp.
+BOOST_CAPY_NOINLINE fn_coro
+make_fn_coro(std::function<void()> f)
+{
+    f();
+    co_return;
 }
 
 } // namespace
@@ -297,9 +389,9 @@ struct iocp_paths_test
         refused(la, skipping(AF_UNIX, SOCK_STREAM, 0));
     }
 
-    // A stop that lands while a wait is being registered with the wait
-    // reactor must still end it: the reactor may already have dropped
-    // the cancel as one for an op it never parked.
+    // A stop that lands while a wait is being started must still end
+    // it: the driver loses a cancel that catches the poll request
+    // inside the call that issues it.
     void testStopRacingWaitRegistration()
     {
         io_context ioc(iocp, 2);
@@ -316,6 +408,8 @@ struct iocp_paths_test
             });
 
         int lost = 0;
+        // Moves the stop across the start of the wait from lap to lap.
+        volatile int burn = 0;
         for (int i = 0; i < 500; ++i)
         {
             std::stop_source ss;
@@ -325,6 +419,8 @@ struct iocp_paths_test
                     std::ignore = co_await u.wait(wait_type::error);
                     d = true;
                 }(u, done));
+            for (int k = (i % 128) * 8; k > 0; --k)
+                burn = burn + 1;
             ss.request_stop();
             // Bounded only to fail rather than hang.
             for (int k = 0; k < 400 && !done.load(); ++k)
@@ -468,10 +564,9 @@ struct iocp_paths_test
         f.close();
     }
 
-    // close() asks the wait reactor to drop the object's wait op even
-    // when none was ever parked. Objects destroyed before the reactor
-    // thread exists leave those asks queued; the first wait starts the
-    // thread, which must not touch the dead ops (ASan catches it).
+    // close() asks the poller to end the object's waits even when none
+    // was ever started. Objects destroyed before the context's first
+    // wait must leave nothing for that wait to touch (ASan catches it).
     void testStaleWaitCancelsFromDestroyedObjects()
     {
         io_context ioc(iocp);
@@ -718,6 +813,738 @@ struct iocp_paths_test
             ::closesocket(d);
     }
 
+    // The same for the waits that are poll requests: a request ends
+    // with its socket only once the last handle to it closes.
+    void testCloseCancelsPollWaitWithSecondHandle()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        udp_socket u(ioc);
+        BOOST_TEST(!u.open(family::v4));
+        BOOST_TEST(!u.bind(endpoint(ipv4_address::loopback(), 0)));
+
+        auto [e1, e2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(family::v4));
+        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+
+        SOCKET const dups[] = {
+            duplicate_socket(u.native_handle()),
+            duplicate_socket(e1.native_handle()),
+            duplicate_socket(acc.native_handle())};
+        for (SOCKET d : dups)
+            BOOST_TEST(d != INVALID_SOCKET);
+
+        std::error_code ec[4];
+        int done    = 0;
+        auto wait_t = [&](auto& obj, wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await obj.wait(w);
+            ec[i]    = e;
+            ++done;
+        };
+        capy::run_async(ex)(wait_t(u, wait_type::read, 0));
+        capy::run_async(ex)(wait_t(e1, wait_type::error, 1));
+        capy::run_async(ex)(wait_t(acc, wait_type::read, 2));
+        capy::run_async(ex)(wait_t(u, wait_type::error, 3));
+        std::ignore = ioc.poll();
+        ioc.restart();
+        BOOST_TEST_EQ(done, 0);
+
+        u.close();
+        e1.close();
+        acc.close();
+
+        std::ignore = ioc.run_for(std::chrono::seconds(5));
+        BOOST_TEST_EQ(done, 4);
+        for (auto const& e : ec)
+            BOOST_TEST(e == capy::cond::canceled);
+        // Out of work, not out of time: no request stayed in the
+        // kernel behind a second handle.
+        BOOST_TEST(ioc.stopped());
+
+        for (SOCKET d : dups)
+            ::closesocket(d);
+    }
+
+    // One wait of each kind may be pending on a socket, as on the
+    // reactor backends. The kernel serves one poll request per socket
+    // handle, so the waits share one, which the write wait has to
+    // widen, and each completes for its own event only.
+    template<class Socket, class MakeReadable>
+    void checkReadAndWriteWaitTogether(
+        io_context& ioc, Socket& s, MakeReadable make_readable)
+    {
+        auto ex = ioc.get_executor();
+
+        std::error_code ec[2];
+        bool done[2]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await s.wait(w);
+            ec[i]    = e;
+            done[i]  = true;
+        };
+
+        capy::run_async(ex)(wait_t(wait_type::read, 0));
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+
+        capy::run_async(ex)(wait_t(wait_type::write, 1));
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[1]);
+        BOOST_TEST(!ec[1]);
+        BOOST_TEST(!done[0]);
+
+        make_readable();
+        pump_until(ioc, done[0]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(!ec[0]);
+    }
+
+    void testReadAndWriteWaitTogether()
+    {
+        io_context ioc(iocp);
+
+        udp_socket u(ioc);
+        BOOST_TEST(!u.open(family::v4));
+        BOOST_TEST(!u.bind(endpoint(ipv4_address::loopback(), 0)));
+        checkReadAndWriteWaitTogether(
+            ioc, u, [&] { send_datagram_to(u.local_endpoint().port()); });
+
+        auto [t1, t2] = test::must(test::make_socket_pair(ioc));
+        checkReadAndWriteWaitTogether(ioc, t1, [&] { send_byte(t2); });
+
+        test::temp_socket_dir tmp;
+        auto [l1, l2] = make_local_pair(ioc, tmp);
+        checkReadAndWriteWaitTogether(ioc, l1, [&] { send_byte(l2); });
+    }
+
+    // Cancelling one of two waits leaves the other pending, and an
+    // event only the cancelled one asked for does not complete it.
+    void testCancelOneWaitOfTwo()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        udp_socket u(ioc);
+        BOOST_TEST(!u.open(family::v4));
+        BOOST_TEST(!u.bind(endpoint(ipv4_address::loopback(), 0)));
+
+        std::error_code ec[2];
+        bool done[2]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await u.wait(w);
+            ec[i]    = e;
+            done[i]  = true;
+        };
+
+        std::stop_source stop_read;
+        capy::run_async(ex, stop_read.get_token())(wait_t(wait_type::read, 0));
+        capy::run_async(ex)(wait_t(wait_type::error, 1));
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+        BOOST_TEST(!done[1]);
+
+        stop_read.request_stop();
+        pump_until(ioc, done[0]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(ec[0] == capy::cond::canceled);
+        BOOST_TEST(!done[1]);
+
+        // The request was cancelled with the read wait and sent again
+        // for the error wait alone.
+        send_datagram_to(u.local_endpoint().port());
+        settle(ioc);
+        BOOST_TEST(!done[1]);
+
+        u.cancel();
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[1]);
+        BOOST_TEST(ec[1] == capy::cond::canceled);
+    }
+
+    template<class Socket>
+    void checkCancelEndsEveryWait(io_context& ioc, Socket& s)
+    {
+        auto ex = ioc.get_executor();
+
+        std::error_code ec[2];
+        int done    = 0;
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await s.wait(w);
+            ec[i]    = e;
+            ++done;
+        };
+
+        capy::run_async(ex)(wait_t(wait_type::read, 0));
+        capy::run_async(ex)(wait_t(wait_type::error, 1));
+        settle(ioc);
+        BOOST_TEST_EQ(done, 0);
+
+        s.cancel();
+        std::ignore = ioc.run_for(std::chrono::seconds(5));
+        BOOST_TEST_EQ(done, 2);
+        for (auto const& e : ec)
+            BOOST_TEST(e == capy::cond::canceled);
+        ioc.restart();
+    }
+
+    void testCancelEndsEveryWait()
+    {
+        io_context ioc(iocp);
+        test::temp_socket_dir tmp;
+
+        udp_socket u(ioc);
+        BOOST_TEST(!u.open(family::v4));
+        BOOST_TEST(!u.bind(endpoint(ipv4_address::loopback(), 0)));
+        checkCancelEndsEveryWait(ioc, u);
+
+        auto [t1, t2] = test::must(test::make_socket_pair(ioc));
+        checkCancelEndsEveryWait(ioc, t1);
+
+        auto [l1, l2] = make_local_pair(ioc, tmp);
+        checkCancelEndsEveryWait(ioc, l1);
+
+        tcp_acceptor ta(ioc);
+        BOOST_TEST(!ta.open());
+        BOOST_TEST(!ta.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!ta.listen());
+        checkCancelEndsEveryWait(ioc, ta);
+
+        test::temp_socket_dir acceptor_tmp;
+        local_stream_acceptor la(ioc);
+        BOOST_TEST(!la.open());
+        BOOST_TEST(
+            !la.bind(test::must(make_local_endpoint(acceptor_tmp.path()))));
+        BOOST_TEST(!la.listen());
+        checkCancelEndsEveryWait(ioc, la);
+    }
+
+    // A full socket whose peer only stopped sending takes no bytes:
+    // its write wait stays pending until there is room, as on epoll
+    // and select.
+    void testPeerShutdownLeavesWriteWaitPending()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        auto [s1, s2] = test::must(test::make_socket_pair(ioc));
+
+        // Fill s1's send buffer; s2 does not read yet.
+        auto const raw1    = static_cast<SOCKET>(s1.native_handle());
+        auto const raw2    = static_cast<SOCKET>(s2.native_handle());
+        u_long nonblocking = 1;
+        BOOST_TEST(::ioctlsocket(raw1, FIONBIO, &nonblocking) == 0);
+        BOOST_TEST(::ioctlsocket(raw2, FIONBIO, &nonblocking) == 0);
+        std::vector<char> chunk(64 * 1024, 'x');
+        while (::send(raw1, chunk.data(), static_cast<int>(chunk.size()), 0) !=
+               SOCKET_ERROR)
+        {
+        }
+        BOOST_TEST_EQ(::WSAGetLastError(), WSAEWOULDBLOCK);
+
+        std::error_code ec;
+        bool done   = false;
+        auto waiter = [&]() -> capy::task<> {
+            auto [e] = co_await s1.wait(wait_type::write);
+            ec       = e;
+            done     = true;
+        };
+        capy::run_async(ex)(waiter());
+        settle(ioc);
+        BOOST_TEST(!done);
+
+        BOOST_TEST(!s2.shutdown(shutdown_send));
+        settle(ioc);
+        BOOST_TEST(!done);
+
+        // The peer reads, and there is room.
+        while (!done &&
+               ::recv(raw2, chunk.data(), static_cast<int>(chunk.size()), 0) >
+                   0)
+            std::ignore = ioc.poll();
+        pump_until(ioc, done);
+        BOOST_TEST(done);
+        BOOST_TEST(!ec);
+    }
+
+    // The three waits of a stream socket, pending together on its
+    // poll request.
+    void testStreamWaitsTogether()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        auto [e1, e2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        std::error_code ec[3];
+        bool done[3]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await e1.wait(w);
+            ec[i]    = e;
+            done[i]  = true;
+        };
+
+        capy::run_async(ex)(wait_t(wait_type::read, 0));
+        capy::run_async(ex)(wait_t(wait_type::error, 1));
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+        BOOST_TEST(!done[1]);
+
+        capy::run_async(ex)(wait_t(wait_type::write, 2));
+        pump_until(ioc, done[2]);
+        BOOST_TEST(done[2]);
+        BOOST_TEST(!ec[2]);
+        BOOST_TEST(!done[0]);
+        BOOST_TEST(!done[1]);
+
+        send_byte(e2);
+        pump_until(ioc, done[0]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(!ec[0]);
+        BOOST_TEST(!done[1]);
+
+        // A reset from the peer.
+        BOOST_TEST(!e2.set_option(socket_option::linger(true, 0)));
+        e2.close();
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[1]);
+        BOOST_TEST(!!ec[1]);
+        BOOST_TEST(ec[1] != capy::cond::canceled);
+    }
+
+    // A reset makes both waits ready in one report of the driver. Each
+    // is still a handler of its own to the run functions.
+    void testWaitsReadyTogetherRunOneByOne()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        auto [e1, e2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        int done    = 0;
+        auto wait_t = [&](wait_type w) -> capy::task<> {
+            std::ignore = co_await e1.wait(w);
+            ++done;
+        };
+        capy::run_async(ex)(wait_t(wait_type::read));
+        capy::run_async(ex)(wait_t(wait_type::error));
+        settle(ioc);
+        BOOST_TEST_EQ(done, 0);
+
+        BOOST_TEST(!e2.set_option(socket_option::linger(true, 0)));
+        e2.close();
+        BOOST_TEST_EQ(ioc.run_one_for(std::chrono::seconds(5)), 1u);
+        BOOST_TEST_EQ(done, 1);
+        BOOST_TEST_EQ(ioc.run_one_for(std::chrono::seconds(5)), 1u);
+        BOOST_TEST_EQ(done, 2);
+    }
+
+    // An exception that leaves the coroutine a wait resumed leaves the
+    // run call too. The socket's other wait is still served.
+    void testThrowingWaiterKeepsOtherWait()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        auto [e1, e2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        bool done   = false;
+        auto waiter = [&]() -> capy::task<> {
+            std::ignore = co_await e1.wait(wait_type::error);
+            done        = true;
+        };
+        capy::run_async(ex)(waiter());
+
+        auto const thrower =
+            make_fn_coro([] { throw std::runtime_error("handler"); }).h;
+        capy::chain_state chain;
+        chain.bind(thrower, ex);
+        capy::await_context env{ex, {}, nullptr, &chain};
+        auto wait = e1.wait(wait_type::read);
+        BOOST_TEST(!wait.await_ready());
+        wait.await_suspend(thrower, &env).resume();
+        settle(ioc);
+        BOOST_TEST(!done);
+
+        send_byte(e2);
+        bool threw = false;
+        try
+        {
+            std::ignore = ioc.run_one_for(std::chrono::seconds(5));
+        }
+        catch (std::runtime_error const&)
+        {
+            threw = true;
+        }
+        BOOST_TEST(threw);
+        thrower.destroy();
+
+        BOOST_TEST(!e2.set_option(socket_option::linger(true, 0)));
+        e2.close();
+        pump_until(ioc, done);
+        BOOST_TEST(done);
+        // Out of work, not out of time: the throw left nothing counted.
+        std::ignore = ioc.run_for(std::chrono::seconds(5));
+        BOOST_TEST(ioc.stopped());
+    }
+
+    // The coroutine of one wait may run for long. Another thread serves
+    // the socket's other wait meanwhile.
+    void testOtherWaitIsServedWhileOneRuns()
+    {
+        io_context ioc(iocp, 2);
+        auto ex = ioc.get_executor();
+
+        auto [e1, e2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        std::atomic<bool> other{false};
+        bool served = false;
+        auto waiter = [&]() -> capy::task<> {
+            std::ignore = co_await e1.wait(wait_type::error);
+            other       = true;
+        };
+        auto reader = [&]() -> capy::task<> {
+            std::ignore = co_await e1.wait(wait_type::read);
+            std::ignore = e2.set_option(socket_option::linger(true, 0));
+            e2.close();
+            for (int i = 0; i < 500 && !other; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            served = other;
+        };
+        capy::run_async(ex)(waiter());
+        capy::run_async(ex)(reader());
+        settle(ioc);
+        BOOST_TEST(!other);
+
+        send_byte(e2);
+        std::thread second([&] { ioc.run(); });
+        ioc.run();
+        second.join();
+        BOOST_TEST(served);
+    }
+
+    // An event that came for a wait that is cancelled before its
+    // handler runs, and that is over when the next wait of its kind
+    // starts, does not complete that one.
+    void testNextWaitIgnoresCancelledWaitEvent()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        udp_socket u(ioc);
+        BOOST_TEST(!u.open(family::v4));
+        BOOST_TEST(!u.bind(endpoint(ipv4_address::loopback(), 0)));
+        auto const port = u.local_endpoint().port();
+
+        std::error_code ec;
+        bool done[3]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            std::ignore = co_await u.wait(w);
+            done[i]     = true;
+        };
+        // The next wait starts in the handler that reports the cancel,
+        // once the data is gone.
+        auto first = [&]() -> capy::task<> {
+            auto [e] = co_await u.wait(wait_type::read);
+            ec       = e;
+            done[0]  = true;
+            char byte;
+            BOOST_TEST_EQ(
+                ::recv(static_cast<SOCKET>(u.native_handle()), &byte, 1, 0), 1);
+            capy::run_async(ex)(wait_t(wait_type::read, 2));
+        };
+        std::stop_source stop_read;
+        capy::run_async(ex, stop_read.get_token())(first());
+        capy::run_async(ex)(wait_t(wait_type::error, 1));
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+
+        // The driver's report is in the port when the cancel comes.
+        send_datagram_to(port);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        stop_read.request_stop();
+        pump_until(ioc, done[0]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(ec == capy::cond::canceled);
+        settle(ioc);
+        BOOST_TEST(!done[2]);
+
+        send_datagram_to(port);
+        pump_until(ioc, done[2]);
+        BOOST_TEST(done[2]);
+        BOOST_TEST(!done[1]);
+
+        u.cancel();
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[1]);
+    }
+
+    // A cancelled wait leaves one packet, its request's, and that one
+    // resumes it: one handler to the run functions.
+    void testCancelledWaitIsOneHandler()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        udp_socket u(ioc);
+        BOOST_TEST(!u.open(family::v4));
+        BOOST_TEST(!u.bind(endpoint(ipv4_address::loopback(), 0)));
+
+        bool done   = false;
+        auto waiter = [&]() -> capy::task<> {
+            std::ignore = co_await u.wait(wait_type::read);
+            done        = true;
+        };
+        capy::run_async(ex)(waiter());
+        settle(ioc);
+        BOOST_TEST(!done);
+
+        u.cancel();
+        BOOST_TEST_EQ(ioc.run_one_for(std::chrono::seconds(5)), 1u);
+        BOOST_TEST(done);
+        ioc.restart();
+        BOOST_TEST_EQ(ioc.run_for(std::chrono::seconds(5)), 0u);
+        BOOST_TEST(ioc.stopped());
+    }
+
+    // A request cancelled to be sent again wider answers no wait, and
+    // its packet is not a handler to the run functions.
+    void testWidenedRequestIsNotAHandler()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        udp_socket u(ioc);
+        BOOST_TEST(!u.open(family::v4));
+        BOOST_TEST(!u.bind(endpoint(ipv4_address::loopback(), 0)));
+
+        bool done[2]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            std::ignore = co_await u.wait(w);
+            done[i]     = true;
+        };
+        capy::run_async(ex)(wait_t(wait_type::error, 0));
+        settle(ioc);
+
+        // One handler: the coroutine that starts the read wait.
+        capy::run_async(ex)(wait_t(wait_type::read, 1));
+        BOOST_TEST_EQ(ioc.run_for(std::chrono::milliseconds(50)), 1u);
+        ioc.restart();
+        BOOST_TEST(!done[0]);
+        BOOST_TEST(!done[1]);
+
+        u.cancel();
+        pump_until(ioc, done[0]);
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(done[1]);
+    }
+
+    template<class Acceptor, class Socket, class Endpoint>
+    void checkAcceptorWaitsTogether(Endpoint ep)
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        Acceptor acc(ioc);
+        BOOST_TEST(!acc.open());
+        BOOST_TEST(!acc.bind(ep));
+        BOOST_TEST(!acc.listen());
+
+        std::error_code ec[2];
+        bool done[2]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await acc.wait(w);
+            ec[i]    = e;
+            done[i]  = true;
+        };
+
+        capy::run_async(ex)(wait_t(wait_type::error, 1));
+        capy::run_async(ex)(wait_t(wait_type::read, 0));
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+        BOOST_TEST(!done[1]);
+
+        // Completes from the backlog, with no accept.
+        Socket c(ioc);
+        BOOST_TEST(!c.open());
+        auto connector = [&]() -> capy::task<> {
+            auto [e] = co_await c.connect(acc.local_endpoint());
+            BOOST_TEST(!e);
+        };
+        capy::run_async(ex)(connector());
+        pump_until(ioc, done[0]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(!ec[0]);
+        BOOST_TEST(!done[1]);
+
+        acc.cancel();
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[1]);
+        BOOST_TEST(ec[1] == capy::cond::canceled);
+    }
+
+    void testAcceptorWaitsTogether()
+    {
+        checkAcceptorWaitsTogether<tcp_acceptor, tcp_socket>(
+            endpoint(ipv4_address::loopback(), 0));
+
+        test::temp_socket_dir tmp;
+        checkAcceptorWaitsTogether<local_stream_acceptor, local_stream_socket>(
+            test::must(make_local_endpoint(tmp.path())));
+    }
+
+    // A request that completed just before its socket closed reports
+    // on a socket that is gone. The object's next socket must not be
+    // told about it.
+    void testReopenIgnoresClosedSocketEvents()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        auto [e1, e2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        std::error_code ec[2];
+        bool done[2]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await e1.wait(w);
+            ec[i]    = e;
+            done[i]  = true;
+        };
+
+        capy::run_async(ex)(wait_t(wait_type::error, 0));
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+
+        // The peer's reset completes the request in the kernel. Its
+        // packet stays in the port until this coroutine suspends, and
+        // by then the socket has been closed, opened again, and has
+        // started a wait that the reported event would satisfy.
+        auto reopen = [&]() -> capy::task<> {
+            BOOST_TEST(!e2.set_option(socket_option::linger(true, 0)));
+            e2.close();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            e1.close();
+            BOOST_TEST(!e1.open(family::v4));
+            auto [e] = co_await e1.wait(wait_type::write);
+            ec[1]    = e;
+            done[1]  = true;
+        };
+        capy::run_async(ex)(reopen());
+
+        pump_until(ioc, done[0]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(ec[0] == capy::cond::canceled);
+        // A socket that never connected is not writable, so only the
+        // old socket's event could complete this wait.
+        settle(ioc);
+        BOOST_TEST(!done[1]);
+
+        e1.cancel();
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[1]);
+        BOOST_TEST(ec[1] == capy::cond::canceled);
+    }
+
+    // Waits of every kind started, completed and cancelled on one
+    // socket while two threads run the context: none is lost, and none
+    // completes twice.
+    void testWaitsOfEveryKindUnderLoad()
+    {
+        io_context ioc(iocp, 2);
+        udp_socket u(ioc);
+        BOOST_TEST(!u.open(family::v4));
+        BOOST_TEST(!u.bind(endpoint(ipv4_address::loopback(), 0)));
+        auto const port = u.local_endpoint().port();
+
+        std::atomic<bool> quit{false};
+        std::vector<std::thread> runners;
+        for (int i = 0; i < 2; ++i)
+            runners.emplace_back([&] {
+                while (!quit.load())
+                    std::ignore = ioc.run_one_for(std::chrono::milliseconds(5));
+            });
+
+        auto wait_t = [](udp_socket& s, wait_type w, std::atomic<int>& n,
+                         std::error_code& out) -> capy::task<> {
+            auto [e] = co_await s.wait(w);
+            out      = e;
+            ++n;
+        };
+
+        int lost  = 0;
+        int twice = 0;
+        int wrong = 0;
+        for (int i = 0; i < 400 && lost == 0; ++i)
+        {
+            std::stop_source stop_read;
+            std::stop_source stop_error;
+            std::atomic<int> n[3]{};
+            std::error_code ec[3];
+            capy::run_async(ioc.get_executor(), stop_read.get_token())(
+                wait_t(u, wait_type::read, n[0], ec[0]));
+            capy::run_async(ioc.get_executor(), stop_error.get_token())(
+                wait_t(u, wait_type::error, n[2], ec[2]));
+            capy::run_async(ioc.get_executor())(
+                wait_t(u, wait_type::write, n[1], ec[1]));
+
+            // Every other lap the read wait is cancelled instead of
+            // served, at a moment that varies against the others.
+            bool const cancel_read = (i % 2) != 0;
+            if (cancel_read)
+                stop_read.request_stop();
+            else
+                send_datagram_to(port);
+            if ((i % 3) == 0)
+                std::this_thread::yield();
+            stop_error.request_stop();
+
+            // Bounded only to fail rather than hang.
+            auto all = [&] { return n[0] != 0 && n[1] != 0 && n[2] != 0; };
+            for (int k = 0; k < 400 && !all(); ++k)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (!all())
+            {
+                ++lost;
+                // The parked waits refer to this lap's locals.
+                u.close();
+                for (int k = 0; k < 400 && !all(); ++k)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                break;
+            }
+            for (auto const& c : n)
+                if (c != 1)
+                    ++twice;
+            if (ec[1] || ec[2] != capy::cond::canceled ||
+                (cancel_read ? ec[0] != capy::cond::canceled : !!ec[0]))
+                ++wrong;
+
+            if (!cancel_read)
+            {
+                char sink[8];
+                ::recv(
+                    static_cast<SOCKET>(u.native_handle()), sink, sizeof(sink),
+                    0);
+            }
+        }
+        BOOST_TEST_EQ(lost, 0);
+        BOOST_TEST_EQ(twice, 0);
+        BOOST_TEST_EQ(wrong, 0);
+        u.close();
+        quit = true;
+        for (auto& t : runners)
+            t.join();
+    }
+
     void testDestroyWithParkedSocketOps()
     {
         int resumed = 0;
@@ -796,11 +1623,9 @@ struct iocp_paths_test
 
     void testDestroyWithParkedTcpStreamOps()
     {
-        // Each socket has one wait slot, so the four ops need four
-        // sockets: a read and a zero-byte-WSARecv read wait on one pair
-        // (nothing is ever sent), and a write wait on a full send
-        // buffer plus an error wait on a healthy socket, both parked in
-        // the poll reactor, on the other.
+        // A read and a read wait on one pair (nothing is ever sent),
+        // and a write wait on a full send buffer plus an error wait on
+        // a healthy socket on the other.
         int resumed = 0;
         {
             io_context ioc(iocp);
@@ -1354,6 +2179,21 @@ struct iocp_paths_test
         testStaleWaitCancelsFromDestroyedObjects();
         testReleaseWithKernelOpsInFlight();
         testCloseCancelsWithSecondHandle();
+        testCloseCancelsPollWaitWithSecondHandle();
+        testReadAndWriteWaitTogether();
+        testCancelOneWaitOfTwo();
+        testCancelEndsEveryWait();
+        testPeerShutdownLeavesWriteWaitPending();
+        testStreamWaitsTogether();
+        testWaitsReadyTogetherRunOneByOne();
+        testThrowingWaiterKeepsOtherWait();
+        testOtherWaitIsServedWhileOneRuns();
+        testNextWaitIgnoresCancelledWaitEvent();
+        testCancelledWaitIsOneHandler();
+        testWidenedRequestIsNotAHandler();
+        testAcceptorWaitsTogether();
+        testReopenIgnoresClosedSocketEvents();
+        testWaitsOfEveryKindUnderLoad();
         testDestroyWithParkedSocketOps();
         testDestroyWithParkedLocalOps();
         testDestroyWithParkedTcpStreamOps();

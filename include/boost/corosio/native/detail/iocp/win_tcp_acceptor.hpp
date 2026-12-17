@@ -22,6 +22,7 @@
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_afd.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 
@@ -58,22 +59,6 @@ struct accept_op : overlapped_op
     explicit accept_op(win_tcp_acceptor& acceptor_) noexcept;
 };
 
-/** Readiness-wait operation state for an acceptor. */
-struct acceptor_wait_op : overlapped_op
-{
-    win_tcp_acceptor& acceptor;
-    SOCKET listen_socket = INVALID_SOCKET;
-
-    static void do_complete(
-        void* owner,
-        scheduler_op* base,
-        std::uint32_t bytes,
-        std::uint32_t error);
-    static void do_cancel_impl(overlapped_op* op) noexcept;
-
-    explicit acceptor_wait_op(win_tcp_acceptor& acceptor_) noexcept;
-};
-
 /** Acceptor implementation for IOCP-based I/O.
 
     Collapses the historical internal-state/wrapper split into one
@@ -91,11 +76,10 @@ class win_tcp_acceptor final
 {
     friend class win_tcp_service;
     friend struct accept_op;
-    friend struct acceptor_wait_op;
 
     win_tcp_service& svc_;
     accept_op acc_;
-    acceptor_wait_op wt_;
+    win_afd_state afd_state_;
     SOCKET socket_ = INVALID_SOCKET;
     int family_    = AF_UNSPEC;
     endpoint local_endpoint_;

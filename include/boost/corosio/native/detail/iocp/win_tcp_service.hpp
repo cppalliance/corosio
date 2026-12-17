@@ -248,13 +248,6 @@ inline write_op::write_op(win_tcp_socket& internal_) noexcept
     cancel_func_ = &do_cancel_impl;
 }
 
-inline wait_op::wait_op(win_tcp_socket& internal_) noexcept
-    : overlapped_op(&do_complete)
-    , internal(internal_)
-{
-    cancel_func_ = &do_cancel_impl;
-}
-
 // Cancellation functions
 
 inline void
@@ -290,27 +283,6 @@ write_op::do_cancel_impl(overlapped_op* base) noexcept
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
     }
-}
-
-inline void
-wait_op::do_cancel_impl(overlapped_op* base) noexcept
-{
-    auto* op = static_cast<wait_op*>(base);
-    op->cancelled.store(true, std::memory_order_release);
-    // Best-effort cancel of any pending zero-byte WSARecv issued for
-    // wait_type::read. ERROR_NOT_FOUND when nothing overlapped is
-    // pending is harmless.
-    {
-        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
-        if (op->internal.socket_ != INVALID_SOCKET)
-        {
-            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
-        }
-    }
-    // wait_type::error parks the op in the auxiliary select reactor;
-    // wake it so the reactor can post a cancelled completion. A cancel
-    // for an op the reactor never registered finds nothing and returns.
-    op->internal.svc_.scheduler().cancel_wait(op);
 }
 
 // connect_op completion handler
@@ -403,32 +375,6 @@ write_op::do_complete(
     op->invoke_handler();
 }
 
-// wait_op completion handler
-
-inline void
-wait_op::do_complete(
-    void* owner,
-    scheduler_op* base,
-    std::uint32_t /*bytes*/,
-    std::uint32_t /*error*/)
-{
-    auto* op = static_cast<wait_op*>(base);
-
-    if (!owner)
-    {
-        op->destroy_awaiting();
-        return;
-    }
-
-    // Only the zero-byte WSARecv read wait; write and error waits come
-    // from the poll reactor through this op too.
-    if (op->w == wait_type::read)
-        op->dwError = normalize_read_wait_error(op->dwError);
-
-    auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
-}
-
 // win_tcp_socket
 
 inline win_tcp_socket::win_tcp_socket(win_tcp_service& svc) noexcept
@@ -436,7 +382,7 @@ inline win_tcp_socket::win_tcp_socket(win_tcp_service& svc) noexcept
     , conn_(*this)
     , rd_(*this)
     , wr_(*this)
-    , wt_(*this)
+    , afd_state_(svc.scheduler().io_locking_enabled())
 {
     socket_mutex_.set_enabled(svc_.scheduler().io_locking_enabled());
 }
@@ -460,7 +406,7 @@ win_tcp_socket::reuse() noexcept
     BOOST_COROSIO_ASSERT(!conn_.stop_cb);
     BOOST_COROSIO_ASSERT(!rd_.stop_cb);
     BOOST_COROSIO_ASSERT(!wr_.stop_cb);
-    BOOST_COROSIO_ASSERT(!wt_.stop_cb);
+    BOOST_COROSIO_ASSERT(afd_state_.quiescent());
 }
 
 inline void
@@ -728,66 +674,9 @@ win_tcp_socket::wait(
     std::stop_token token,
     std::error_code* ec)
 {
-    wt_.object_ref_ = detail::object_ref(this);
-
-    auto& op = wt_;
-    op.reset();
-    op.cont         = std::move(cont);
-    op.ex           = d;
-    op.ec_out       = ec;
-    op.bytes_out    = nullptr;
-    op.empty_buffer = true; // skip EOF translation in invoke_handler
-    op.w            = w;
-    op.start(token);
-
-    svc_.work_started();
-
-    // Closed-object contract: complete with bad_file_descriptor
-    // without touching the kernel or the wait reactor.
-    if (socket_ == INVALID_SOCKET)
-    {
-        svc_.on_completion(&op, WSAEBADF, 0);
-        return std::noop_coroutine();
-    }
-
-    if (w == wait_type::read)
-    {
-        // Zero-byte WSARecv: kernel signals completion when data is
-        // available without consuming any bytes from the stream. This
-        // is the documented Winsock pattern for "is the socket
-        // readable" notifications.
-        WSABUF wsabuf{0, nullptr};
-        DWORD flags = 0;
-
-        int result =
-            ::WSARecv(socket_, &wsabuf, 1, nullptr, &flags, &op, nullptr);
-
-        if (result == SOCKET_ERROR)
-        {
-            DWORD err = ::WSAGetLastError();
-            if (err != WSA_IO_PENDING)
-            {
-                svc_.on_completion(&op, err, 0);
-                return std::noop_coroutine();
-            }
-        }
-
-        // Must precede on_pending: once it runs another thread may
-        // complete the op and recycle this impl.
-        if (op.cancelled.load(std::memory_order_acquire))
-            ::CancelIoEx(reinterpret_cast<HANDLE>(socket_.load(std::memory_order_relaxed)), &op);
-
-        svc_.on_pending(&op);
-
-        return std::noop_coroutine();
-    }
-
-    // wait_type::write and wait_type::error: route through the
-    // auxiliary poll reactor. There is no overlapped primitive for
-    // "the send buffer has room" that does not also transfer bytes,
-    // and a write wait must report real writability.
-    svc_.scheduler().wait_reactor().register_wait(socket_, w, &op);
-    return std::noop_coroutine();
+    return svc_.scheduler().afd_poller().wait(
+        afd_state_, detail::object_ref(this), socket_, std::move(cont), d, w,
+        token, ec);
 }
 
 inline void
@@ -804,18 +693,16 @@ win_tcp_socket::cancel() noexcept
     conn_.request_cancel();
     rd_.request_cancel();
     wr_.request_cancel();
-    wt_.request_cancel();
-    // CancelIoEx covers overlapped I/O on the socket but cannot reach
-    // a wait op parked in the auxiliary reactor (no overlapped is
-    // outstanding). Route through the reactor explicitly.
-    svc_.scheduler().cancel_wait(&wt_);
+    // CancelIoEx on the socket covers its overlapped I/O but not the
+    // waits: their poll request is pending on a helper handle.
+    afd_state_.cancel_all();
 }
 
 inline void
 win_tcp_socket::close_socket() noexcept
 {
     if (socket_.load(std::memory_order_relaxed) == INVALID_SOCKET &&
-        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+        !afd_state_.attached())
         return;
 
     // Flag every op cancelled before tearing down the handle. closesocket()
@@ -827,13 +714,7 @@ win_tcp_socket::close_socket() noexcept
     conn_.request_cancel();
     rd_.request_cancel();
     wr_.request_cancel();
-    // wt_ is parked in the aux reactor (no overlapped outstanding), so it also
-    // needs an explicit reactor deregister before the SOCKET handle is closed;
-    // otherwise the reactor would keep polling a dangling fd (and on a Winsock
-    // SOCKET-id reuse the wrong fd could be polled briefly).
-    wt_.request_cancel();
-    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
-        svc_.scheduler().cancel_wait(&wt_);
+    svc_.scheduler().afd_poller().close(afd_state_);
 
     std::lock_guard<win_mutex> lock(socket_mutex_);
     SOCKET const s = socket_.load(std::memory_order_relaxed);
@@ -898,7 +779,6 @@ win_tcp_socket::release_socket() noexcept
             conn_.request_cancel();
             rd_.request_cancel();
             wr_.request_cancel();
-            wt_.request_cancel();
             ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
             // Sever the port association so the descriptor can be
             // adopted again; best-effort, the caller keeps a working
@@ -911,9 +791,8 @@ win_tcp_socket::release_socket() noexcept
             remote_endpoint_ = endpoint{};
         }
     }
-    if (s != INVALID_SOCKET &&
-        wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
-        svc_.scheduler().cancel_wait(&wt_);
+    if (s != INVALID_SOCKET)
+        svc_.scheduler().afd_poller().close(afd_state_);
     return static_cast<native_handle_type>(s);
 }
 

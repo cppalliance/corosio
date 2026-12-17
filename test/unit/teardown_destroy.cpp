@@ -19,6 +19,7 @@
 #include <boost/corosio/tcp_server.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
+#include <boost/corosio/wait_type.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/ex/strand.hpp>
@@ -520,6 +521,13 @@ struct teardown_destroy_test
                 std::ignore =
                     co_await s.read_some(capy::mutable_buffer(&ch, 1));
             };
+            auto on_wait = [](tcp_socket& s, destroy_count_t) -> capy::task<> {
+                std::ignore = co_await s.wait(wait_type::read);
+            };
+            auto owns_waiting = [](tcp_socket s,
+                                   destroy_count_t) -> capy::task<> {
+                std::ignore = co_await s.wait(wait_type::read);
+            };
             auto on_accept = [](tcp_acceptor& ac,
                                 destroy_count_t) -> capy::task<> {
                 std::ignore = co_await ac.accept();
@@ -539,6 +547,8 @@ struct teardown_destroy_test
             spawn(ioc)(on_delay(counted()));
             spawn(ioc)(on_read(a, counted()));
             spawn(ioc)(owns_socket(std::move(c), counted()));
+            spawn(ioc)(on_wait(b, counted()));
+            spawn(ioc)(owns_waiting(std::move(d), counted()));
             spawn(ioc)(on_accept(acc, counted()));
             spawn(ioc)(
                 owns_acceptor(std::move(owned), counted()));

@@ -1555,7 +1555,7 @@ struct self_test
         std::ignore = ::closesocket(s);
     }
 
-    // The library reaches the two ntdll entry points through
+    // The library reaches its ntdll entry points through
     // GetProcAddress, so the substitution has to survive the same
     // lookup the library performs.
     void testNtPointersAreWrapped()
@@ -1584,6 +1584,40 @@ struct self_test
             BOOST_TEST(
                 fn(INVALID_HANDLE_VALUE, iosb, &info,
                    static_cast<ULONG>(sizeof(info)), 61) != 0);
+            BOOST_TEST(f.fired());
+        }
+
+        // The two the poller issues its requests through. An armed
+        // call never reaches the system, so it needs no real arguments.
+        using nt_create_fn = LONG(NTAPI*)(
+            HANDLE*, ACCESS_MASK, void*, void*, LARGE_INTEGER*, ULONG, ULONG,
+            ULONG, ULONG, void*, ULONG);
+        auto const create =
+            reinterpret_cast<nt_create_fn>(reinterpret_cast<void (*)()>(
+                ::GetProcAddress(ntdll, "NtCreateFile")));
+        BOOST_TEST(create != nullptr);
+        {
+            fault_scope f(sys::NtCreateFile, test_err);
+            HANDLE h = nullptr;
+            BOOST_TEST(
+                create(
+                    &h, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, 0) !=
+                0);
+            BOOST_TEST(f.fired());
+        }
+        using nt_ioctl_fn = LONG(NTAPI*)(
+            HANDLE, HANDLE, void*, void*, void*, ULONG, void*, ULONG, void*,
+            ULONG);
+        auto const device_ioctl =
+            reinterpret_cast<nt_ioctl_fn>(reinterpret_cast<void (*)()>(
+                ::GetProcAddress(ntdll, "NtDeviceIoControlFile")));
+        BOOST_TEST(device_ioctl != nullptr);
+        {
+            fault_scope f(sys::NtDeviceIoControlFile, test_err);
+            BOOST_TEST(
+                device_ioctl(
+                    INVALID_HANDLE_VALUE, nullptr, nullptr, nullptr, nullptr, 0,
+                    nullptr, 0, nullptr, 0) != 0);
             BOOST_TEST(f.fired());
         }
 

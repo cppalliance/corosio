@@ -27,7 +27,8 @@ namespace boost::corosio::detail {
 
     All I/O handles are registered with key_io (0), and dispatch
     happens via the function pointer in the overlapped_op structure.
-    The other keys are for internal scheduler signals.
+    The poller's helper handles are registered with key_poll. The other
+    keys are for internal scheduler signals.
 */
 enum completion_key : ULONG_PTR
 {
@@ -49,7 +50,11 @@ enum completion_key : ULONG_PTR
 
     /** Posted capy::work_item node. OVERLAPPED* is actually the
         work_node* from work_item::release(). */
-    key_continuation = 5
+    key_continuation = 5,
+
+    /** A socket's poll request completed. OVERLAPPED* points to its
+        win_afd_request. */
+    key_poll = 6
 };
 
 } // namespace boost::corosio::detail

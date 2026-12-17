@@ -291,14 +291,12 @@ struct zero_alloc_test
         BOOST_TEST_EQ(in, out);
     }
 
-    // Both directions are waited on because IOCP serves them
-    // differently: wait(read) is a zero-byte WSARecv, wait(write) goes
-    // through the wait reactor, which hands each request to its
-    // polling thread in a buffer that keeps its capacity. On the
-    // reactor backends the read wait parks on the socket's existing
-    // registration and the write wait finds the socket writable at
-    // once; io_uring submits a poll from an op embedded in the socket.
-    // None of that should allocate once warmed.
+    // Both directions are waited on. On IOCP a wait is a poll request
+    // the socket keeps the memory for. On the reactor backends the
+    // read wait parks on the socket's existing registration and the
+    // write wait finds the socket writable at once; io_uring submits a
+    // poll from an op embedded in the socket. None of that should
+    // allocate once warmed.
     void testWaitIsZeroAlloc()
     {
         io_context ioc(Backend);
@@ -338,33 +336,13 @@ struct zero_alloc_test
         for (int i = 0; i < warmup_cycles; ++i)
             waitCycle(ioc, ex, reader, writer);
 
-        auto measure = [&] {
-            alloc_count.store(0, std::memory_order_relaxed);
-            alloc_armed.store(true, std::memory_order_relaxed);
-            for (int i = 0; i < measured_cycles; ++i)
-                waitCycle(ioc, ex, reader, writer);
-            alloc_armed.store(false, std::memory_order_relaxed);
-            return alloc_count.load(std::memory_order_relaxed);
-        };
+        alloc_count.store(0, std::memory_order_relaxed);
+        alloc_armed.store(true, std::memory_order_relaxed);
+        for (int i = 0; i < measured_cycles; ++i)
+            waitCycle(ioc, ex, reader, writer);
+        alloc_armed.store(false, std::memory_order_relaxed);
 
-        long long allocs = measure();
-
-        // IOCP: the wait reactor and its callers trade two request
-        // buffers, and each grows the first time a request lands on
-        // it. Callers nearly always get the same one, so the other can
-        // stay cold through warmup and grow inside the window. It
-        // grows once, so a second window has nothing left to warm,
-        // while a reactor that allocates on every wake fails both.
-#if BOOST_COROSIO_HAS_IOCP
-        if constexpr (
-            std::is_same_v<std::decay_t<decltype(Backend)>, iocp_t>)
-        {
-            if (allocs != 0)
-                allocs = measure();
-        }
-#endif
-
-        BOOST_TEST_EQ(allocs, 0LL);
+        BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
     }
 
     void testReuseIdentityIsZeroAlloc()

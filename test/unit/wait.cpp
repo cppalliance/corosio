@@ -633,10 +633,9 @@ struct wait_test
         BOOST_TEST(wait_ec == capy::cond::canceled);
     }
 
-    // Cancel a UDP wait_read while it's parked. On IOCP this exercises
-    // the auxiliary WSAPoll reactor's cancel_wait path, where the op
-    // has no overlapped I/O pending so CancelIoEx is a no-op and the
-    // cancellation must be delivered through the reactor itself.
+    // Cancel a UDP wait_read while it's parked. On IOCP the wait is a
+    // poll request on a helper handle, where CancelIoEx on the socket
+    // is a no-op and the cancel has to name the helper.
     void testUdpCancellation()
     {
         io_context ioc(Backend);
@@ -892,7 +891,7 @@ struct wait_test
     }
 
     // wait(wait_type::error) on a listening acceptor parks in the
-    // error-poll path (aux reactor on IOCP, POLL_ADD on io_uring);
+    // error-poll path (a poll request on IOCP, POLL_ADD on io_uring);
     // cancel() completes it with the canceled condition.
     template<class Acceptor, class Endpoint>
     void checkAcceptorErrorWaitCancel(Endpoint ep)
