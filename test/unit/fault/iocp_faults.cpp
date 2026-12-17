@@ -1618,19 +1618,18 @@ struct iocp_faults
         BOOST_TEST_EQ(overflowed, 3u);
     }
 
-    /* The error probe an error wait runs when its events came.
+    /* No wait reads the socket's error.
+
+       Reading SO_ERROR resets it, and the error belongs to the read or
+       write that follows, or to the library that owns the socket. So a
+       read or write wait reports readiness and an error wait reports
+       that the condition holds, all with no error.
 
        The peer is reset before the wait is registered, so the request
        finds the condition in hand and nothing here depends on a round
        landing between two coroutines.
-
-       A read or write wait reports readiness and leaves SO_ERROR for
-       the read or write that follows, so the probe must not run for
-       it: reading SO_ERROR resets it. An error wait runs the probe, and
-       when the probe answers nothing it falls through to
-       WSAECONNABORTED.
     */
-    void testErrorWaitProbe()
+    void testWaitLeavesSoError()
     {
         for (wait_type w :
              {wait_type::read, wait_type::write, wait_type::error})
@@ -1647,9 +1646,9 @@ struct iocp_faults
                 // so this is a reset rather than an orderly shutdown.
                 s2.close();
                 premise = wait_for_poll_error(s1);
-                // Process-wide, so the probe trips it on whichever thread
-                // runs the wait's handler; nothing else calls getsockopt
-                // while it is up.
+                // Process-wide, so a read of SO_ERROR on any thread
+                // trips it; nothing else calls getsockopt while it is
+                // up.
                 probe.emplace(sys::getsockopt, WSAENOTSOCK, 1u, any_thread);
                 auto [ec] = co_await s1.wait(w);
                 wec       = ec;
@@ -1665,16 +1664,8 @@ struct iocp_faults
             probe.reset();
             BOOST_TEST(!expired);
             BOOST_TEST(premise);
-            if (w == wait_type::error)
-            {
-                BOOST_TEST(probed);
-                BOOST_TEST(wec == std::errc::connection_aborted);
-            }
-            else
-            {
-                BOOST_TEST(!probed);
-                BOOST_TEST(!wec);
-            }
+            BOOST_TEST(!probed);
+            BOOST_TEST(!wec);
             BOOST_TEST(s1.is_open());
             s1.close();
         }
@@ -1723,10 +1714,10 @@ struct iocp_faults
         BOOST_TEST(!expired);
         BOOST_TEST(done_err);
         BOOST_TEST(done_late);
-        // The wait on the dead handle is answered with an error of its
-        // own, not with a cancellation.
-        BOOST_TEST(eec);
-        BOOST_TEST(eec != capy::error::canceled);
+        // The wait on the dead handle is answered, with no error like
+        // any wait whose events came: the next call on the socket
+        // names the failure.
+        BOOST_TEST(!eec);
         BOOST_TEST(!wec);
         BOOST_TEST(!lec);
         // s1's handle is already gone; this closes a socket id no
@@ -2015,7 +2006,7 @@ struct iocp_faults
         testUdpIoFails();
         testWaitRefusedBySystem();
         testSocketsShareHelperHandles();
-        testErrorWaitProbe();
+        testWaitLeavesSoError();
         testWaitOnHandleClosedElsewhere();
         testWaitOnHandleAlreadyClosed();
         testLocalSetupFails();

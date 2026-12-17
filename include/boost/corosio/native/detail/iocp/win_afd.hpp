@@ -262,36 +262,11 @@ events_for_wait(wait_type w) noexcept
     // full one whose peer only stopped sending has to keep waiting.
     case wait_type::write:
         return poll_send | gone;
+    // Not the peer's close either: it is not an error, and the read
+    // wait reports it.
     default:
-        return poll_receive_expedited | poll_disconnect | gone;
+        return poll_receive_expedited | gone;
     }
-}
-
-/** Return the error a completed error wait reports.
-
-    Out-of-band data alone completes the wait with no error. For the
-    rest the driver says that something happened to the connection, not
-    what. `SO_ERROR` names the error when one is set, and a socket that
-    woke the wait without one, as on the peer's close, reports
-    `WSAECONNABORTED`: the contract is a non-zero error_code.
-
-    @param events The events the request reported to the wait.
-    @param s The socket; reading `SO_ERROR` resets it.
-*/
-inline DWORD
-error_wait_result(ULONG events, SOCKET s) noexcept
-{
-    if ((events & ~poll_receive_expedited) == 0)
-        return 0;
-
-    int so_err = 0;
-    int sz     = sizeof(so_err);
-    if (::getsockopt(
-            s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err), &sz) ==
-            0 &&
-        so_err != 0)
-        return static_cast<DWORD>(so_err);
-    return WSAECONNABORTED;
 }
 
 } // namespace win_afd

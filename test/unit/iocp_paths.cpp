@@ -1113,8 +1113,139 @@ struct iocp_paths_test
         e2.close();
         pump_until(ioc, done[1]);
         BOOST_TEST(done[1]);
-        BOOST_TEST(!!ec[1]);
-        BOOST_TEST(ec[1] != capy::cond::canceled);
+        BOOST_TEST(!ec[1]);
+    }
+
+    // The peer's orderly close is not an error: it completes the read
+    // wait and leaves the error wait pending, as on epoll and select.
+    void testPeerCloseLeavesErrorWaitPending()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        auto [e1, e2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        std::error_code ec[2];
+        bool done[2]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await e1.wait(w);
+            ec[i]    = e;
+            done[i]  = true;
+        };
+
+        capy::run_async(ex)(wait_t(wait_type::read, 0));
+        capy::run_async(ex)(wait_t(wait_type::error, 1));
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+        BOOST_TEST(!done[1]);
+
+        // No zero linger on this pair, so this is a FIN.
+        e2.close();
+        pump_until(ioc, done[0]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(!ec[0]);
+
+        settle(ioc);
+        BOOST_TEST(!done[1]);
+
+        e1.cancel();
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[1]);
+        BOOST_TEST(ec[1] == capy::cond::canceled);
+    }
+
+    // Out-of-band data is the one condition of the error wait that
+    // leaves the connection as it was. The read wait is not asked
+    // about it and stays pending.
+    void testOutOfBandDataCompletesErrorWait()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        auto [e1, e2] = test::must(
+            test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));
+
+        std::error_code ec[2];
+        bool done[2]{};
+        auto wait_t = [&](wait_type w, int i) -> capy::task<> {
+            auto [e] = co_await e1.wait(w);
+            ec[i]    = e;
+            done[i]  = true;
+        };
+
+        capy::run_async(ex)(wait_t(wait_type::read, 0));
+        capy::run_async(ex)(wait_t(wait_type::error, 1));
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+        BOOST_TEST(!done[1]);
+
+        char const urgent = '!';
+        BOOST_TEST_EQ(
+            ::send(
+                static_cast<SOCKET>(e2.native_handle()), &urgent, 1, MSG_OOB),
+            1);
+        pump_until(ioc, done[1]);
+        BOOST_TEST(done[1]);
+        BOOST_TEST(!ec[1]);
+        settle(ioc);
+        BOOST_TEST(!done[0]);
+
+        e1.cancel();
+        pump_until(ioc, done[0]);
+        BOOST_TEST(done[0]);
+        BOOST_TEST(ec[0] == capy::cond::canceled);
+    }
+
+    // A refused connect, made on the native handle by a library that
+    // owns the socket. The error wait completes with no error and
+    // leaves SO_ERROR for that library to read.
+    void testFailedConnectCompletesErrorWait()
+    {
+        io_context ioc(iocp);
+        auto ex = ioc.get_executor();
+
+        // Bound and not listening, so a connect to it is refused.
+        tcp_acceptor closed(ioc);
+        BOOST_TEST(!closed.open());
+        BOOST_TEST(!closed.bind(endpoint(ipv4_address::loopback(), 0)));
+
+        tcp_socket s(ioc);
+        BOOST_TEST(!s.open());
+        auto const raw     = static_cast<SOCKET>(s.native_handle());
+        u_long nonblocking = 1;
+        BOOST_TEST(::ioctlsocket(raw, FIONBIO, &nonblocking) == 0);
+        sockaddr_in to{};
+        to.sin_family      = AF_INET;
+        to.sin_port        = htons(closed.local_endpoint().port());
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        BOOST_TEST(
+            ::connect(
+                raw, reinterpret_cast<sockaddr const*>(&to), sizeof(to)) ==
+            SOCKET_ERROR);
+        BOOST_TEST_EQ(::WSAGetLastError(), WSAEWOULDBLOCK);
+
+        std::error_code wec;
+        bool done   = false;
+        auto waiter = [&]() -> capy::task<> {
+            auto [e] = co_await s.wait(wait_type::error);
+            wec      = e;
+            done     = true;
+        };
+        capy::run_async(ex)(waiter());
+
+        // Windows retries a refused connect for about two seconds.
+        pump_until(ioc, done);
+        BOOST_TEST(done);
+        BOOST_TEST(!wec);
+
+        int so_err = 0;
+        int len    = sizeof(so_err);
+        BOOST_TEST(
+            ::getsockopt(
+                raw, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_err),
+                &len) == 0);
+        BOOST_TEST_EQ(so_err, WSAECONNREFUSED);
     }
 
     // A reset makes both waits ready in one report of the driver. Each
@@ -2185,6 +2316,9 @@ struct iocp_paths_test
         testCancelEndsEveryWait();
         testPeerShutdownLeavesWriteWaitPending();
         testStreamWaitsTogether();
+        testPeerCloseLeavesErrorWaitPending();
+        testOutOfBandDataCompletesErrorWait();
+        testFailedConnectCompletesErrorWait();
         testWaitsReadyTogetherRunOneByOne();
         testThrowingWaiterKeepsOtherWait();
         testOtherWaitIsServedWhileOneRuns();

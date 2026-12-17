@@ -170,12 +170,11 @@ reach an unrelated file:
   descriptor become NOPs and their ops complete cancelled. A cancel that cannot be queued is
   deferred by op and queued ahead of the next op's SQE, which may reuse
   the address.
-- **Option probes** for error waits are skipped once the op is flagged
-  cancelled on io_uring (`SO_TYPE`) and IOCP (`SO_ERROR`, which a read
-  clears). IOCP probes under the lock close takes before `closesocket`.
-  The reactor backends probe under the descriptor mutex, and close
-  clears the descriptor's number under that mutex before closing it, so
-  a probe never reads a reused number.
+- **Option probes** for error waits (`SO_TYPE`) are skipped once the op
+  is flagged cancelled on io_uring. IOCP never probes. The reactor
+  backends probe under the descriptor mutex, and close clears the
+  descriptor's number under that mutex before closing it, so a probe
+  never reads a reused number.
 
 ## 6. Teardown
 
@@ -255,7 +254,7 @@ How the code meets each rule:
 | §5.1 reactor | Conforms, sockets, acceptors and posix descriptors alike (`reactor_io_core::abandon_all`). Close deregisters, then hands its reference to `retire_descriptor`; whether the descriptor is queued is consulted only in `hand_off`. |
 | §5.2 multishot | Conforms. The fault harness still fakes terminal completions, so it swallows the real one that follows. |
 | §5.3 IOCP | Conforms: socket and acceptor initiators re-check cancellation before `on_pending`, as the handle initiators do. IOCP is checked only by Windows CI. |
-| §5.5 descriptor numbers | Conforms: posix file gate, uring flush before close or release, cancelled waits skip the probe on uring and IOCP. |
+| §5.5 descriptor numbers | Conforms: posix file gate, uring flush before close or release, cancelled waits skip the probe on uring, and IOCP waits never probe. |
 | §5.4 executor queues | Conforms: every op owns a move-only `capy::coro_chain` backed by the root `capy::chain_state`. |
 | §6 teardown | Conforms on all backends. Implemented per backend with no shared statement. Every service gives up its work in `shutdown()` and posts nothing from its destructor, so every frame is destroyed before any service (`testShutdownDestroysFramesBeforeServices` in `teardown_destroy.cpp`). |
 | §7 recycling | Mixed. Some `reuse()` methods assert fields others reset. |
