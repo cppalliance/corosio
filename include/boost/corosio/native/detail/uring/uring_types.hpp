@@ -874,33 +874,11 @@ class BOOST_COROSIO_DECL uring_tcp_acceptor final
         endpoint,
         uring_tcp_acceptor_service>;
 
-    // Error-wait slot; read waits complete from the delivery queue.
-    // See the wait() override.
-    uring_wait_op wait_op_;
-
 public:
     explicit uring_tcp_acceptor(
         uring_tcp_acceptor_service& svc, uring_scheduler& sched) noexcept
         : base_type(svc, sched)
     {
-    }
-
-    /** Extend the base reset with this acceptor's own `wait_op_` slot.
-
-        @pre refs_ == 0, no wait in flight (see base_type::reuse()).
-    */
-    void reuse() noexcept
-    {
-        base_type::reuse();
-        BOOST_COROSIO_ASSERT(!wait_op_.stop_cb);
-    }
-
-    /// Cancel this acceptor's readiness wait, if one is in flight.
-    void cancel_wait_op() noexcept
-    {
-        wait_op_.request_cancel();
-        if (this->fd_ >= 0)
-            this->sched_->cancel_ops({&wait_op_});
     }
 
     std::coroutine_handle<> accept(
@@ -912,60 +890,6 @@ public:
     {
         return base_type::dispatch_or_queue(
             std::move(cont), ex, token, ec, peer);
-    }
-
-    std::coroutine_handle<> wait(
-        capy::coro_chain&& cont,
-        capy::executor_ref ex,
-        wait_type w,
-        std::stop_token token,
-        std::error_code* ec) override
-    {
-        // Closed-object contract: complete with bad_file_descriptor
-        // instead of parking a waiter no accept machinery will signal.
-        if (this->fd_ < 0)
-        {
-            auto* op   = this->acquire_node();
-            op->cont   = std::move(cont);
-            op->ex     = ex;
-            op->ec_out = ec;
-            op->err    = EBADF;
-            this->sched_->post(op);
-            return std::noop_coroutine();
-        }
-        // A live arming drains the kernel queue as connections
-        // arrive, so a poll on the listener would miss them; read
-        // waits complete from the delivery queue.
-        if (w == wait_type::read)
-        {
-            this->park_read_wait(std::move(cont), ex, token, ec);
-            return std::noop_coroutine();
-        }
-        // Writability carries no meaning for a listening socket;
-        // fail uniformly instead of never completing.
-        if (w == wait_type::write)
-        {
-            auto* op   = this->acquire_node();
-            op->cont   = std::move(cont);
-            op->ex     = ex;
-            op->ec_out = ec;
-            op->err    = ENOTSUP;
-            this->sched_->post(op);
-            return std::noop_coroutine();
-        }
-        // Errors are not consumed by the accept machinery, so the
-        // error wait still polls the descriptor.
-        wait_op_.prepare(
-            std::move(cont), ex, ec, this->fd_, this->sched_, detail::object_ref(this),
-            POLLPRI | POLLERR | POLLHUP, token);
-        this->sched_->work_started_for_io();
-        if (wait_op_.cancelled.load(std::memory_order_acquire))
-        {
-            this->sched_->post_deferred(&wait_op_);
-            return std::noop_coroutine();
-        }
-        uring_submit_op(*this->sched_, &wait_op_);
-        return std::noop_coroutine();
     }
 
     static void adopt_thunk(io_object::implementation* peer, int fd) noexcept
@@ -1931,33 +1855,12 @@ class BOOST_COROSIO_DECL uring_local_stream_acceptor final
         corosio::local_endpoint,
         uring_local_stream_acceptor_service>;
 
-    // Error-wait slot. See uring_tcp_acceptor::wait_op_.
-    uring_wait_op wait_op_;
-
 public:
     explicit uring_local_stream_acceptor(
         uring_local_stream_acceptor_service& svc,
         uring_scheduler& sched) noexcept
         : base_type(svc, sched)
     {
-    }
-
-    /** Extend the base reset with this acceptor's own `wait_op_` slot.
-
-        @pre refs_ == 0, no wait in flight (see base_type::reuse()).
-    */
-    void reuse() noexcept
-    {
-        base_type::reuse();
-        BOOST_COROSIO_ASSERT(!wait_op_.stop_cb);
-    }
-
-    /// Cancel this acceptor's readiness wait, if one is in flight.
-    void cancel_wait_op() noexcept
-    {
-        wait_op_.request_cancel();
-        if (this->fd_ >= 0)
-            this->sched_->cancel_ops({&wait_op_});
     }
 
     std::coroutine_handle<> accept(
@@ -1969,60 +1872,6 @@ public:
     {
         return base_type::dispatch_or_queue(
             std::move(cont), ex, token, ec, peer);
-    }
-
-    std::coroutine_handle<> wait(
-        capy::coro_chain&& cont,
-        capy::executor_ref ex,
-        wait_type w,
-        std::stop_token token,
-        std::error_code* ec) override
-    {
-        // Closed-object contract: complete with bad_file_descriptor
-        // instead of parking a waiter no accept machinery will signal.
-        if (this->fd_ < 0)
-        {
-            auto* op   = this->acquire_node();
-            op->cont   = std::move(cont);
-            op->ex     = ex;
-            op->ec_out = ec;
-            op->err    = EBADF;
-            this->sched_->post(op);
-            return std::noop_coroutine();
-        }
-        // A live arming drains the kernel queue as connections
-        // arrive, so a poll on the listener would miss them; read
-        // waits complete from the delivery queue.
-        if (w == wait_type::read)
-        {
-            this->park_read_wait(std::move(cont), ex, token, ec);
-            return std::noop_coroutine();
-        }
-        // Writability carries no meaning for a listening socket;
-        // fail uniformly instead of never completing.
-        if (w == wait_type::write)
-        {
-            auto* op   = this->acquire_node();
-            op->cont   = std::move(cont);
-            op->ex     = ex;
-            op->ec_out = ec;
-            op->err    = ENOTSUP;
-            this->sched_->post(op);
-            return std::noop_coroutine();
-        }
-        // Errors are not consumed by the accept machinery, so the
-        // error wait still polls the descriptor.
-        wait_op_.prepare(
-            std::move(cont), ex, ec, this->fd_, this->sched_, detail::object_ref(this),
-            POLLPRI | POLLERR | POLLHUP, token);
-        this->sched_->work_started_for_io();
-        if (wait_op_.cancelled.load(std::memory_order_acquire))
-        {
-            this->sched_->post_deferred(&wait_op_);
-            return std::noop_coroutine();
-        }
-        uring_submit_op(*this->sched_, &wait_op_);
-        return std::noop_coroutine();
     }
 
     static void adopt_thunk(io_object::implementation* peer, int fd) noexcept
