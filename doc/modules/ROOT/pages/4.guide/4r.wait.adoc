@@ -28,18 +28,55 @@ include::example$snippets/4r_wait.cpp[tag=assume]
 == Overview
 
 Three directions are exposed via the cpp:wait_type[] enum. Keep at most
-one `wait()` outstanding per socket or acceptor, whatever its direction.
-An io_uring socket has one wait slot shared by all three directions.
+one `wait()` of each direction outstanding per socket or acceptor.
 
 The awaitable yields an `error_code` with no `bytes_transferred`. On
-success the socket is ready; the wait consumes no data from it. A
-hangup or a pending error counts as ready for a read or write wait, and
-the read or write that follows reports it.
+success the socket is ready. The wait consumes no data from it, and
+leaves any pending error for the read or write that follows to report.
 
 [source,cpp]
 ----
 include::example$snippets/4r_wait.cpp[tag=wait_read,indent=0]
 ----
+
+== What Completes a Wait
+
+A wait completes with no error when its condition holds, whether it
+held when the wait started or arrived while the wait was pending. The
+conditions are those Linux `poll()` reports for a TCP socket. They are
+the same on every backend, except where a kernel decides otherwise (see
+<<backend-notes>>):
+
+[cols="1,3"]
+|===
+| Direction | Completed by
+
+| `read`
+| data; the peer shutting down its send direction; this side shutting
+down its receive direction; a pending error; a hangup
+
+| `write`
+| room in the send buffer; this side shutting down its send direction;
+a pending error; a hangup
+
+| `error`
+| out-of-band data; a pending error, such as a reset or a refused
+connect; a hangup
+|===
+
+A hangup is this side shutting down both directions, each side shutting
+down its send direction, or the connection reset. It completes every
+direction. The peer shutting down only its send direction completes
+only a read wait: the socket can still send, and nothing has gone
+wrong.
+
+Besides cancellation, with `capy::cond::canceled`, a wait fails only
+when it cannot wait at all:
+
+* On a closed object, with `errc::bad_file_descriptor`.
+* On one that does not support the wait, with
+  `errc::operation_not_supported`.
+* When the system refuses what the wait needs.
 
 == Wrapping a Nonblocking C API
 
@@ -79,7 +116,7 @@ This applies to sockets. A library that owns a non-socket descriptor —
 a pipe, a tty, `inotify`, `eventfd` — needs the same readiness
 notification.
 cpp:posix_stream_descriptor[] provides it with the same read and write
-`wait()`. Error waits and devices without poll support differ, as
+`wait()`. Devices without poll support differ, as
 xref:4.guide/4s.native-descriptors.adoc#errors-surface[Where Errors Surface]
 describes.
 
@@ -171,11 +208,40 @@ whose base handle cannot be found, which a layered service provider can
 cause, cannot be waited on: its waits fail with
 `errc::operation_not_supported`.
 
-A read wait on a stream socket reports what `WSAPoll` reports. Windows
-does not count a socket as readable once the local side has shut down
-its receive direction, or before the socket was ever connected. A read
-wait on such a socket stays pending there, and completes on the other
-backends. The public API is otherwise uniform across platforms.
+The driver does not report a shutdown of this side, so corosio applies
+the shutdowns made through `shutdown()` itself. One made on the native
+handle is not seen. Nor does Windows tell a stream socket that never
+connected from one whose connect, made on the native handle, is still
+in flight. Every wait on such a socket stays pending, where Linux
+completes it as hung up.
+
+A few conditions are left to the kernel and differ from the table above:
+
+* macOS reports the receive side closing, by the peer or by
+  `shutdown()`, to a poll for urgent data. There it completes an error
+  wait too.
+* FreeBSD does not report a stream socket that never connected as hung
+  up; its waits stay pending there, as on Windows. Nor does FreeBSD 15
+  report an AF_UNIX socket shut down in both directions to an error
+  wait.
+* On io_uring and kqueue, out-of-band data that arrives after an error
+  wait was submitted does not complete it. The kernel does not wake the
+  poll request or the filter for it. On io_uring, data already pending
+  when the wait starts does.
+* macOS `poll()` does not report urgent data on a TCP socket, though
+  `select()` does, so there only the select backend's error wait sees
+  it.
+* Some kernels report `POLLRDHUP` to every io_uring poll request. Once
+  the receive side is closed, by the peer or by `shutdown()`, a write or
+  error wait on io_uring then completes at once. The socket may still
+  have no room or no error. The upstream commit "io_uring/poll:
+  don't poll a writer for a read side hangup" (November 2026) stops it.
+* On select, an error wait misses a reset or a hangup that the kernel
+  reports only as readability, while the socket is readable. It is
+  readable when it holds unread data or after the peer has shut down
+  its send direction. Watching for it would keep the loop busy.
+* A full AF_UNIX socket on Linux does not count as writable after this
+  side shuts down its send direction, where a TCP socket does.
 
 == See Also
 
