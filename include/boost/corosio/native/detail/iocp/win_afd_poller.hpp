@@ -26,6 +26,7 @@ instead of including this header directly."
 
 #include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
+#include <boost/corosio/shutdown_type.hpp>
 #include <boost/corosio/wait_type.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/native/detail/iocp/win_afd.hpp>
@@ -78,7 +79,7 @@ namespace boost::corosio::detail {
     A socket whose base handle cannot be found is not served: its wait
     completes with WSAEOPNOTSUPP.
 
-    Thread-safe: wait and close may be called from any thread.
+    Thread-safe: wait, shutdown and close may be called from any thread.
 
     There is no stop(): the services close every socket before the
     scheduler drains the port. A close cancels its socket's request,
@@ -122,6 +123,16 @@ public:
 
     /// Cancel the waits of a socket that is closing or being released.
     void close(win_afd_state& st) noexcept;
+
+    /** Record a local shutdown of a socket, which the driver does not
+        report, and complete the pending waits it satisfies.
+
+        Call after the shutdown succeeded.
+
+        @param st The state of the socket.
+        @param what The directions that were shut down.
+    */
+    void shutdown(win_afd_state& st, shutdown_type what) noexcept;
 
     /** Handle the packet of a socket's request.
 
@@ -324,6 +335,24 @@ win_afd_poller::start(win_afd_wait_op& op, SOCKET fd)
     win_afd_state& st = op.state;
     std::unique_lock<win_mutex> lock(st.mutex);
 
+    // A canceller that came before the op was marked found nothing to
+    // cancel. One that comes later finds it waiting.
+    if (op.cancelled.load(std::memory_order_acquire))
+    {
+        lock.unlock();
+        sched_.on_completion(&op, ERROR_OPERATION_ABORTED, 0);
+        return;
+    }
+
+    // Before attach: a socket the driver cannot serve is still ready
+    // once shut down.
+    if (st.locally_ready(op.kind))
+    {
+        lock.unlock();
+        sched_.on_completion(&op, 0, 0);
+        return;
+    }
+
     if (st.helper.load(std::memory_order_relaxed) == nullptr)
     {
         if (DWORD const err = attach(fd, st); err != 0)
@@ -332,15 +361,6 @@ win_afd_poller::start(win_afd_wait_op& op, SOCKET fd)
             sched_.on_completion(&op, err, 0);
             return;
         }
-    }
-
-    // A canceller that came before the op was marked found nothing to
-    // cancel. One that comes later finds it waiting.
-    if (op.cancelled.load(std::memory_order_acquire))
-    {
-        lock.unlock();
-        sched_.on_completion(&op, ERROR_OPERATION_ABORTED, 0);
-        return;
     }
 
     op.waiting = true;
@@ -364,8 +384,40 @@ win_afd_poller::close(win_afd_state& st) noexcept
     st.cancel_all();
 
     std::lock_guard<win_mutex> lock(st.mutex);
+    st.local = 0;
     if (st.helper.load(std::memory_order_relaxed) != nullptr)
         detach(st);
+}
+
+inline void
+win_afd_poller::shutdown(win_afd_state& st, shutdown_type what) noexcept
+{
+    std::lock_guard<win_mutex> lock(st.mutex);
+    if (what != shutdown_send)
+        st.local |= win_afd::poll_disconnect;
+    if (what != shutdown_receive)
+        st.local |= win_afd::poll_send;
+    if ((st.local & win_afd::poll_disconnect) != 0 &&
+        (st.local & win_afd::poll_send) != 0)
+        st.local |= win_afd::poll_abort;
+
+    // A cancelled wait is the request's handler to complete.
+    for (auto& op : st.waits)
+    {
+        if (op.waiting && !op.cancelled.load(std::memory_order_acquire) &&
+            st.locally_ready(op.kind))
+        {
+            op.waiting = false;
+            sched_.on_completion(&op, 0, 0);
+        }
+    }
+
+    // No wait left: cancel, or the request holds the context's work
+    // forever. A wider need, such as the peer's close after a send
+    // shutdown: the handler sends the request again.
+    ULONG const want = st.wanted();
+    if (want == 0 || (want & ~st.armed) != 0)
+        st.cancel_poll();
 }
 
 inline bool
@@ -389,6 +441,11 @@ win_afd_poller::on_request(LPOVERLAPPED ov, DWORD err)
             err = 0;
         else if (err == 0 && st.info.NumberOfHandles != 0)
             events = st.info.Handles[0].Events & st.armed;
+        // After this side stopped sending, the peer's close leaves
+        // nothing open: a hangup.
+        if ((events & win_afd::poll_disconnect) != 0 &&
+            (st.local & win_afd::poll_send) != 0)
+            events |= win_afd::poll_abort;
         st.phase = win_afd_state::request_phase::idle;
 
         for (auto& op : st.waits)
