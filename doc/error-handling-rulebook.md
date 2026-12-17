@@ -183,9 +183,10 @@ second channel:
   `work_started()`. An operation nothing counted reports through its
   owner's channel instead of the completion queue.
 - Infrastructure an operation needs but does not own — the
-  blocking-I/O pool's worker threads, the wait reactor's polling
-  thread — is created on the first operation that needs it, and a
-  system that refuses it answers through that operation's completion.
+  blocking-I/O pool's worker threads, the helper handles IOCP's
+  readiness waits are issued on — is created on the first operation
+  that needs it, and a system that refuses it answers through that
+  operation's completion.
   The refusal is that operation's alone: the next one asks again. A
   refusal the initiator learns of on its own thread, before any part of
   the operation is cross-thread, completes there — the same exit the
@@ -233,8 +234,7 @@ second channel:
   `resource_unavailable_try_again` (io_uring submission queue
   exhausted, for a submitted op, for the signal reader, and for a
   multishot arming that never reached the kernel, latched on the
-  object until an arming succeeds; and a polling thread the system
-  would not start).
+  object until an arming succeeds).
 - Portable comparison comes from **normalizing at the boundary**: the
   Windows `make_err` maps the contracted WSA/Win32 codes to
   generic-category `errc` values (`WSAEOPNOTSUPP`, `WSAENOTSOCK`,

@@ -24,6 +24,7 @@
 #include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_afd.hpp>
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
@@ -87,30 +88,6 @@ struct write_op : overlapped_op
     explicit write_op(win_tcp_socket& internal_) noexcept;
 };
 
-/** Readiness-wait operation state.
-
-    Completion conveys an error_code only (no bytes_transferred).
-    wait_type::read posts a zero-byte WSARecv: the kernel signals
-    completion when data arrives without consuming it.
-    wait_type::write and wait_type::error park the op in the
-    auxiliary poll reactor until the socket becomes writable or the
-    kernel reports an error condition.
-*/
-struct wait_op : overlapped_op
-{
-    wait_type w = wait_type::read;
-    win_tcp_socket& internal;
-
-    static void do_complete(
-        void* owner,
-        scheduler_op* base,
-        std::uint32_t bytes,
-        std::uint32_t error);
-    static void do_cancel_impl(overlapped_op* op) noexcept;
-
-    explicit wait_op(win_tcp_socket& internal_) noexcept;
-};
-
 /** Socket implementation for IOCP-based I/O.
 
     Collapses the historical internal-state/wrapper split into one
@@ -131,13 +108,12 @@ class win_tcp_socket final
     friend struct read_op;
     friend struct write_op;
     friend struct connect_op;
-    friend struct wait_op;
 
     win_tcp_service& svc_;
     connect_op conn_;
     read_op rd_;
     write_op wr_;
-    wait_op wt_;
+    win_afd_state afd_state_;
     mutable win_mutex socket_mutex_;
     std::atomic<SOCKET> socket_{INVALID_SOCKET};
     int family_    = AF_UNSPEC;

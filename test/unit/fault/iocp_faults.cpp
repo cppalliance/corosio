@@ -79,18 +79,9 @@ struct post_awaitable
     void await_resume() const noexcept {}
 };
 
-// One entry point make_wakeup_pair calls, the code to fail it with,
-// and which of its calls to that entry point to hit.
-struct wakeup_arm
-{
-    sys which;
-    int err;
-    unsigned nth = 1;
-};
-
-// An operation the wait reactor can no longer complete parks forever,
-// and a run loop that never returns reads as a job timeout on CI
-// rather than as a failure. This turns that into an assertion.
+// An operation nothing completes parks forever, and a run loop that
+// never returns reads as a job timeout on CI rather than as a failure.
+// This turns that into an assertion.
 capy::task<>
 stop_guard(io_context& ioc, bool& expired)
 {
@@ -100,18 +91,15 @@ stop_guard(io_context& ioc, bool& expired)
 }
 
 // Wait until the provider reports the error condition on `s`, and say
-// whether it ever did. The wait reactor keys off the same bits, so a
-// round that never carried them is a premise the caller did not have
-// rather than a failure of the code under test. `events` is what the
-// reactor would have asked for, since whether the error bits come back
-// at all is the provider's answer to that question and not to another.
+// whether it ever did. A round that never carried it is a premise the
+// caller did not have rather than a failure of the code under test.
 bool
-wait_for_poll_error(tcp_socket& s, SHORT events)
+wait_for_poll_error(tcp_socket& s)
 {
     constexpr SHORT err_bits = POLLERR | POLLHUP | POLLNVAL;
     WSAPOLLFD pfd{};
     pfd.fd     = static_cast<SOCKET>(s.native_handle());
-    pfd.events = events;
+    pfd.events = POLLWRNORM;
     for (int i = 0; i < 200; ++i)
     {
         pfd.revents = 0;
@@ -121,30 +109,10 @@ wait_for_poll_error(tcp_socket& s, SHORT events)
     return false;
 }
 
-// Say what the provider makes of `s` for each mask an error wait
-// could register with. Only reached where the mask the reactor uses
-// carried no error condition, so a round that has to choose another
-// one is not blind.
-void
-report_poll_masks(tcp_socket& s)
-{
-    SHORT const masks[] = {0, POLLRDNORM, POLLWRNORM, POLLRDBAND};
-    for (SHORT m : masks)
-    {
-        WSAPOLLFD pfd{static_cast<SOCKET>(s.native_handle()), m, 0};
-        ::WSASetLastError(0);
-        int const n = ::WSAPoll(&pfd, 1, 0);
-        std::fprintf(
-            stderr, "fault harness: events %d -> %d, revents %d, error %d\n",
-            static_cast<int>(m), n, static_cast<int>(pfd.revents),
-            ::WSAGetLastError());
-    }
-}
-
 } // namespace
 
 /* Faults on the IOCP backend itself: the scheduler, its completion
-   dequeue, the socket services and the auxiliary wait reactor. The
+   dequeue, the socket services and the readiness waits. The
    file, resolver, host_name and signal paths live in win_faults.cpp.
 */
 struct iocp_faults
@@ -676,7 +644,7 @@ struct iocp_faults
         auto [a, b] = must(make_socket_pair(ioc));
         char buf[8] = {};
         char out[4] = "abc";
-        std::error_code rec, wec, rcec, wcec, eec, wtec;
+        std::error_code rec, wec, rcec, wcec, eec;
         std::size_t en = 99;
         bool expired   = false;
         auto body      = [&]() -> capy::task<> {
@@ -694,13 +662,6 @@ struct iocp_faults
                     co_await a.write_some(capy::const_buffer(out, 3));
                 std::ignore = n;
                 wec         = ec;
-                BOOST_TEST(f.fired());
-            }
-            {
-                // A wait for readability is a zero-byte WSARecv.
-                fault_scope f(sys::WSARecv, WSAENOTSOCK);
-                auto [ec] = co_await a.wait(wait_type::read);
-                wtec      = ec;
                 BOOST_TEST(f.fired());
             }
             {
@@ -755,7 +716,6 @@ struct iocp_faults
         BOOST_TEST(!expired);
         BOOST_TEST(rec == std::errc::not_a_socket);
         BOOST_TEST(wec == std::errc::not_a_socket);
-        BOOST_TEST(wtec == std::errc::not_a_socket);
         BOOST_TEST(rcec == std::errc::connection_reset);
         BOOST_TEST(wcec == std::errc::connection_reset);
         BOOST_TEST(eec == capy::error::eof);
@@ -1209,251 +1169,6 @@ struct iocp_faults
         BOOST_TEST(rcec == std::errc::connection_reset);
     }
 
-    void testWaitReactorSetupFails()
-    {
-        // The wakeup channel is built as the scheduler is, right after
-        // the resolver service starts Winsock, and nothing before it
-        // in the construction reaches these entry points -- so the
-        // counts below are the pair's own. A reactor that cannot be
-        // woken can never report readiness, so the context refuses to
-        // construct rather than handing back one whose every wait
-        // would park forever. The codes are ones neither make_err nor
-        // iocp_make_err rewrites, so what is injected is what the
-        // constructor throws.
-        static constexpr wakeup_arm arms[] = {
-            {sys::socket, WSAEMFILE},
-            {sys::bind, WSAEACCES},
-            {sys::listen, WSAEINVAL},
-            {sys::getsockname, WSAEFAULT},
-            // The second socket() in make_wakeup_pair is the peer that
-            // connects to the listener.
-            {sys::socket, WSAENOBUFS, 2u},
-            {sys::connect, WSAENETDOWN},
-            {sys::accept, WSAEINPROGRESS},
-            {sys::ioctlsocket, WSAENOTCONN},
-        };
-        // The completion port, the timer wakeup and whichever wakeup
-        // sockets were already open are all the failed construction's
-        // to release. A leak of one handle per attempt has to separate
-        // from the ambient drift, so each arm runs sixteen times
-        // against a growth budget of eight.
-        for (auto const& arm : arms)
-        {
-            expect_no_handle_leak(
-                [&] {
-                    fault_scope f(arm.which, arm.err, arm.nth);
-                    expect_system_error(
-                        [] { io_context ioc(iocp); }, win_err(arm.err));
-                    BOOST_TEST(f.fired());
-                },
-                16, 8);
-        }
-    }
-
-    // A context that constructs owns a wakeup channel, so the reactor
-    // has something to poll and the wait it is handed completes. The
-    // polling thread is the half that waits for a reason to exist: one
-    // that was already running would be sitting in WSAPoll, so a
-    // context that never waits leaves the arm below unspent.
-    void testWaitReactorStartsOnFirstWait()
-    {
-        if (!hook_is_live(sys::WSAPoll))
-        {
-            skip_dead_hook("WSAPoll");
-        }
-        else
-        {
-            // any_thread: a thread that had started would be polling
-            // on its own, not on this one. The arm outlives the
-            // context so a poll begun during teardown counts too.
-            fault_scope f(sys::WSAPoll, WSAENOBUFS, 1u, any_thread);
-            {
-                io_context quiet(iocp);
-                udp_socket s(quiet);
-                BOOST_TEST(!s.open(family::v4));
-                BOOST_TEST(!s.bind(loopback()));
-                s.close();
-            }
-            BOOST_TEST(!f.fired());
-        }
-
-        io_context ioc(iocp);
-        auto [s1, s2] = must(make_socket_pair(ioc));
-        std::error_code wec;
-        bool done    = false;
-        bool expired = false;
-        auto body    = [&]() -> capy::task<> {
-            auto [ec] = co_await s1.wait(wait_type::write);
-            wec       = ec;
-            done      = true;
-            ioc.stop();
-        };
-        capy::run_async(ioc.get_executor())(body());
-        capy::run_async(ioc.get_executor())(stop_guard(ioc, expired));
-        ioc.run();
-        BOOST_TEST(!expired);
-        BOOST_TEST(done);
-        BOOST_TEST(!wec);
-        s1.close();
-        s2.close();
-    }
-
-    /* A wake that never left has to be retried, not swallowed.
-
-       `wake_pending_` is set before the send and stands for a byte in
-       the wakeup channel, so a send that failed leaves it claiming a
-       byte nobody sent. Every later register, cancel and stop then
-       coalesces into that phantom, and the poll they were meant to end
-       is indefinite.
-
-       A parked wait starts the polling thread, so the cancels below
-       have a thread to wake. A cancel only sends once the byte already
-       in the channel is drained, so they repeat until two sends have
-       failed; a latch would coalesce every later wake into the phantom,
-       and the final cancel, sent with nothing failing, would never
-       reach the thread.
-    */
-    void testWakeSendFails()
-    {
-        if (!hook_is_live(sys::send))
-        {
-            skip_dead_hook("send");
-            return;
-        }
-        {
-            io_context ioc(iocp);
-            auto [s1, s2] = must(make_socket_pair(ioc));
-            std::error_code parked_ec;
-            bool parked_done = false;
-            bool expired     = false;
-            bool fired       = false;
-            auto parked      = [&]() -> capy::task<> {
-                auto [ec]   = co_await s1.wait(wait_type::error);
-                parked_ec   = ec;
-                parked_done = true;
-            };
-            auto breaker = [&]() -> capy::task<> {
-                {
-                    // Thread-local, not any_thread: every send below is
-                    // on this thread. The pauses bound the retries, not
-                    // a timing assertion.
-                    fault_scope first(sys::send, WSAENOBUFS, 1);
-                    fault_scope second(sys::send, WSAENOBUFS, 2);
-                    for (int i = 0; i < 100 && !second.fired(); ++i)
-                    {
-                        s1.cancel();
-                        std::ignore = co_await corosio::delay(
-                            std::chrono::milliseconds(5));
-                    }
-                    fired = first.fired() && second.fired();
-                }
-                s1.cancel();
-                for (int i = 0; i < 100 && !parked_done; ++i)
-                    std::ignore =
-                        co_await corosio::delay(std::chrono::milliseconds(5));
-                ioc.stop();
-            };
-            capy::run_async(ioc.get_executor())(parked());
-            capy::run_async(ioc.get_executor())(breaker());
-            capy::run_async(ioc.get_executor())(stop_guard(ioc, expired));
-            ioc.run();
-            BOOST_TEST(fired);
-            BOOST_TEST(!expired);
-            BOOST_TEST(parked_done);
-            BOOST_TEST(parked_ec == capy::error::canceled);
-            s1.close();
-            s2.close();
-        }
-        // And a context whose wakes all failed still answers a wait
-        // rather than leaving it outstanding. Nothing raises the error
-        // condition on a healthy pair, so the cancel below is the only
-        // thing that can end this wait: a reactor whose wakes were
-        // swallowed would leave it parked.
-        io_context ioc(iocp);
-        auto [s1, s2] = must(make_socket_pair(ioc));
-        std::error_code parked_ec;
-        bool expired = false;
-        auto parked  = [&]() -> capy::task<> {
-            auto [ec] = co_await s1.wait(wait_type::error);
-            parked_ec = ec;
-            ioc.stop();
-        };
-        auto breaker = [&]() -> capy::task<> {
-            s1.cancel();
-            co_return;
-        };
-        capy::run_async(ioc.get_executor())(parked());
-        capy::run_async(ioc.get_executor())(breaker());
-        capy::run_async(ioc.get_executor())(stop_guard(ioc, expired));
-        ioc.run();
-        BOOST_TEST(!expired);
-        BOOST_TEST(parked_ec == capy::error::canceled);
-        s1.close();
-        s2.close();
-    }
-
-    void testWaitReactorPollFails()
-    {
-        io_context ioc(iocp);
-        auto [s1, s2] = must(make_socket_pair(ioc));
-        std::optional<fault_scope> arm;
-        std::error_code parked_ec;
-        bool expired = false;
-        auto parked  = [&]() -> capy::task<> {
-            // An error wait on a quiet socket never becomes ready, so
-            // the only thing that can complete it is the reactor
-            // leaving its loop.
-            auto [ec] = co_await s1.wait(wait_type::error);
-            parked_ec = ec;
-            ioc.stop();
-        };
-        auto breaker = [&]() -> capy::task<> {
-            // Armed after the wait above is queued, so whichever poll
-            // fails first already has that op in hand: the drain on
-            // the way out covers registered_ and pending_register_
-            // alike.
-            arm.emplace(sys::WSAPoll, WSAENOBUFS, 1u, any_thread);
-            // A cancel for an op the reactor never registered is a
-            // no-op that still pokes the self-pipe.
-            s2.cancel();
-            co_return;
-        };
-        capy::run_async(ioc.get_executor())(parked());
-        capy::run_async(ioc.get_executor())(breaker());
-        capy::run_async(ioc.get_executor())(stop_guard(ioc, expired));
-        ioc.run();
-        BOOST_TEST(!expired);
-        BOOST_TEST(arm.has_value() && arm->fired());
-        // No entry of the poll set accounts for WSAENOBUFS, so the
-        // reactor leaves for good -- and the op it was holding is told
-        // what happened rather than that someone cancelled it.
-        BOOST_TEST(parked_ec == win_err(WSAENOBUFS));
-        arm.reset();
-
-        // The polling thread left for good and nothing restarts it, so
-        // a wait registered afterwards has nobody to report its
-        // readiness. Refusing it is the only answer that is not a park
-        // forever, and the refusal names what killed the thread rather
-        // than claiming a cancellation. io_context::stop() does not
-        // reach the reactor, so this is the reactor's own state
-        // answering and not a stopped scheduler.
-        ioc.restart();
-        std::error_code late_ec;
-        bool late_expired = false;
-        auto late         = [&]() -> capy::task<> {
-            auto [ec] = co_await s1.wait(wait_type::error);
-            late_ec   = ec;
-            ioc.stop();
-        };
-        capy::run_async(ioc.get_executor())(late());
-        capy::run_async(ioc.get_executor())(stop_guard(ioc, late_expired));
-        ioc.run();
-        BOOST_TEST(!late_expired);
-        BOOST_TEST(late_ec == win_err(WSAENOBUFS));
-        s1.close();
-        s2.close();
-    }
-
     void testLocalSetupFails()
     {
         io_context ioc(iocp);
@@ -1776,23 +1491,90 @@ struct iocp_faults
         BOOST_TEST(rec == std::errc::not_a_socket);
     }
 
-    /* The error probe the wait reactor runs on a raised poll event.
+    /* What a wait needs from the system and does not get costs that
+       wait alone.
 
-       Only the write and error waits reach the reactor at all: a wait
-       for readability is a zero-byte WSARecv
-       (win_tcp_socket::wait). The peer is reset before
-       the wait is registered, so the reactor's first poll already has
-       the condition in hand and nothing here depends on a round
+       A poll request names the socket by its base handle, which a
+       layered provider may keep to itself. It goes out on a helper
+       handle, which a socket's first wait opens and binds to the port
+       when no group has room, and the driver may refuse the request.
+       No packet comes after any of these: the wait completes with the
+       refusal, and the next one asks again.
+    */
+    void testWaitRefusedBySystem()
+    {
+        if (!hook_is_live(sys::NtCreateFile))
+        {
+            skip_dead_hook("NtCreateFile");
+            return;
+        }
+        // The two NT calls answer with a status, which the poller
+        // turns into ERROR_GEN_FAILURE; their arm's error goes unread.
+        struct
+        {
+            sys which;
+            DWORD err;
+            std::error_code want;
+        } const cases[] = {
+            {sys::WSAIoctl, WSAEOPNOTSUPP,
+             std::make_error_code(std::errc::operation_not_supported)},
+            {sys::NtCreateFile, ERROR_GEN_FAILURE, win_err(ERROR_GEN_FAILURE)},
+            {sys::CreateIoCompletionPort, ERROR_NO_SYSTEM_RESOURCES,
+             win_err(ERROR_NO_SYSTEM_RESOURCES)},
+            {sys::NtDeviceIoControlFile, ERROR_GEN_FAILURE,
+             win_err(ERROR_GEN_FAILURE)},
+        };
+        for (auto const& c : cases)
+        {
+            io_context ioc(iocp);
+            auto [s1, s2] = must(make_socket_pair(ioc));
+            std::error_code refused;
+            std::error_code served = std::make_error_code(std::errc::io_error);
+            bool fired             = false;
+            bool expired           = false;
+            auto body              = [&]() -> capy::task<> {
+                {
+                    fault_scope f(c.which, c.err);
+                    auto [ec] = co_await s1.wait(wait_type::read);
+                    refused   = ec;
+                    fired     = f.fired();
+                }
+                char const byte = 'x';
+                auto [sec, n] =
+                    co_await s2.write_some(capy::const_buffer(&byte, 1));
+                std::ignore = n;
+                auto [ec]   = co_await s1.wait(wait_type::read);
+                served      = sec ? sec : ec;
+                ioc.stop();
+            };
+            capy::run_async(ioc.get_executor())(body());
+            capy::run_async(ioc.get_executor())(stop_guard(ioc, expired));
+            ioc.run();
+            BOOST_TEST(!expired);
+            BOOST_TEST(fired);
+            BOOST_TEST(refused == c.want);
+            BOOST_TEST(!served);
+            s1.close();
+            s2.close();
+        }
+    }
+
+    /* The error probe an error wait runs when its events came.
+
+       The peer is reset before the wait is registered, so the request
+       finds the condition in hand and nothing here depends on a round
        landing between two coroutines.
 
-       A write wait reports readiness and leaves SO_ERROR for the write
-       that follows, so the probe must not run for it: reading SO_ERROR
-       resets it. An error wait runs the probe, and when the probe
-       answers nothing it falls through to WSAECONNABORTED.
+       A read or write wait reports readiness and leaves SO_ERROR for
+       the read or write that follows, so the probe must not run for
+       it: reading SO_ERROR resets it. An error wait runs the probe, and
+       when the probe answers nothing it falls through to
+       WSAECONNABORTED.
     */
-    void testWaitReactorErrorProbe()
+    void testErrorWaitProbe()
     {
-        for (bool error_wait : {false, true})
+        for (wait_type w :
+             {wait_type::read, wait_type::write, wait_type::error})
         {
             io_context ioc(iocp);
             auto [s1, s2] = must(make_socket_pair(ioc));
@@ -1805,15 +1587,14 @@ struct iocp_faults
                 // make_socket_pair leaves both ends on a zero linger,
                 // so this is a reset rather than an orderly shutdown.
                 s2.close();
-                premise = wait_for_poll_error(s1, POLLWRNORM);
-                // The probe runs on the reactor's polling thread, so the
-                // arm has to be process-wide; nothing else calls
-                // getsockopt while it is up.
+                premise = wait_for_poll_error(s1);
+                // Process-wide, so the probe trips it on whichever thread
+                // runs the wait's handler; nothing else calls getsockopt
+                // while it is up.
                 probe.emplace(sys::getsockopt, WSAENOTSOCK, 1u, any_thread);
-                auto [ec] = co_await s1.wait(
-                    error_wait ? wait_type::error : wait_type::write);
-                wec    = ec;
-                probed = probe->fired();
+                auto [ec] = co_await s1.wait(w);
+                wec       = ec;
+                probed    = probe->fired();
                 probe.reset();
                 ioc.stop();
             };
@@ -1825,7 +1606,7 @@ struct iocp_faults
             probe.reset();
             BOOST_TEST(!expired);
             BOOST_TEST(premise);
-            if (error_wait)
+            if (w == wait_type::error)
             {
                 BOOST_TEST(probed);
                 BOOST_TEST(wec == std::errc::connection_aborted);
@@ -1840,111 +1621,13 @@ struct iocp_faults
         }
     }
 
-    /* An error wait is answered, and costs the context nothing.
+    /* A handle closed behind the library's back ends its own wait and
+       no other.
 
-       events_for_wait used to ask WSAPoll for POLLPRI, which this
-       provider does not implement and refuses the whole call for: the
-       reactor left its loop, drained every op it held and refused
-       every later register, so one error wait disabled waiting on the
-       context for good. The bit it asks for now has to be one the
-       provider takes, and the error condition an error wait is after
-       arrives in revents either way.
+       The driver completes a poll request when the handle it names
+       closes, whoever closed it.
     */
-    void testErrorWaitOnThisProvider()
-    {
-        {
-            // The provider on its own, with none of the library in it.
-            io_context ioc(iocp);
-            auto [s1, s2] = must(make_socket_pair(ioc));
-            auto const fd = static_cast<SOCKET>(s1.native_handle());
-            WSAPOLLFD pfd{fd, POLLRDBAND, 0};
-            ::WSASetLastError(0);
-            int const n   = ::WSAPoll(&pfd, 1, 0);
-            int const err = ::WSAGetLastError();
-            if (n == SOCKET_ERROR)
-            {
-                // The other bit an error wait could register with,
-                // named here so a round that has to choose again is
-                // not blind.
-                WSAPOLLFD quiet{fd, 0, 0};
-                ::WSASetLastError(0);
-                int const qn = ::WSAPoll(&quiet, 1, 0);
-                std::fprintf(
-                    stderr,
-                    "fault harness: WSAPoll refuses POLLRDBAND with "
-                    "%d; asked for nothing it answers %d, revents %d, "
-                    "error %d\n",
-                    err, qn, static_cast<int>(quiet.revents),
-                    ::WSAGetLastError());
-            }
-            BOOST_TEST(n != SOCKET_ERROR);
-            // Accepted or ignored, the bit must not cost a live socket
-            // its validity.
-            BOOST_TEST((pfd.revents & POLLNVAL) == 0);
-            s1.close();
-            s2.close();
-        }
-
-        // The contract: a reset answers the error wait, and a wait
-        // registered afterwards is answered too. Both pairs are built
-        // before the run, since make_socket_pair runs the context.
-        io_context ioc(iocp);
-        auto [s1, s2] = must(make_socket_pair(ioc));
-        auto [h1, h2] = must(make_socket_pair(ioc));
-        std::error_code eec, wec;
-        bool premise = false;
-        bool expired = false;
-        auto body    = [&]() -> capy::task<> {
-            // Zero linger on both ends, so this is a reset and not an
-            // orderly shutdown.
-            s2.close();
-            premise = wait_for_poll_error(s1, POLLRDBAND);
-            if (!premise)
-            {
-                report_poll_masks(s1);
-                ioc.stop();
-                co_return;
-            }
-            auto [ec] = co_await s1.wait(wait_type::error);
-            eec       = ec;
-            auto [wc] = co_await h1.wait(wait_type::write);
-            wec       = wc;
-            ioc.stop();
-        };
-        capy::run_async(ioc.get_executor())(body());
-        capy::run_async(ioc.get_executor())(stop_guard(ioc, expired));
-        ioc.run();
-        BOOST_TEST(!expired);
-        BOOST_TEST(premise);
-        // The reset itself, or the substitution the reactor makes when
-        // SO_ERROR has nothing to add -- but never a cancellation,
-        // which nothing here cancelled.
-        BOOST_TEST(eec);
-        BOOST_TEST(eec != capy::error::canceled);
-        BOOST_TEST(!wec);
-        s1.close();
-        h1.close();
-        h2.close();
-    }
-
-    /* A descriptor the provider refuses costs its own wait and no
-       other.
-
-       WSAPoll validates the whole array before it polls any of it, so
-       one socket it no longer recognises refuses the call for every
-       registration in the set. close_socket asks the reactor to drop
-       the entry before it closes the handle, but the ask is read on
-       the reactor's next pass and the handle is gone before then, so
-       a poll carrying the dead descriptor is reachable in ordinary
-       use (win_tcp_socket::close_socket says so).
-
-       Closed behind the library's back rather than through a
-       fault_scope: the reactor answers the refusal by asking about
-       each entry on its own, so the arm would have to fail the set
-       poll and that entry's own poll, and the harness arms one call
-       ordinal at a time.
-    */
-    void testWaitReactorEntryRefused()
+    void testWaitOnHandleClosedElsewhere()
     {
         io_context ioc(iocp);
         // Both pairs exist before anything is closed, so no socket id
@@ -1966,12 +1649,8 @@ struct iocp_faults
         };
         auto breaker = [&]() -> capy::task<> {
             ::closesocket(static_cast<SOCKET>(s1.native_handle()));
-            // A register is what makes the reactor rebuild its poll
-            // set around the entry that is now gone.
             auto [wc] = co_await h1.wait(wait_type::write);
             wec       = wc;
-            // And one more afterwards: a reactor that survived the
-            // refusal still takes registrations.
             auto [lc] = co_await h2.wait(wait_type::write);
             lec       = lc;
             done_late = true;
@@ -1985,10 +1664,8 @@ struct iocp_faults
         BOOST_TEST(!expired);
         BOOST_TEST(done_err);
         BOOST_TEST(done_late);
-        // Whether the provider refused the call or flagged the entry
-        // POLLNVAL, the wait on the dead descriptor is answered with
-        // an error of its own and not with the abort a drained reactor
-        // hands out.
+        // The wait on the dead handle is answered with an error of its
+        // own, not with a cancellation.
         BOOST_TEST(eec);
         BOOST_TEST(eec != capy::error::canceled);
         BOOST_TEST(!wec);
@@ -2162,7 +1839,7 @@ struct iocp_faults
         BOOST_TEST(!acc.listen());
         char buf[8] = {};
         char out[4] = "abc";
-        std::error_code rec, wec, wtec, sdec;
+        std::error_code rec, wec, sdec;
         bool expired = false;
         auto body    = [&]() -> capy::task<> {
             local_stream_socket c(ioc), peer(ioc);
@@ -2192,14 +1869,6 @@ struct iocp_faults
                 BOOST_TEST(f.fired());
             }
             {
-                // A wait for readability is a zero-byte WSARecv here
-                // too.
-                fault_scope f(sys::WSARecv, WSAENOTSOCK);
-                auto [ec] = co_await c.wait(wait_type::read);
-                wtec      = ec;
-                BOOST_TEST(f.fired());
-            }
-            {
                 fault_scope f(sys::shutdown, WSAENOTCONN);
                 sdec = c.shutdown(local_stream_socket::shutdown_both);
                 BOOST_TEST(f.fired());
@@ -2216,7 +1885,6 @@ struct iocp_faults
         BOOST_TEST(!expired);
         BOOST_TEST(rec == std::errc::connection_reset);
         BOOST_TEST(wec == win_err(WSAENOBUFS));
-        BOOST_TEST(wtec == std::errc::not_a_socket);
         BOOST_TEST(sdec == win_err(WSAENOTCONN));
     }
 
@@ -2256,13 +1924,9 @@ struct iocp_faults
         testExtensionPointersMissing();
         testUdpSetupFails();
         testUdpIoFails();
-        testWaitReactorSetupFails();
-        testWaitReactorStartsOnFirstWait();
-        testWakeSendFails();
-        testWaitReactorPollFails();
-        testWaitReactorErrorProbe();
-        testErrorWaitOnThisProvider();
-        testWaitReactorEntryRefused();
+        testWaitRefusedBySystem();
+        testErrorWaitProbe();
+        testWaitOnHandleClosedElsewhere();
         testLocalSetupFails();
         testLocalConnectAcceptFails();
         testLocalIoFails();

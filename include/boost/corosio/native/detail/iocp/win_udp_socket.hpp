@@ -22,6 +22,7 @@
 #include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_afd.hpp>
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
@@ -118,21 +119,6 @@ struct udp_recv_op : overlapped_op
     explicit udp_recv_op(win_udp_socket& internal_) noexcept;
 };
 
-/** Readiness-wait operation (datagram socket). */
-struct udp_wait_op : overlapped_op
-{
-    win_udp_socket& internal;
-
-    static void do_complete(
-        void* owner,
-        scheduler_op* base,
-        std::uint32_t bytes,
-        std::uint32_t error);
-    static void do_cancel_impl(overlapped_op* op) noexcept;
-
-    explicit udp_wait_op(win_udp_socket& internal_) noexcept;
-};
-
 /** Datagram socket implementation for IOCP-based I/O.
 
     Collapses the historical internal-state/wrapper split into one
@@ -153,7 +139,6 @@ class win_udp_socket final
     friend struct udp_connect_op;
     friend struct udp_send_op;
     friend struct udp_recv_op;
-    friend struct udp_wait_op;
 
     win_udp_service& svc_;
     send_to_op wr_;
@@ -161,7 +146,7 @@ class win_udp_socket final
     udp_connect_op conn_;
     udp_send_op send_wr_;
     udp_recv_op recv_rd_;
-    udp_wait_op wt_;
+    win_afd_state afd_state_;
     mutable win_mutex socket_mutex_;
     std::atomic<SOCKET> socket_{INVALID_SOCKET};
     int family_    = AF_UNSPEC;

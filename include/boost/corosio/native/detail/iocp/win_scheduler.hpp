@@ -48,7 +48,7 @@ namespace boost::corosio::detail {
 // Forward declarations
 struct overlapped_op;
 class win_timers;
-class win_wait_reactor;
+class win_afd_poller;
 
 BOOST_COROSIO_MSVC_WARNING_PUSH
 BOOST_COROSIO_MSVC_WARNING_DISABLE(4324) // structure was padded due to alignment specifier
@@ -150,6 +150,13 @@ private:
     inline std::size_t do_one(unsigned long timeout_ms);
     inline std::size_t do_one_wait(unsigned long timeout_ms, bool& took_wake);
 
+    // Hand the packet of a poll request to the poller; returns true if
+    // a handler ran.
+    inline bool on_poll_request(LPOVERLAPPED ov, unsigned long err);
+
+    // The poller counts its requests in pending_io_.
+    friend class win_afd_poller;
+
     // Cache line 1: read-mostly state after construction/configuration.
     void* iocp_;
     bool scheduler_locking_disabled_ = false;
@@ -159,7 +166,7 @@ private:
     BOOST_COROSIO_MSVC_WARNING_DISABLE(
         4251) // std::/detail:: members, dll-interface
     std::unique_ptr<win_timers> timers_;
-    std::unique_ptr<win_wait_reactor> wait_reactor_;
+    std::unique_ptr<win_afd_poller> afd_poller_;
 
     // Cache line 2: hot atomic work counters modified on every I/O submit
     // and completion; isolated from read-only iocp_ and timers_ pointers.
@@ -185,18 +192,8 @@ private:
     BOOST_COROSIO_MSVC_WARNING_POP
 
 public:
-    /** Return the auxiliary select-based reactor for wait operations.
-
-        Built with the scheduler and stopped+joined in ~win_scheduler,
-        so it is always there to hand a wait to. Used by socket and
-        acceptor wait() implementations whose readiness cannot be
-        expressed natively in IOCP (datagram-read, acceptor-read,
-        error-wait).
-    */
-    inline win_wait_reactor& wait_reactor();
-
-    /// Cancel a parked wait op. Safe to call from any thread.
-    inline void cancel_wait(overlapped_op* op) noexcept;
+    /// Return the poller that serves the sockets' and acceptors' waits.
+    inline win_afd_poller& afd_poller();
 };
 
 BOOST_COROSIO_MSVC_WARNING_POP
@@ -217,6 +214,7 @@ BOOST_COROSIO_MSVC_WARNING_POP
       - key_result_stored (3): Results pre-stored in OVERLAPPED
       - key_posted: Carries a scheduler_op* in the OVERLAPPED pointer
       - key_continuation: Carries a capy::work_node* in the OVERLAPPED pointer
+      - key_poll: A socket's poll request, dispatch via the poller
 */
 
 namespace iocp {
@@ -256,11 +254,10 @@ struct thread_context_guard
 
 } // namespace iocp
 
-// The constructor, ~win_scheduler(), shutdown(), wait_reactor() and
-// cancel_wait() are defined at the bottom of this header so the
-// unique_ptr<win_wait_reactor>'s deleter, its operator* and
-// wait_reactor_->stop() see the type complete. The constructor needs
-// it to build the reactor, and its unwind path to destroy it.
+// The constructor, ~win_scheduler() and afd_poller() are defined at the
+// bottom of this header so the unique_ptr<win_afd_poller>'s deleter
+// and its operator* see the type complete. The constructor needs it
+// to build the poller, and its unwind path to destroy it.
 
 inline void
 win_scheduler::post(std::coroutine_handle<> h) const
@@ -806,6 +803,17 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
                 return 1;
             }
 
+            case key_poll:
+            {
+                pending_io_.fetch_sub(1, std::memory_order_acq_rel);
+                finish_on_exit on_exit{this};
+                // One that answers no wait is not a handler to the
+                // caller, who may have asked for one.
+                if (on_poll_request(overlapped, err))
+                    return 1;
+                continue;
+            }
+
             default:      // LCOV_EXCL_LINE unreachable: closed key set
                 continue; // LCOV_EXCL_LINE unreachable: closed key set
             }
@@ -916,16 +924,16 @@ win_scheduler::update_timeout()
 
 } // namespace boost::corosio::detail
 
-// Defer including the auxiliary wait reactor until the scheduler is
-// fully defined, since the reactor's inline methods call back into
-// win_scheduler. This also gives the ctor, dtor and wait_reactor()
-// below a complete win_wait_reactor type: the constructor builds it,
-// the destructor and unique_ptr's deleter tear it down.
+// Defer including the poller until the scheduler is fully defined,
+// since the poller's inline methods call back into win_scheduler. This
+// also gives the ctor, dtor and afd_poller() below a complete
+// win_afd_poller type: the constructor builds it, the destructor and
+// unique_ptr's deleter tear it down.
 //
-// The macro lets win_wait_reactor.hpp diagnose direct inclusion
+// The macro lets win_afd_poller.hpp diagnose direct inclusion
 // (which would land it here with win_scheduler still incomplete).
 #define BOOST_COROSIO_DETAIL_IOCP_WIN_SCHEDULER_BODY_DONE
-#include <boost/corosio/native/detail/iocp/win_wait_reactor.hpp>
+#include <boost/corosio/native/detail/iocp/win_afd_poller.hpp>
 
 namespace boost::corosio::detail {
 
@@ -944,10 +952,7 @@ inline win_scheduler::win_scheduler(
 
     try
     {
-        // A scheduler whose wait reactor could not be built would
-        // answer every wait with a parked op, so it refuses to exist
-        // instead.
-        wait_reactor_ = std::make_unique<win_wait_reactor>(*this);
+        afd_poller_ = std::make_unique<win_afd_poller>(*this);
     }
     catch (...)
     {
@@ -964,11 +969,6 @@ win_scheduler::shutdown()
 {
     if (timers_)
         timers_->stop();
-
-    // Ops parked in the auxiliary wait reactor owe completion packets.
-    // Stop the reactor early so its loop posts them as cancelled and
-    // the pending count can reach zero.
-    wait_reactor_->stop();
 
     wait_cancels_posting();
 
@@ -1005,6 +1005,11 @@ win_scheduler::shutdown()
             {
                 // Drain without resuming: destroy/unwind the parked work item.
                 capy::work_item{reinterpret_cast<capy::work_node*>(overlapped)}.reset();
+            }
+            else if (key == key_poll)
+            {
+                pending_io_.fetch_sub(1, std::memory_order_acq_rel);
+                win_afd_poller::abandon(overlapped);
             }
             else
             {
@@ -1058,6 +1063,10 @@ win_scheduler::sweep_port() noexcept
         {
             capy::work_item{reinterpret_cast<capy::work_node*>(overlapped)}.reset();
         }
+        else if (key == key_poll)
+        {
+            win_afd_poller::abandon(overlapped);
+        }
         else
         {
             overlapped_to_op(overlapped)->destroy();
@@ -1070,8 +1079,7 @@ inline win_scheduler::~win_scheduler()
     // A timer made after shutdown starts a thread that posts to the
     // port, so it is joined before the port closes.
     timers_.reset();
-    wait_reactor_->stop();
-    wait_reactor_.reset();
+    afd_poller_.reset();
 
     if (iocp_ != nullptr)
     {
@@ -1082,16 +1090,16 @@ inline win_scheduler::~win_scheduler()
     }
 }
 
-inline win_wait_reactor&
-win_scheduler::wait_reactor()
+inline win_afd_poller&
+win_scheduler::afd_poller()
 {
-    return *wait_reactor_;
+    return *afd_poller_;
 }
 
-inline void
-win_scheduler::cancel_wait(overlapped_op* op) noexcept
+inline bool
+win_scheduler::on_poll_request(LPOVERLAPPED ov, unsigned long err)
 {
-    wait_reactor_->cancel_wait(op);
+    return afd_poller_->on_request(ov, err);
 }
 
 } // namespace boost::corosio::detail

@@ -117,33 +117,6 @@ iocp_make_err(DWORD dwError, bool accept_path) noexcept
     return make_err(dwError);
 }
 
-/** Map a failed zero-byte `WSARecv` read wait to readiness.
-
-    A read wait that the kernel failed with a connection error reports
-    readiness; the read that follows names the error, which Windows
-    keeps reporting (`WSAECONNRESET` on every later call). A reset
-    arriving before the wait fails it synchronously with
-    `WSAECONNRESET`, one arriving during it completes with
-    `ERROR_NETNAME_DELETED`. Cancellation and a closed socket pass
-    through.
-*/
-inline DWORD
-normalize_read_wait_error(DWORD err) noexcept
-{
-    switch (err)
-    {
-    case ERROR_NETNAME_DELETED:    // 64, a reset through IOCP
-    case ERROR_CONNECTION_ABORTED: // 1236
-    case WSAECONNRESET:
-    case WSAECONNABORTED:
-    case WSAENETRESET:
-    case WSAESHUTDOWN:
-        return 0;
-    default:
-        return err;
-    }
-}
-
 /** Base class for IOCP overlapped operations.
 
     Derives from both OVERLAPPED (for Windows IOCP) and scheduler_op
@@ -170,7 +143,6 @@ struct overlapped_op
     DWORD dwError                 = 0;
     DWORD bytes_transferred       = 0;
     cancel_func_type cancel_func_ = nullptr;
-    std::atomic<bool> in_wait_reactor_{false};
 
     explicit overlapped_op(func_type func) noexcept : coro_op(func)
     {
@@ -190,17 +162,11 @@ struct overlapped_op
     {
         reset_overlapped();
         ready_.store(0, std::memory_order_relaxed);
-        in_wait_reactor_.store(false, std::memory_order_relaxed);
         dwError           = 0;
         bytes_transferred = 0;
         empty_buffer      = false;
         is_read           = false;
-        // Release, not relaxed: the wait reactor decides whether a
-        // queued cancel request is stale by loading this flag, so the
-        // clear has to be ordered against the fields written above it
-        // rather than against whichever lock the caller happens to
-        // take next.
-        cancelled.store(false, std::memory_order_release);
+        cancelled.store(false, std::memory_order_relaxed);
     }
 
     // coro_op::request_cancel() (set the cancelled flag) is inherited
@@ -213,8 +179,8 @@ struct overlapped_op
             cancel_func_(this);
     }
 
-    /** IOCP cancellation hook (stop_token path): set the flag, then issue
-        the registered CancelIoEx / wait-reactor deregister via cancel_func_. */
+    /** IOCP cancellation hook (stop_token path): set the flag, then
+        cancel the kernel operation via cancel_func_. */
     void on_cancel() noexcept override
     {
         request_cancel();

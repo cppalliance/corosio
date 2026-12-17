@@ -89,13 +89,6 @@ inline accept_op::accept_op(win_tcp_acceptor& acceptor_) noexcept
     cancel_func_ = &do_cancel_impl;
 }
 
-inline acceptor_wait_op::acceptor_wait_op(win_tcp_acceptor& acceptor_) noexcept
-    : overlapped_op(&do_complete)
-    , acceptor(acceptor_)
-{
-    cancel_func_ = &do_cancel_impl;
-}
-
 // Cancellation functions
 
 inline void
@@ -106,18 +99,6 @@ accept_op::do_cancel_impl(overlapped_op* base) noexcept
     {
         ::CancelIoEx(reinterpret_cast<HANDLE>(op->listen_socket), op);
     }
-}
-
-inline void
-acceptor_wait_op::do_cancel_impl(overlapped_op* base) noexcept
-{
-    auto* op = static_cast<acceptor_wait_op*>(base);
-    op->cancelled.store(true, std::memory_order_release);
-    if (op->listen_socket != INVALID_SOCKET)
-    {
-        ::CancelIoEx(reinterpret_cast<HANDLE>(op->listen_socket), op);
-    }
-    op->acceptor.socket_service().scheduler().cancel_wait(op);
 }
 
 // accept_op completion handler
@@ -233,33 +214,12 @@ accept_op::do_complete(
     dispatch_coro(saved_ex, std::move(c)).resume();
 }
 
-// acceptor_wait_op completion handler
-
-inline void
-acceptor_wait_op::do_complete(
-    void* owner,
-    scheduler_op* base,
-    std::uint32_t /*bytes*/,
-    std::uint32_t /*error*/)
-{
-    auto* op = static_cast<acceptor_wait_op*>(base);
-
-    if (!owner)
-    {
-        op->destroy_awaiting();
-        return;
-    }
-
-    auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
-}
-
 // win_tcp_acceptor
 
 inline win_tcp_acceptor::win_tcp_acceptor(win_tcp_service& svc) noexcept
     : svc_(svc)
     , acc_(*this)
-    , wt_(*this)
+    , afd_state_(svc.scheduler().io_locking_enabled())
 {
 }
 
@@ -270,11 +230,10 @@ win_tcp_acceptor::reuse() noexcept
     BOOST_COROSIO_ASSERT(family_ == AF_UNSPEC);
     BOOST_COROSIO_ASSERT(local_endpoint_ == endpoint{});
     BOOST_COROSIO_ASSERT(!acc_.stop_cb);
-    BOOST_COROSIO_ASSERT(!wt_.stop_cb);
+    BOOST_COROSIO_ASSERT(afd_state_.quiescent());
     BOOST_COROSIO_ASSERT(acc_.peer_wrapper == nullptr);
     BOOST_COROSIO_ASSERT(acc_.accepted_socket == INVALID_SOCKET);
     acc_.listen_socket = INVALID_SOCKET;
-    wt_.listen_socket  = INVALID_SOCKET;
 }
 
 inline win_tcp_service&
@@ -415,39 +374,12 @@ win_tcp_acceptor::wait(
     std::stop_token token,
     std::error_code* ec)
 {
-    wt_.object_ref_   = detail::object_ref(this);
-    wt_.listen_socket = socket_;
-
-    auto& op = wt_;
-    op.reset();
-    op.cont      = std::move(cont);
-    op.ex        = d;
-    op.ec_out    = ec;
-    op.bytes_out = nullptr;
-    op.start(token);
-
-    svc_.work_started();
-
-    // Closed-object contract: complete with bad_file_descriptor
-    // without touching the kernel or the wait reactor.
-    if (socket_ == INVALID_SOCKET)
-    {
-        svc_.on_completion(&op, WSAEBADF, 0);
-        return std::noop_coroutine();
-    }
-
     // Writability carries no meaning for a listening socket; the
     // wait fails the same way on every backend.
-    if (w == wait_type::write)
-    {
-        svc_.on_completion(&op, WSAEOPNOTSUPP, 0);
-        return std::noop_coroutine();
-    }
-
-    // wait_type::read (incoming connection ready) and wait_type::error
-    // on the listen socket route through the auxiliary select reactor.
-    svc_.scheduler().wait_reactor().register_wait(socket_, w, &op);
-    return std::noop_coroutine();
+    DWORD const refused = w == wait_type::write ? WSAEOPNOTSUPP : 0;
+    return svc_.scheduler().afd_poller().wait(
+        afd_state_, detail::object_ref(this), socket_, std::move(cont), d, w,
+        token, ec, refused);
 }
 
 inline void
@@ -459,25 +391,20 @@ win_tcp_acceptor::cancel() noexcept
     }
 
     acc_.request_cancel();
-    wt_.request_cancel();
-    svc_.scheduler().cancel_wait(&wt_);
+    afd_state_.cancel_all();
 }
 
 inline void
 win_tcp_acceptor::close_socket() noexcept
 {
-    if (socket_ == INVALID_SOCKET &&
-        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+    if (socket_ == INVALID_SOCKET && !afd_state_.attached())
         return;
 
     // Flag the accept op cancelled before closing so a closesocket-delivered
     // ERROR_NETNAME_DELETED is short-circuited to canceled rather than mapped
     // to connection_aborted by iocp_make_err (see win_tcp_socket close_socket).
     acc_.request_cancel();
-    // Tear down any aux-reactor-parked wait op first.
-    wt_.request_cancel();
-    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
-        svc_.scheduler().cancel_wait(&wt_);
+    svc_.scheduler().afd_poller().close(afd_state_);
 
     if (socket_ != INVALID_SOCKET)
     {
@@ -502,6 +429,7 @@ win_tcp_acceptor::release_socket() noexcept
     if (s != INVALID_SOCKET)
     {
         cancel();
+        svc_.scheduler().afd_poller().close(afd_state_);
         dissociate_from_iocp(s);
         socket_          = INVALID_SOCKET;
         family_          = AF_UNSPEC;

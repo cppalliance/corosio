@@ -454,10 +454,12 @@ hooked_signal(int sig, sig_handler_t handler)
 // The pointers the OS hands out rather than exports. Written once each
 // by the WSAIoctl / GetProcAddress hooks; a second io_context stores
 // the same value, so the race is benign.
-LPFN_ACCEPTEX real_accept_ex         = nullptr;
-LPFN_CONNECTEX real_connect_ex       = nullptr;
-proc_t real_nt_set_information_file  = nullptr;
-proc_t real_nt_flush_buffers_file_ex = nullptr;
+LPFN_ACCEPTEX real_accept_ex          = nullptr;
+LPFN_CONNECTEX real_connect_ex        = nullptr;
+proc_t real_nt_set_information_file   = nullptr;
+proc_t real_nt_flush_buffers_file_ex  = nullptr;
+proc_t real_nt_create_file            = nullptr;
+proc_t real_nt_device_io_control_file = nullptr;
 
 BOOL PASCAL
 hooked_AcceptEx(
@@ -515,6 +517,53 @@ hooked_NtFlushBuffersFileEx(
         return status_unsuccessful;
     return reinterpret_cast<LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, void*)>(
         real_nt_flush_buffers_file_ex)(h, flags, params, len, iosb);
+}
+
+// The poller turns the status into its error with
+// RtlNtStatusToDosError, so here the status is the fault and the
+// arm's `err` goes unread.
+LONG NTAPI
+hooked_NtCreateFile(
+    HANDLE* h,
+    ACCESS_MASK access,
+    void* attr,
+    void* iosb,
+    LARGE_INTEGER* size,
+    ULONG file_attr,
+    ULONG share,
+    ULONG disposition,
+    ULONG options,
+    void* ea,
+    ULONG ea_len)
+{
+    if (should_fail(sys::NtCreateFile))
+        return status_unsuccessful;
+    return reinterpret_cast<LONG(NTAPI*)(
+        HANDLE*, ACCESS_MASK, void*, void*, LARGE_INTEGER*, ULONG, ULONG, ULONG,
+        ULONG, void*, ULONG)>(real_nt_create_file)(
+        h, access, attr, iosb, size, file_attr, share, disposition, options, ea,
+        ea_len);
+}
+
+LONG NTAPI
+hooked_NtDeviceIoControlFile(
+    HANDLE h,
+    HANDLE event,
+    void* apc,
+    void* apc_context,
+    void* iosb,
+    ULONG code,
+    void* in,
+    ULONG in_len,
+    void* out,
+    ULONG out_len)
+{
+    if (should_fail(sys::NtDeviceIoControlFile))
+        return status_unsuccessful;
+    return reinterpret_cast<LONG(NTAPI*)(
+        HANDLE, HANDLE, void*, void*, void*, ULONG, void*, ULONG, void*,
+        ULONG)>(real_nt_device_io_control_file)(
+        h, event, apc, apc_context, iosb, code, in, in_len, out, out_len);
 }
 
 bool
@@ -583,6 +632,18 @@ hooked_GetProcAddress(HMODULE mod, LPCSTR name)
         real_nt_flush_buffers_file_ex = reinterpret_cast<proc_t>(p);
         return reinterpret_cast<FARPROC>(
             reinterpret_cast<proc_t>(&hooked_NtFlushBuffersFileEx));
+    }
+    if (std::strcmp(name, "NtCreateFile") == 0)
+    {
+        real_nt_create_file = reinterpret_cast<proc_t>(p);
+        return reinterpret_cast<FARPROC>(
+            reinterpret_cast<proc_t>(&hooked_NtCreateFile));
+    }
+    if (std::strcmp(name, "NtDeviceIoControlFile") == 0)
+    {
+        real_nt_device_io_control_file = reinterpret_cast<proc_t>(p);
+        return reinterpret_cast<FARPROC>(
+            reinterpret_cast<proc_t>(&hooked_NtDeviceIoControlFile));
     }
     return p;
 }
@@ -1053,6 +1114,8 @@ hook_is_live(sys which) noexcept
     // Substituted through the pointer GetProcAddress hands out.
     case sys::NtSetInformationFile:
     case sys::NtFlushBuffersFileEx:
+    case sys::NtCreateFile:
+    case sys::NtDeviceIoControlFile:
         return hooks[h_GetProcAddress].bound != 0;
     default:
         break;

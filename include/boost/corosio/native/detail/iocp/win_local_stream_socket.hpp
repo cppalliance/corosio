@@ -21,6 +21,7 @@
 #include <boost/capy/ex/coro_chain.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_afd.hpp>
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
@@ -84,22 +85,6 @@ struct local_stream_write_op : overlapped_op
     explicit local_stream_write_op(win_local_stream_socket& internal_) noexcept;
 };
 
-/** Readiness-wait operation state for local stream sockets. */
-struct local_stream_wait_op : overlapped_op
-{
-    wait_type w = wait_type::read;
-    win_local_stream_socket& internal;
-
-    static void do_complete(
-        void* owner,
-        scheduler_op* base,
-        std::uint32_t bytes,
-        std::uint32_t error);
-    static void do_cancel_impl(overlapped_op* op) noexcept;
-
-    explicit local_stream_wait_op(win_local_stream_socket& internal_) noexcept;
-};
-
 /** Socket implementation for IOCP local stream I/O.
 
    Collapses the historical internal-state/wrapper split into one
@@ -117,13 +102,12 @@ class win_local_stream_socket final
     friend struct local_stream_read_op;
     friend struct local_stream_write_op;
     friend struct local_stream_connect_op;
-    friend struct local_stream_wait_op;
 
     win_local_stream_service& svc_;
     local_stream_connect_op conn_;
     local_stream_read_op rd_;
     local_stream_write_op wr_;
-    local_stream_wait_op wt_;
+    win_afd_state afd_state_;
     mutable win_mutex socket_mutex_;
     std::atomic<SOCKET> socket_{INVALID_SOCKET};
     bool bound_    = false;

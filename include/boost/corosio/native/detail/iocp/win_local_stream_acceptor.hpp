@@ -20,6 +20,7 @@
 #include <boost/capy/ex/executor_ref.hpp>
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
+#include <boost/corosio/native/detail/iocp/win_afd.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
@@ -60,23 +61,6 @@ struct local_stream_accept_op : overlapped_op
     explicit local_stream_accept_op(win_local_stream_acceptor& acceptor_) noexcept;
 };
 
-/** Readiness-wait operation state for a local stream acceptor. */
-struct local_stream_acceptor_wait_op : overlapped_op
-{
-    win_local_stream_acceptor& acceptor;
-    SOCKET listen_socket = INVALID_SOCKET;
-
-    static void do_complete(
-        void* owner,
-        scheduler_op* base,
-        std::uint32_t bytes,
-        std::uint32_t error);
-    static void do_cancel_impl(overlapped_op* op) noexcept;
-
-    explicit local_stream_acceptor_wait_op(
-        win_local_stream_acceptor& acceptor_) noexcept;
-};
-
 /** Acceptor implementation for IOCP local stream I/O.
 
    Collapses the historical internal-state/wrapper split into one
@@ -88,11 +72,10 @@ class win_local_stream_acceptor final
 {
     friend class win_local_stream_service;
     friend struct local_stream_accept_op;
-    friend struct local_stream_acceptor_wait_op;
 
     win_local_stream_service& svc_;
     local_stream_accept_op acc_;
-    local_stream_acceptor_wait_op wt_;
+    win_afd_state afd_state_;
     SOCKET socket_ = INVALID_SOCKET;
     corosio::local_endpoint local_endpoint_;
 

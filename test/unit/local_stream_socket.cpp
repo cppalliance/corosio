@@ -972,8 +972,8 @@ struct local_stream_socket_test
     }
 
     // wait(wait_type::error) has no immediate-completion path; it
-    // parks until cancel() retracts it. On IOCP this routes through
-    // the auxiliary wait reactor rather than the completion port.
+    // parks until cancel() retracts it. On IOCP this is a poll
+    // request rather than an overlapped call on the socket.
     void testWaitErrorCancel()
     {
         io_context ioc(Backend);

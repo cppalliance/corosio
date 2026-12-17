@@ -29,8 +29,7 @@ include::example$snippets/4r_wait.cpp[tag=assume]
 
 Three directions are exposed via the cpp:wait_type[] enum. Keep at most
 one `wait()` outstanding per socket or acceptor, whatever its direction.
-On IOCP every socket and acceptor has one wait slot shared by all three
-directions, as does an io_uring socket.
+An io_uring socket has one wait slot shared by all three directions.
 
 The awaitable yields an `error_code` with no `bytes_transferred`. On
 success the socket is ready; the wait consumes no data from it. A
@@ -165,13 +164,18 @@ completes, holding them for the next one. Once it has run, a native
 `accept()` on the same descriptor can find the backlog empty while a
 read wait still reports a connection.
 
-On Windows (IOCP), stream-socket `wait(wait_type::read)` uses a zero-byte
-`WSARecv`: the kernel signals completion when data is available
-without consuming bytes. All other waits — datagram-read, acceptor-read,
-write-wait, error-wait — route through an auxiliary `WSAPoll`-based
-reactor. That reactor runs on a dedicated thread and bridges into the
-IOCP via `PostQueuedCompletionStatus`. The public API is
-uniform across platforms.
+On Windows (IOCP) a wait is a poll request to the socket driver (AFD),
+the request `WSAPoll` is built on. It completes on the completion port
+like any other overlapped operation, so no extra thread runs. A socket
+whose base handle cannot be found, which a layered service provider can
+cause, cannot be waited on: its waits fail with
+`errc::operation_not_supported`.
+
+A read wait on a stream socket reports what `WSAPoll` reports. Windows
+does not count a socket as readable once the local side has shut down
+its receive direction, or before the socket was ever connected. A read
+wait on such a socket stays pending there, and completes on the other
+backends. The public API is otherwise uniform across platforms.
 
 == See Also
 
