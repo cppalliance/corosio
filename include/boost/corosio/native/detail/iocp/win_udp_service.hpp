@@ -135,13 +135,6 @@ inline udp_recv_op::udp_recv_op(win_udp_socket& internal_) noexcept
     cancel_func_ = &do_cancel_impl;
 }
 
-inline udp_wait_op::udp_wait_op(win_udp_socket& internal_) noexcept
-    : overlapped_op(&do_complete)
-    , internal(internal_)
-{
-    cancel_func_ = &do_cancel_impl;
-}
-
 // Cancellation functions
 
 inline void
@@ -253,21 +246,6 @@ udp_recv_op::do_cancel_impl(overlapped_op* base) noexcept
     }
 }
 
-inline void
-udp_wait_op::do_cancel_impl(overlapped_op* base) noexcept
-{
-    auto* op = static_cast<udp_wait_op*>(base);
-    op->cancelled.store(true, std::memory_order_release);
-    {
-        std::lock_guard<win_mutex> lock(op->internal.socket_mutex_);
-        if (op->internal.socket_ != INVALID_SOCKET)
-        {
-            ::CancelIoEx(reinterpret_cast<HANDLE>(op->internal.socket_.load(std::memory_order_relaxed)), op);
-        }
-    }
-    op->internal.svc_.scheduler().cancel_wait(op);
-}
-
 // Connected-mode completion handlers
 
 inline void
@@ -348,25 +326,6 @@ udp_recv_op::do_complete(
     op->invoke_handler();
 }
 
-inline void
-udp_wait_op::do_complete(
-    void* owner,
-    scheduler_op* base,
-    std::uint32_t /*bytes*/,
-    std::uint32_t /*error*/)
-{
-    auto* op = static_cast<udp_wait_op*>(base);
-
-    if (!owner)
-    {
-        op->destroy_awaiting();
-        return;
-    }
-
-    auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
-}
-
 // win_udp_socket
 
 inline win_udp_socket::win_udp_socket(win_udp_service& svc) noexcept
@@ -376,7 +335,7 @@ inline win_udp_socket::win_udp_socket(win_udp_service& svc) noexcept
     , conn_(*this)
     , send_wr_(*this)
     , recv_rd_(*this)
-    , wt_(*this)
+    , afd_state_(svc.scheduler().io_locking_enabled())
 {
     socket_mutex_.set_enabled(svc_.scheduler().io_locking_enabled());
 }
@@ -395,7 +354,7 @@ win_udp_socket::reuse() noexcept
     BOOST_COROSIO_ASSERT(!conn_.stop_cb);
     BOOST_COROSIO_ASSERT(!send_wr_.stop_cb);
     BOOST_COROSIO_ASSERT(!recv_rd_.stop_cb);
-    BOOST_COROSIO_ASSERT(!wt_.stop_cb);
+    BOOST_COROSIO_ASSERT(afd_state_.quiescent());
 }
 
 inline native_handle_type
@@ -750,34 +709,9 @@ win_udp_socket::wait(
     std::stop_token token,
     std::error_code* ec)
 {
-    wt_.object_ref_ = detail::object_ref(this);
-
-    auto& op = wt_;
-    op.reset();
-    op.cont      = std::move(cont);
-    op.ex        = d;
-    op.ec_out    = ec;
-    op.bytes_out = nullptr;
-    op.start(token);
-
-    svc_.work_started();
-
-    // Closed-object contract: complete with bad_file_descriptor
-    // without touching the kernel or the wait reactor.
-    if (socket_ == INVALID_SOCKET)
-    {
-        svc_.on_completion(&op, WSAEBADF, 0);
-        return std::noop_coroutine();
-    }
-
-    // Every datagram wait routes through the auxiliary select
-    // reactor: there's no IOCP-native primitive for "datagram
-    // readable without dequeuing the message" (zero-byte WSARecvFrom
-    // would discard the next datagram), wait_write must report real
-    // writability rather than transfer bytes, and wait_error needs
-    // the reactor for the kernel-error signal in any case.
-    svc_.scheduler().wait_reactor().register_wait(socket_, w, &op);
-    return std::noop_coroutine();
+    return svc_.scheduler().afd_poller().wait(
+        afd_state_, detail::object_ref(this), socket_, std::move(cont), d, w,
+        token, ec);
 }
 
 inline void
@@ -796,15 +730,14 @@ win_udp_socket::cancel() noexcept
     conn_.request_cancel();
     send_wr_.request_cancel();
     recv_rd_.request_cancel();
-    wt_.request_cancel();
-    svc_.scheduler().cancel_wait(&wt_);
+    afd_state_.cancel_all();
 }
 
 inline void
 win_udp_socket::close_socket() noexcept
 {
     if (socket_.load(std::memory_order_relaxed) == INVALID_SOCKET &&
-        !wt_.in_wait_reactor_.load(std::memory_order_acquire))
+        !afd_state_.attached())
         return;
 
     // Flag every op cancelled before closing so a closesocket-delivered
@@ -815,9 +748,7 @@ win_udp_socket::close_socket() noexcept
     conn_.request_cancel();
     send_wr_.request_cancel();
     recv_rd_.request_cancel();
-    wt_.request_cancel();
-    if (wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
-        svc_.scheduler().cancel_wait(&wt_);
+    svc_.scheduler().afd_poller().close(afd_state_);
 
     std::lock_guard<win_mutex> lock(socket_mutex_);
     SOCKET const s = socket_.load(std::memory_order_relaxed);
@@ -871,7 +802,6 @@ win_udp_socket::release_socket() noexcept
             conn_.request_cancel();
             send_wr_.request_cancel();
             recv_rd_.request_cancel();
-            wt_.request_cancel();
             ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
             dissociate_from_iocp(s);
             socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
@@ -880,9 +810,8 @@ win_udp_socket::release_socket() noexcept
             remote_endpoint_ = endpoint{};
         }
     }
-    if (s != INVALID_SOCKET &&
-        wt_.in_wait_reactor_.exchange(false, std::memory_order_acq_rel))
-        svc_.scheduler().cancel_wait(&wt_);
+    if (s != INVALID_SOCKET)
+        svc_.scheduler().afd_poller().close(afd_state_);
     return static_cast<native_handle_type>(s);
 }
 

@@ -146,7 +146,8 @@ struct coro_op : scheduler_op
 
         The default just records the request. Backends override to also
         drive the kernel: io_uring submits an ASYNC_CANCEL SQE; IOCP calls
-        its stored cancel_func_ (CancelIoEx / wait-reactor deregister).
+        its stored cancel_func_ (CancelIoEx on the operation, or for a
+        wait on its socket's poll request).
     */
     virtual void on_cancel() noexcept
     {
