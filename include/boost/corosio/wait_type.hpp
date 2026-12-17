@@ -18,27 +18,47 @@ namespace boost::corosio {
     @ref posix_stream_descriptor to select which readiness condition
     to await before returning.
 
-    A hangup or a pending error satisfies `read` and `write`. The wait
-    completes successfully and leaves the error for the next read or
-    write to report.
+    A wait reports readiness and nothing else. It completes with no
+    error when its condition holds, whether it held when the wait
+    started or arrived while the wait was pending. It leaves any
+    pending error for the next read or write to report. Besides
+    cancellation, it fails only when it cannot wait at all. That happens
+    on a closed object, on one that does not support the wait, or when
+    the system refuses what the wait needs.
+
+    A hangup satisfies every kind: this side shutting down both
+    directions, each side shutting down its send direction, or the
+    connection reset. The peer shutting down its send direction alone
+    satisfies only `read`.
+
+    One wait of each kind may be pending at a time.
+
+    @note A few conditions are the kernel's to report and differ by
+    platform, such as urgent data that arrives after the wait started.
+    The Readiness Wait guide lists them.
 */
 enum class wait_type
 {
-    /// Wait until the descriptor is ready for a non-blocking read.
+    /** Wait until a read would not block.
+
+        Satisfied by data, the peer's shutdown of its send direction,
+        this side's shutdown of its receive direction, a pending error
+        or a hangup.
+    */
     read,
 
-    /// Wait until the descriptor is ready for a non-blocking write.
+    /** Wait until a write would not block.
+
+        Satisfied by room in the send buffer, this side's shutdown of
+        its send direction, a pending error or a hangup.
+    */
     write,
 
-    /// Wait until the kernel reports an error condition
-    /// (e.g. SO_ERROR is non-zero or an exceptional event is pending).
-    /// On a socket the wait completes successfully and leaves the
-    /// error for the next read or write to report. A non-socket
-    /// descriptor reports `EIO`.
-    /// Error events are not buffered across operations: an error that
-    /// fires before wait(error) is registered may be lost. Kernel
-    /// semantics for what counts as an "error condition" vary by
-    /// platform. Treat the contract as best-effort.
+    /** Wait until an exceptional condition holds.
+
+        Satisfied by out-of-band data, a pending error, such as a reset
+        or a refused connect, or a hangup.
+    */
     error
 };
 

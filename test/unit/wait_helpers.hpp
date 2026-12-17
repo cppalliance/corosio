@@ -223,8 +223,9 @@ fill_send_buffer(native_handle_type fd)
     listener and the client before the handshake makes the
     backpressure real on every platform.
 */
-inline std::pair<tcp_socket, tcp_socket>
-make_backpressured_pair(io_context& ioc)
+template<class Socket = tcp_socket>
+std::pair<Socket, Socket>
+make_backpressured_pair(io_context& ioc, bool shrink = true)
 {
     auto ex = ioc.get_executor();
 
@@ -236,19 +237,25 @@ make_backpressured_pair(io_context& ioc)
     tcp_acceptor acc(ioc);
     BOOST_TEST(!acc.open());
     must_ok(acc.set_option(socket_option::reuse_address(true)));
-    shrink_socket_buffer(acc.native_handle(), SO_SNDBUF);
-    shrink_socket_buffer(acc.native_handle(), SO_RCVBUF);
+    if (shrink)
+    {
+        shrink_socket_buffer(acc.native_handle(), SO_SNDBUF);
+        shrink_socket_buffer(acc.native_handle(), SO_RCVBUF);
+    }
     auto bec = acc.bind(endpoint(ipv4_address::loopback(), 0));
     BOOST_TEST(!bec);
     auto lec = acc.listen();
     BOOST_TEST(!lec);
     auto port = acc.local_endpoint().port();
 
-    tcp_socket s1(ioc);
-    tcp_socket s2(ioc);
+    Socket s1(ioc);
+    Socket s2(ioc);
     BOOST_TEST(!s2.open());
-    shrink_socket_buffer(s2.native_handle(), SO_SNDBUF);
-    shrink_socket_buffer(s2.native_handle(), SO_RCVBUF);
+    if (shrink)
+    {
+        shrink_socket_buffer(s2.native_handle(), SO_SNDBUF);
+        shrink_socket_buffer(s2.native_handle(), SO_RCVBUF);
+    }
 
     auto acceptor_task = [&]() -> capy::task<> {
         auto [ec]   = co_await acc.accept(s1);
