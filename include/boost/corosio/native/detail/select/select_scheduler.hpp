@@ -27,6 +27,7 @@
 
 #include <boost/corosio/detail/except.hpp>
 
+#include <poll.h>
 #include <sys/select.h>
 #include <unistd.h>
 #include <errno.h>
@@ -418,6 +419,9 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         int fd;
         reactor_descriptor_state* desc;
         std::uint32_t want;
+        bool watch_hangup;
+        // Only a write wait is parked to see the hangup, no error wait.
+        bool write_side;
     };
     fd_entry snapshot[select_traits::max_descriptor];
     int snapshot_count = 0;
@@ -440,13 +444,17 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         // the first report only a wait for errors still watches it.
         std::uint32_t const want = io |
             ((desc->wait_error_op || (io && !desc->urgent_pending))
-                 ? reactor_event_error
+                 ? reactor_event_priority
                  : 0);
         if (want != 0)
         {
             snapshot[snapshot_count].fd   = fd;
             snapshot[snapshot_count].desc = desc;
             snapshot[snapshot_count].want = want;
+            snapshot[snapshot_count].watch_hangup =
+                !(io & reactor_event_read) &&
+                (desc->wait_error_op || desc->wait_write_op);
+            snapshot[snapshot_count].write_side = !desc->wait_error_op;
             ++snapshot_count;
         }
     }
@@ -464,14 +472,53 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
     FD_SET(pipe_fds_[0], &read_fds);
     int nfds = pipe_fds_[0];
 
+    // A hangup or a reset reaches select only through the read set: the
+    // exceptional set carries urgent data alone, and a full AF_UNIX
+    // socket never turns writable. A parked error or write wait with no
+    // read interest watches the read set too, unless unread data would
+    // keep it level-ready and spin the loop; such a wait then sees the
+    // hangup once the data is read. A write wait asks about the hangup
+    // on its own side: macOS reports the peer's FIN as a hangup to a
+    // reader, though the socket can still send.
+    pollfd hangup_probe[2 * select_traits::max_descriptor];
+    int hangup_count = 0;
+    for (int i = 0; i < snapshot_count; ++i)
+    {
+        if (!snapshot[i].watch_hangup)
+            continue;
+        hangup_probe[hangup_count++] = {snapshot[i].fd, POLLIN, 0};
+        if (snapshot[i].write_side)
+            hangup_probe[hangup_count++] = {snapshot[i].fd, POLLOUT, 0};
+    }
+    if (hangup_count > 0)
+    {
+        int r;
+        do
+        {
+            r = ::poll(hangup_probe, static_cast<nfds_t>(hangup_count), 0);
+        }
+        while (r < 0 && errno == EINTR);
+        constexpr short gone = POLLHUP | POLLERR | POLLNVAL;
+        for (int i = 0, j = 0; i < snapshot_count; ++i)
+        {
+            if (!snapshot[i].watch_hangup)
+                continue;
+            short const in_rev  = hangup_probe[j++].revents;
+            short const hup_rev =
+                snapshot[i].write_side ? hangup_probe[j++].revents : in_rev;
+            snapshot[i].watch_hangup =
+                r < 0 || (hup_rev & gone) || !(in_rev & POLLIN);
+        }
+    }
+
     for (int i = 0; i < snapshot_count; ++i)
     {
         int fd = snapshot[i].fd;
-        if (snapshot[i].want & reactor_event_read)
+        if ((snapshot[i].want & reactor_event_read) || snapshot[i].watch_hangup)
             FD_SET(fd, &read_fds);
         if (snapshot[i].want & reactor_event_write)
             FD_SET(fd, &write_fds);
-        if (snapshot[i].want & reactor_event_error)
+        if (snapshot[i].want & reactor_event_priority)
             FD_SET(fd, &except_fds);
         if (fd > nfds)
             nfds = fd;
@@ -529,12 +576,17 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
             reactor_descriptor_state* desc = snapshot[i].desc;
 
             std::uint32_t flags = 0;
+            // The read set fired for a hangup watch: let the parked write
+            // wait re-probe as well.
             if (FD_ISSET(fd, &read_fds))
-                flags |= reactor_event_read;
+                flags |= snapshot[i].watch_hangup
+                    ? (reactor_event_read | reactor_event_write)
+                    : reactor_event_read;
             if (FD_ISSET(fd, &write_fds))
                 flags |= reactor_event_write;
+            // On POSIX the exceptional set carries urgent data alone.
             if (FD_ISSET(fd, &except_fds))
-                flags |= reactor_event_error;
+                flags |= reactor_event_priority;
 
             if (flags == 0)
                 continue;

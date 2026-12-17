@@ -20,6 +20,9 @@ static constexpr std::uint32_t reactor_event_read  = 0x001;
 static constexpr std::uint32_t reactor_event_write = 0x004;
 static constexpr std::uint32_t reactor_event_error = 0x008;
 
+/// Urgent data, as the backend reports it (epoll's EPOLLPRI value).
+static constexpr std::uint32_t reactor_event_priority = 0x002;
+
 } // namespace boost::corosio::detail
 
 #endif // BOOST_COROSIO_NATIVE_DETAIL_REACTOR_REACTOR_EVENTS_HPP

@@ -772,10 +772,7 @@ struct wait_test
 #if BOOST_COROSIO_POSIX
     // TCP urgent (out-of-band) data is a readiness condition, not a
     // fault: a read on an otherwise-healthy socket that also carries an
-    // urgent byte must return the normal data, never io_error. select
-    // maps the urgent byte onto except_fds -> reactor_event_error and,
-    // with SO_ERROR still zero, synthesizes EIO; epoll/kqueue/io_uring do
-    // not treat OOB as an error.
+    // urgent byte must return the normal data, never io_error.
     void testOobDoesNotFaultRead()
     {
         io_context ioc(Backend);
@@ -1009,9 +1006,8 @@ COROSIO_BACKEND_TESTS(wait_closed_test, "boost.corosio.wait_closed")
 // for the next read to name. Reading SO_ERROR to name it in the wait
 // would clear it, and the read would then see a clean end of stream.
 //
-// Scoped to epoll and io_uring. Not run on select, where a peer RST does
-// not set except_fds and the error wait would never fire; the portable
-// variant is tcp_socket's testWaitForErrorThenWait.
+// Scoped to epoll and io_uring; the portable variant is tcp_socket's
+// testWaitForErrorThenWait.
 #if BOOST_COROSIO_HAS_EPOLL && BOOST_COROSIO_HAS_URING
 struct error_wait_leaves_reset_test
 {

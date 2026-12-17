@@ -976,9 +976,8 @@ struct tcp_socket_test
     }
 
     // An error wait must not cost the context its readiness
-    // machinery. What a platform makes of the reset itself differs --
-    // select reports no exceptional condition for one -- but a wait
-    // registered afterwards has to be answered either way.
+    // machinery: the reset completes it, and a wait registered
+    // afterwards has to be answered too.
     void testWaitForErrorThenWait()
     {
         io_context ioc(Backend);
@@ -1015,24 +1014,12 @@ struct tcp_socket_test
         capy::run_async(ex)(closer());
         ioc.run();
         BOOST_TEST(wait_done);
-#if BOOST_COROSIO_HAS_SELECT
-        // select's exceptional set carries out-of-band data and not a
-        // reset, so on that backend the bound above is what ends the
-        // wait and there is nothing to insist on.
-        constexpr bool is_select =
-            std::is_same_v<std::remove_const_t<decltype(Backend)>, select_t>;
-#else
-        constexpr bool is_select = false;
-#endif
-        if constexpr (!is_select)
-        {
-            // Never the cancel: that would say the reset reached
-            // nothing and the bound is what ended the wait.
-            BOOST_TEST(wait_ec != capy::cond::canceled);
-            // The wait reports the condition and leaves the reset for
-            // the next read.
-            BOOST_TEST(!wait_ec);
-        }
+        // Never the cancel: that would say the reset reached nothing and
+        // the bound is what ended the wait.
+        BOOST_TEST(wait_ec != capy::cond::canceled);
+        // The wait reports the condition and leaves the reset for the
+        // next read.
+        BOOST_TEST(!wait_ec);
 
         // The wait must not consume the reset, or the read would see a
         // clean end of stream.

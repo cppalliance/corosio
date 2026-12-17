@@ -75,12 +75,13 @@ struct reactor_descriptor_state
     /// True if a write edge event arrived before an op was registered.
     bool write_ready = false;
 
-    /** The last exceptional event was urgent data, not a fault.
+    /** select reported urgent data that no read has passed yet.
 
         select reports pending urgent data as exceptional until a read
-        passes the mark, level-triggered, so it stops watching the
-        exceptional set for this fd until a read completes; otherwise
-        one urgent byte spins the loop while a read is parked.
+        passes the mark, level-triggered, so with no wait for errors
+        parked it stops watching the exceptional set for this fd until
+        a read completes; otherwise one urgent byte spins the loop while
+        a read is parked.
     */
     bool urgent_pending = false;
 
@@ -181,6 +182,35 @@ reactor_descriptor_state::invoke_deferred_io()
             return;
         }
 
+        // Urgent data the backend reports completes a parked
+        // wait-for-error outright: macOS select reports some that its
+        // poll() does not. A pending error and a hangup reach it with a
+        // different mix of bits, and a reset or a hangup can carry no
+        // error bit at all, so otherwise re-probe on every event. First:
+        // a parked read's own syscall below consumes a datagram socket's
+        // pending error, its only sign.
+        if (wait_error_op)
+        {
+            auto* wo = wait_error_op;
+            if (ev & reactor_event_priority)
+                wo->complete(0, 0);
+            else
+                wo->perform_io();
+
+            if (wo->errn == EAGAIN || wo->errn == EWOULDBLOCK)
+            {
+                wo->errn = 0;
+            }
+            else
+            {
+                wait_error_op = nullptr;
+                local_ops.push(wo);
+            }
+        }
+
+        if (ev & reactor_event_priority)
+            urgent_pending = true;
+
         int err = 0;
         if (ev & reactor_event_error)
         {
@@ -205,9 +235,6 @@ reactor_descriptor_state::invoke_deferred_io()
             if (connect_op &&
                 ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
                 err = errno;
-            // Not a connect failure: on select, urgent data.
-            if (err == 0 && !wait_error_op)
-                urgent_pending = true;
         }
 
         if (ev & reactor_event_read)
@@ -319,24 +346,6 @@ reactor_descriptor_state::invoke_deferred_io()
                     wait_write_op = nullptr;
                     local_ops.push(wo);
                 }
-            }
-        }
-        // Complete a parked wait-for-error on any error condition.
-        if (ev & reactor_event_error)
-        {
-            if (wait_error_op)
-            {
-                // A socket's next read or write names the condition. A
-                // non-socket has no such operation to report a hangup,
-                // so the wait names EIO; SO_TYPE tells the two apart
-                // without consuming anything.
-                int werr      = 0;
-                int type      = 0;
-                socklen_t len = sizeof(type);
-                if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
-                    werr = (errno == ENOTSOCK) ? EIO : errno;
-                wait_error_op->complete(werr, 0);
-                local_ops.push(std::exchange(wait_error_op, nullptr));
             }
         }
         if (err)
