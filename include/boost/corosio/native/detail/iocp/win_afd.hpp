@@ -366,6 +366,15 @@ struct win_afd_state
     */
     ULONG armed = 0;
 
+    /** Events the driver does not report, in its terms.
+
+        A local shutdown of the receive direction reads as the peer's
+        close, one of the send direction as room to send, and both as
+        an abort, which ends every wait. Cleared when the socket closes
+        or is released.
+    */
+    ULONG local = 0;
+
     /// The request's input and output.
     win_afd::poll_info info{};
 
@@ -383,6 +392,20 @@ struct win_afd_state
         return helper.load(std::memory_order_acquire) != nullptr;
     }
 
+    /// Return true if a local shutdown already satisfies a wait of `w`
+    /// (guarded by `mutex`).
+    bool locally_ready(wait_type w) const noexcept
+    {
+        return (local & win_afd::events_for_wait(w)) != 0;
+    }
+
+    /// Forget the local shutdowns of a socket that is gone.
+    void clear_local() noexcept
+    {
+        std::lock_guard<win_mutex> lock(mutex);
+        local = 0;
+    }
+
     /// Return the events the pending waits need (guarded by `mutex`).
     ULONG wanted() const noexcept
     {
@@ -390,6 +413,10 @@ struct win_afd_state
         for (auto const& op : waits)
             if (op.waiting)
                 events |= win_afd::events_for_wait(op.kind);
+        // Once this side stopped sending, the peer's close hangs the
+        // socket up, which every wait has to see.
+        if (events != 0 && (local & win_afd::poll_send) != 0)
+            events |= win_afd::poll_disconnect;
         return events;
     }
 

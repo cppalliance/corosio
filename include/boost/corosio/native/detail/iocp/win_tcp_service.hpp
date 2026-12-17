@@ -727,6 +727,7 @@ win_tcp_socket::close_socket() noexcept
         ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
         ::closesocket(s);
         socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
+        afd_state_.clear_local();
     }
 
     family_ = AF_UNSPEC;
@@ -755,8 +756,12 @@ win_tcp_socket::shutdown(tcp_socket::shutdown_type what) noexcept
     default:
         return make_err(WSAEINVAL);
     }
+    // Under the socket's lock, which a close clears the recorded
+    // shutdowns under, so none outlives this socket.
+    std::lock_guard<win_mutex> lock(socket_mutex_);
     if (::shutdown(socket_, how) != 0)
         return make_err(WSAGetLastError());
+    svc_.scheduler().afd_poller().shutdown(afd_state_, what);
     return {};
 }
 
@@ -785,6 +790,7 @@ win_tcp_socket::release_socket() noexcept
             // socket either way.
             dissociate_from_iocp(s);
             socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
+            afd_state_.clear_local();
             family_          = AF_UNSPEC;
             bound_           = false;
             local_endpoint_  = endpoint{};
