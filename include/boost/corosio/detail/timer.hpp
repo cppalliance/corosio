@@ -393,11 +393,6 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE waiter_node
     : intrusive_list<waiter_node>::node
 {
     // Embedded completion op — avoids heap allocation per fire/cancel.
-    // Members are exported and defined non-inline in timer.cpp: the
-    // inline waiter_node constructor references do_complete and the
-    // vtable from translation units that reach this header through
-    // delay.hpp without ever including timer_service.hpp, so the one
-    // strong definition must live in a TU that is always linked.
     struct BOOST_COROSIO_SYMBOL_VISIBLE completion_op final : scheduler_op
     {
         waiter_node* waiter_ = nullptr;
@@ -466,10 +461,9 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE waiter_node
     /// True while `cb_buf_` holds a live stop callback.
     bool cb_active_ = false;
 
-    waiter_node() noexcept
-    {
-        op_.waiter_ = this;
-    }
+    // Keep completion_op's vtable references in the DLL.
+    BOOST_COROSIO_DECL waiter_node() noexcept;
+    BOOST_COROSIO_DECL ~waiter_node();
 
     // The embedded op self-points and the list hooks are published
     // to other threads; the node never moves.
