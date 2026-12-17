@@ -63,6 +63,7 @@
 #include "context.hpp"
 #include "must.hpp"
 #include "test_suite.hpp"
+#include "wait_helpers.hpp"
 
 namespace boost::corosio {
 
@@ -2172,6 +2173,50 @@ struct reactor_paths_test
         auto ec = acc.bind(endpoint(ipv4_address::loopback(), 0));
         BOOST_TEST(!ec);
     }
+
+#if defined(__linux__)
+    // Urgent data that a wait for errors already reported must not blind
+    // the next wait: once the urgent byte is read, new urgent data
+    // completes a wait parked after it.
+    void testErrorWaitSeesLaterUrgent()
+    {
+        io_context ioc(Backend);
+        auto [s, peer] = test::must(test::make_socket_pair(ioc));
+        int const fd   = static_cast<int>(s.native_handle());
+        int const pfd  = static_cast<int>(peer.native_handle());
+
+        auto wait_error = [&](test::wait_result& r) {
+            capy::run_async(ioc.get_executor())(
+                test::record_wait(s, wait_type::error, r));
+        };
+        char const urg = '!';
+
+        test::wait_result first;
+        wait_error(first);
+        test::park(ioc);
+        BOOST_TEST_EQ(::send(pfd, &urg, 1, MSG_OOB), 1);
+        test::pump_until(ioc, first.done);
+        BOOST_TEST(first.done && !first.ec);
+
+        char got = 0;
+        BOOST_TEST_EQ(::recv(fd, &got, 1, MSG_OOB), 1);
+
+        test::wait_result second;
+        wait_error(second);
+        test::park(ioc);
+        BOOST_TEST(!second.done);
+
+        BOOST_TEST_EQ(::send(pfd, &urg, 1, MSG_OOB), 1);
+        test::pump_until(ioc, second.done);
+        if (!second.done)
+        {
+            s.cancel();
+            test::pump_until(ioc, second.done);
+        }
+        BOOST_TEST(!second.ec);
+    }
+#endif
+
 #endif
 
     void testUnopenedSocketOpsBeforeRun()
@@ -2267,6 +2312,9 @@ struct reactor_paths_test
         testLocalDgramShutdownReceive();
         testStopTokenLocalStreamRead();
         testLocalStreamWriteEAGAIN();
+#if defined(__linux__)
+        testErrorWaitSeesLaterUrgent();
+#endif
         testShutdownWithParkedOps();
         testNativeLocalAcceptorWaitClosedAndMovedFrom();
         testLargeTimeoutClamping();

@@ -40,6 +40,7 @@
 #include <coroutine>
 #include <stop_token>
 #include <mutex>
+#include <optional>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -519,10 +520,7 @@ struct reactor_common_faults
 
     /* Raise an error condition on the far end of `peer`.
 
-       epoll and kqueue report a reset as an error event, so SO_LINGER
-       0 plus a close is enough. select reports an exceptional
-       condition only for out-of-band data, which is why the two
-       backends need different triggers for the same dispatch arm.
+       epoll and kqueue report a reset as an error event.
     */
     static void raise_error_condition(tcp_socket& peer)
     {
@@ -533,16 +531,8 @@ struct reactor_common_faults
         BOOST_TEST(peer.is_open());
         if (!peer.is_open())
             return;
-        if constexpr (is_select)
-        {
-            char oob = '!';
-            BOOST_TEST_EQ(::send(peer.native_handle(), &oob, 1, MSG_OOB), 1);
-        }
-        else
-        {
-            test::must_ok(peer.set_option(socket_option::linger(true, 0)));
-            peer.close();
-        }
+        test::must_ok(peer.set_option(socket_option::linger(true, 0)));
+        peer.close();
     }
 
     /* A reset arriving with a read parked.
@@ -589,9 +579,8 @@ struct reactor_common_faults
        A readiness wait reports readiness and leaves SO_ERROR for the
        read or write that follows, as asio does: the dispatch must not
        read SO_ERROR for it, since reading clears it. The probe is
-       faulted, so a read would show as an injected EBADF. A reset
-       rather than raise_error_condition()'s out-of-band byte, because
-       urgent data on select is not readiness for this wait.
+       faulted, so a read would show as an injected EBADF. A reset,
+       because urgent data on select is not readiness for a read wait.
     */
     void testErrorEventOnParkedWaitRead()
     {
@@ -624,22 +613,32 @@ struct reactor_common_faults
         BOOST_TEST(c.is_open());
     }
 
+    /* An error arriving with a wait-for-error parked.
+
+       The dispatch re-probes a parked error wait on every event, and a
+       failed probe completes the wait with the probe's error rather
+       than parking it again. The fault is armed only once the wait has
+       parked, so the wait's own start probes run clean. select polls
+       for hangups before it dispatches, which would take the fault
+       first, so the test runs on epoll and kqueue.
+    */
     void testErrorEventOnParkedWaitError()
     {
+        if constexpr (is_select)
+            return;
         io_context ioc(Backend);
         auto [c, peer] = must(test::make_socket_pair(ioc));
         std::stop_source guard;
         std::error_code wec;
+        std::optional<fault_scope> probe;
         auto waiter = [&]() -> capy::task<> {
-            fault_scope probe(sys::getsockopt, EBADF);
             auto [ec] = co_await c.wait(wait_type::error);
             wec       = ec;
-            BOOST_TEST(probe.fired());
-            peer.close();
             guard.request_stop();
         };
         auto trigger = [&]() -> capy::task<> {
             std::ignore = co_await corosio::delay(std::chrono::milliseconds(1));
+            probe.emplace(sys::poll, EBADF);
             raise_error_condition(peer);
         };
         bool expired = false;
@@ -649,6 +648,8 @@ struct reactor_common_faults
             ioc.get_executor(), guard.get_token())(stop_guard(ioc, expired));
         ioc.run();
         BOOST_TEST(!expired);
+        BOOST_TEST(probe && probe->fired());
+        probe.reset();
         BOOST_TEST(wec == std::errc::bad_file_descriptor);
         BOOST_TEST(c.is_open());
     }

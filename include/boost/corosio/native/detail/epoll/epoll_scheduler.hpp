@@ -258,8 +258,10 @@ inline std::error_code
 epoll_scheduler::register_descriptor(
     int fd, reactor_descriptor_state* desc) const
 {
+    // EPOLLPRI lets urgent data wake a parked wait-for-error.
     epoll_event ev{};
-    ev.events   = EPOLLIN | EPOLLOUT | EPOLLET | EPOLLERR | EPOLLHUP;
+    ev.events =
+        EPOLLIN | EPOLLOUT | EPOLLPRI | EPOLLET | EPOLLERR | EPOLLHUP;
     ev.data.ptr = desc;
 
     // Initialized before the add: another run thread's reactor can
@@ -477,11 +479,10 @@ epoll_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         // HUP without OUT means a non-socket: a pipe or tty whose peer
         // closed, with or without data still unread (HUP alone, or
         // IN|HUP). Treat it as readable, writable and faulted, the way
-        // poll() and io_uring report it, so a parked error wait
-        // completes too. Sockets carry at least OUT with HUP (a fresh
-        // unconnected stream socket reports HUP|OUT), so they take the
-        // plain widening, where forcing IN costs at most one spurious
-        // EAGAIN.
+        // poll() and io_uring report it. Sockets carry at least OUT with
+        // HUP (a fresh unconnected stream socket reports HUP|OUT), so
+        // they take the plain widening, where forcing IN costs at most
+        // one spurious EAGAIN.
         std::uint32_t ev = event_buffer_[i].events;
         if ((ev & (EPOLLHUP | EPOLLOUT)) == EPOLLHUP)
             ev |= EPOLLIN | EPOLLOUT | EPOLLERR;

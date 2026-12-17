@@ -706,11 +706,9 @@ struct posix_stream_descriptor_test
 
     void testParkedWriteOnBrokenPipeReportsEpipe()
     {
-        // The reactor's error probe is getsockopt(SO_ERROR), which fails
-        // with ENOTSOCK on a pipe. The write must genuinely park before
-        // the peer closes: a fast-path completion (e.g. closing the read
-        // end before writing) never reaches invoke_deferred_io's
-        // ENOTSOCK arm and would pass even with the bug present.
+        // The write must genuinely park before the peer closes: a
+        // fast-path completion (e.g. closing the read end before writing)
+        // never reaches the dispatch this test is for.
         //
         // Every suite shares one process, so the disposition has to go
         // back the way it was found.
