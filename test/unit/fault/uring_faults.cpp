@@ -496,10 +496,11 @@ struct uring_faults
     }
 
     // An error wait whose completion runs after the socket was closed
-    // and reopened must not probe SO_ERROR through the old descriptor
-    // number, which may now name another socket. The cancelled poll's
-    // answer is rewritten to an error so it reaches that probe.
-    void testErrorWaitAfterCloseSkipsProbe()
+    // and reopened reports the cancel, not the old poll's answer, which
+    // is about a number that may now name another socket. The answer is
+    // rewritten to an error, so a wait that took it would not report
+    // the cancel.
+    void testErrorWaitAfterCloseReportsCancel()
     {
         io_context ioc(uring);
         auto ex = ioc.get_executor();
@@ -2029,7 +2030,7 @@ struct uring_faults
         testShutdownWaitRetriesAfterEintr();
         testShutdownCancelRetriesAfterEintr();
         testReleaseDuringConnect();
-        testErrorWaitAfterCloseSkipsProbe();
+        testErrorWaitAfterCloseReportsCancel();
         testCloseWithFullQueueStillCancels();
         testReleaseWithFullQueueStillCancels();
         testDeferredCancelSparesReadoptedDescriptor();

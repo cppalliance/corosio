@@ -101,9 +101,9 @@ namespace boost::corosio {
     io_uring when the descriptor is blocking: it waits in a kernel
     worker thread instead. On select, the device is always ready for
     reading and writing. Its `wait(wait_type::error)` waits until
-    cancelled, except on macOS, where it completes at once with an
-    error. On select, a descriptor at or above `FD_SETSIZE` is
-    rejected with `errc::too_many_files_open`. Where a kernel refusal
+    cancelled, except on macOS, where it completes at once. On select,
+    a descriptor at or above `FD_SETSIZE` is rejected with
+    `errc::too_many_files_open`. Where a kernel refusal
     surfaces depends on the backend. The epoll and kqueue backends
     register the descriptor during `assign()`, so a refusal fails
     there. What remains to refuse is resource exhaustion (`ENOMEM`,

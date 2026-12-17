@@ -804,30 +804,11 @@ struct uring_wait_op : uring_op
         // clear it, turning a reset into a clean EOF for the read that
         // follows. Only a descriptor closed under the poll (POLLNVAL)
         // fails the wait.
-        //
-        // wait(error) on a non-socket (pipe, chardev, ...) has no next
-        // operation to name the hangup, so it reports EIO. SO_TYPE tells
-        // the two apart without consuming anything.
         std::error_code ec{};
         if (self->res < 0)
-        {
             ec = make_err(-self->res);
-        }
         else if (self->res & POLLNVAL)
-        {
             ec = make_err(EBADF);
-        }
-        else if (
-            (self->poll_flags & (POLLIN | POLLOUT)) == 0 &&
-            (self->res & (POLLERR | POLLHUP)) &&
-            !self->cancelled.load(std::memory_order_acquire))
-        {
-            // Not after a close: the number may name another file now.
-            int type      = 0;
-            socklen_t len = sizeof(type);
-            if (::getsockopt(self->fd, SOL_SOCKET, SO_TYPE, &type, &len) < 0)
-                ec = make_err(errno == ENOTSOCK ? EIO : errno);
-        }
 
         // Wait reports only success/cancel/error — no bytes, no EOF.
         decode_results(
