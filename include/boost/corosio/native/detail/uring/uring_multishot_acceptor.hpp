@@ -594,13 +594,7 @@ public:
             std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
             POLLPRI | POLLERR | POLLHUP, token);
         sched_->work_started_for_io();
-        if (wait_op_.cancelled.load(std::memory_order_acquire))
-        {
-            sched_->post_deferred(&wait_op_);
-            return std::noop_coroutine();
-        }
-        uring_submit_op(*sched_, &wait_op_);
-        return std::noop_coroutine();
+        return uring_submit_wait(*sched_, wait_op_);
     }
 
     /** Reset state for recycling.

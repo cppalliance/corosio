@@ -238,9 +238,7 @@ class BOOST_COROSIO_DECL uring_descriptor final
 
     uring_descriptor_read_op rd_;
     uring_descriptor_write_op wr_;
-    uring_wait_op wait_rd_;
-    uring_wait_op wait_wr_;
-    uring_wait_op wait_er_;
+    uring_wait_slots waits_;
 
 public:
     uring_descriptor(
@@ -272,9 +270,7 @@ public:
         BOOST_COROSIO_ASSERT(fd_ == -1);
         BOOST_COROSIO_ASSERT(!rd_.stop_cb);
         BOOST_COROSIO_ASSERT(!wr_.stop_cb);
-        BOOST_COROSIO_ASSERT(!wait_rd_.stop_cb);
-        BOOST_COROSIO_ASSERT(!wait_wr_.stop_cb);
-        BOOST_COROSIO_ASSERT(!wait_er_.stop_cb);
+        BOOST_COROSIO_ASSERT(waits_.quiescent());
     }
 
     // -- io_stream::implementation --
@@ -353,35 +349,14 @@ public:
         std::stop_token token,
         std::error_code* ec) override
     {
-        uring_wait_op* op = nullptr;
-        int poll_flags    = 0;
-        switch (w)
-        {
-        case wait_type::read:
-            op         = &wait_rd_;
-            poll_flags = POLLIN;
-            break;
-        case wait_type::write:
-            op         = &wait_wr_;
-            poll_flags = POLLOUT;
-            break;
-        case wait_type::error:
-            op = &wait_er_;
-            // POLLERR, POLLHUP and POLLNVAL are reported whether or not
-            // they are asked for, so the error wait names only POLLPRI.
-            poll_flags = POLLPRI;
-            break;
-        }
-
-        op->prepare(
-            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
-            poll_flags, token);
-        sched_->work_started_for_io();
+        auto& op = waits_.prepare(
+            w, std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
+            token);
 
         if (fd_ < 0)
         {
-            op->res = -EBADF;
-            sched_->post_deferred(op);
+            op.res = -EBADF;
+            sched_->post_deferred(&op);
             return std::noop_coroutine();
         }
 
@@ -389,19 +364,12 @@ public:
         // the kernel would refuse the poll with EINVAL.
         if (w == wait_type::error && !pollable_)
         {
-            op->res = -EOPNOTSUPP;
-            sched_->post_deferred(op);
+            op.res = -EOPNOTSUPP;
+            sched_->post_deferred(&op);
             return std::noop_coroutine();
         }
 
-        if (op->cancelled.load(std::memory_order_acquire))
-        {
-            sched_->post_deferred(op);
-            return std::noop_coroutine();
-        }
-
-        uring_submit_op(*sched_, op);
-        return std::noop_coroutine();
+        return uring_submit_wait(*sched_, op);
     }
 
     native_handle_type native_handle() const noexcept override
@@ -414,10 +382,10 @@ public:
         // Bump before the flush, as close_descriptor does. Do NOT
         // close -- the caller takes ownership.
         epoch_.fetch_add(1, std::memory_order_release);
-        cancel_waits();
+        waits_.request_cancel();
         if (fd_ >= 0)
             sched_->flush_after_cancel(
-                fd_, {&rd_, &wr_, &wait_rd_, &wait_wr_, &wait_er_});
+                fd_, {&rd_, &wr_, &waits_.rd, &waits_.wr, &waits_.er});
         native_handle_type released = fd_;
         fd_                         = -1;
         return released;
@@ -430,7 +398,8 @@ public:
         // holds nothing there. The epoch is what that op consults.
         epoch_.fetch_add(1, std::memory_order_release);
         if (fd_ >= 0)
-            sched_->cancel_ops({&rd_, &wr_, &wait_rd_, &wait_wr_, &wait_er_});
+            sched_->cancel_ops(
+                {&rd_, &wr_, &waits_.rd, &waits_.wr, &waits_.er});
     }
 
     /// Epoch bumped by every @ref cancel and every descriptor change.
@@ -475,26 +444,17 @@ public:
         // Bump before the flush: an op prepping concurrently must see
         // the change, or its SQE could land on a recycled fd number.
         epoch_.fetch_add(1, std::memory_order_release);
-        cancel_waits();
+        waits_.request_cancel();
         // Both kernel entries below can run a queued pipe write as task
         // work; with the reader already gone that raises SIGPIPE.
         scoped_sigpipe_block no_sigpipe;
         sched_->flush_after_cancel(
-            fd_, {&rd_, &wr_, &wait_rd_, &wait_wr_, &wait_er_});
+            fd_, {&rd_, &wr_, &waits_.rd, &waits_.wr, &waits_.er});
         ::close(fd_);
         fd_ = -1;
     }
 
 private:
-    // A wait completing after a close or release must not probe the
-    // old number; see uring_wait_op.
-    void cancel_waits() noexcept
-    {
-        wait_rd_.request_cancel();
-        wait_wr_.request_cancel();
-        wait_er_.request_cancel();
-    }
-
     /** Bind a transfer slot to this descriptor for a fresh submission.
 
         The epoch snapshot taken here is what every later prep compares

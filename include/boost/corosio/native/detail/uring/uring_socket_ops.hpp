@@ -22,6 +22,7 @@
 #include <boost/corosio/detail/buffer_param.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
 #include <boost/corosio/local_endpoint.hpp>
+#include <boost/corosio/wait_type.hpp>
 #include <boost/corosio/native/detail/uring/uring_buffer.hpp>
 #include <boost/corosio/native/detail/uring/uring_op.hpp>
 #include <boost/corosio/native/detail/uring/uring_scheduler.hpp>
@@ -31,6 +32,7 @@
 #include <boost/corosio/native/detail/speculative_state.hpp>
 
 #include <atomic>
+#include <coroutine>
 #include <system_error>
 
 #include <errno.h>
@@ -836,6 +838,76 @@ struct uring_wait_op : uring_op
         coro_resume(self);
     }
 };
+
+/** The readiness waits of an object, one per direction.
+
+    Each direction has its own op, so waits of different directions
+    are in flight together.
+*/
+struct uring_wait_slots
+{
+    uring_wait_op rd;
+    uring_wait_op wr;
+    uring_wait_op er;
+
+    /** Prepare the wait of direction `w` and count its work.
+
+        @return The op, to submit with @ref uring_submit_wait.
+    */
+    uring_wait_op& prepare(
+        wait_type w,
+        capy::coro_chain&& cont,
+        capy::executor_ref ex,
+        std::error_code* ec,
+        int fd,
+        uring_scheduler* sched,
+        detail::object_ref impl,
+        std::stop_token const& token) noexcept
+    {
+        uring_wait_op* op = &er;
+        int flags         = POLLPRI | POLLERR | POLLHUP;
+        if (w == wait_type::read)
+        {
+            op    = &rd;
+            flags = POLLIN;
+        }
+        else if (w == wait_type::write)
+        {
+            op    = &wr;
+            flags = POLLOUT;
+        }
+        op->prepare(
+            std::move(cont), ex, ec, fd, sched, std::move(impl), flags, token);
+        sched->work_started_for_io();
+        return *op;
+    }
+
+    /// Flag every wait cancelled, so one that completes after a close
+    /// reports the cancel rather than readiness of a reused number.
+    void request_cancel() noexcept
+    {
+        rd.request_cancel();
+        wr.request_cancel();
+        er.request_cancel();
+    }
+
+    /// Return true if no wait holds a stop callback.
+    bool quiescent() const noexcept
+    {
+        return !rd.stop_cb && !wr.stop_cb && !er.stop_cb;
+    }
+};
+
+/// Submit a prepared wait, or complete it at once if already cancelled.
+inline std::coroutine_handle<>
+uring_submit_wait(uring_scheduler& sched, uring_wait_op& op) noexcept
+{
+    if (op.cancelled.load(std::memory_order_acquire))
+        sched.post_deferred(&op);
+    else
+        uring_submit_op(sched, &op);
+    return std::noop_coroutine();
+}
 
 /** Non-blocking connect for Unix domain sockets via `IORING_OP_CONNECT`.
 
