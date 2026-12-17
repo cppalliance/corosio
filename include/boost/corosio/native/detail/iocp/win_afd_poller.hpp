@@ -63,8 +63,8 @@ namespace boost::corosio::detail {
     1. wait() fills in the socket's op for that kind and marks it
        waiting.
     2. The request's handler clears the mark and completes the op. A
-       zero error means the socket is ready; an error wait then reads
-       SO_ERROR, see win_afd::error_wait_result.
+       zero error means the wait's events came. No wait reads SO_ERROR,
+       which would reset it: the next read or write names the error.
     3. A canceller sets the op's cancelled flag and cancels the
        request. It completes nothing: the handler completes the op
        with ERROR_OPERATION_ABORTED, as the kernel's packet does for a
@@ -395,16 +395,12 @@ win_afd_poller::on_request(LPOVERLAPPED ov, DWORD err)
         {
             if (!op.waiting)
                 continue;
-            ULONG const came = events & win_afd::events_for_wait(op.kind);
-            DWORD result     = err;
+            DWORD result = err;
             if (op.cancelled.load(std::memory_order_acquire))
                 result = ERROR_OPERATION_ABORTED;
-            else if (err == 0 && came == 0)
+            else if (
+                err == 0 && (events & win_afd::events_for_wait(op.kind)) == 0)
                 continue;
-            // A wait that is not cancelled has its socket: close()
-            // flags the waits under this lock before it detaches.
-            else if (err == 0 && op.kind == wait_type::error)
-                result = win_afd::error_wait_result(came, st.base);
             op.waiting = false;
             // One dispatch runs one handler, as on the reactor
             // backends: the first wait is resumed here, and each

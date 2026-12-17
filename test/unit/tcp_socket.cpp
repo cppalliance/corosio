@@ -1024,23 +1024,14 @@ struct tcp_socket_test
 #else
         constexpr bool is_select = false;
 #endif
-#if BOOST_COROSIO_HAS_IOCP
-        constexpr bool is_iocp =
-            std::is_same_v<std::remove_const_t<decltype(Backend)>, iocp_t>;
-#else
-        constexpr bool is_iocp = false;
-#endif
         if constexpr (!is_select)
         {
             // Never the cancel: that would say the reset reached
             // nothing and the bound is what ended the wait.
             BOOST_TEST(wait_ec != capy::cond::canceled);
-            // The reactors and io_uring report readiness and leave the
-            // reset for the next read; IOCP names it.
-            if constexpr (is_iocp)
-                BOOST_TEST(wait_ec);
-            else
-                BOOST_TEST(!wait_ec);
+            // The wait reports the condition and leaves the reset for
+            // the next read.
+            BOOST_TEST(!wait_ec);
         }
 
         // The wait must not consume the reset, or the read would see a
