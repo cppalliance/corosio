@@ -152,6 +152,9 @@ protected:
     /// listener's readiness lives in `ready_fds_`, not in `poll()`;
     /// the wait arms if needed and completes on the next delivery.
     accept_node* read_wait_ = nullptr;
+    /// Error-wait slot; read waits complete from the delivery queue.
+    /// See wait().
+    uring_wait_op wait_op_;
     /// Ended armings, kept for the next one (guarded by `mutex_`).
     /// Survives impl recycling like `free_nodes_`; entries hold no
     /// reference.
@@ -421,7 +424,7 @@ public:
     void abort_all() noexcept
     {
         auto* arming = drain_waiters_only();
-        static_cast<Derived*>(this)->cancel_wait_op();
+        cancel_wait_op();
         if (arming)
             sched_->cancel_ops({arming});
     }
@@ -440,7 +443,7 @@ public:
     {
         auto* arming = drain_waiters_only();
         drain_ready_fds();
-        static_cast<Derived*>(this)->cancel_wait_op();
+        cancel_wait_op();
         sched_->flush_after_cancel(fd_, [&]() noexcept {
             if (arming)
                 sched_->cancel_op_locked(arming);
@@ -483,7 +486,61 @@ public:
             w->stop_cb.reset();
             sched_->post_deferred(w);
         }
-        static_cast<Derived*>(this)->cancel_wait_op();
+        cancel_wait_op();
+    }
+
+    std::coroutine_handle<> wait(
+        capy::coro_chain&& cont,
+        capy::executor_ref ex,
+        wait_type w,
+        std::stop_token token,
+        std::error_code* ec) override
+    {
+        // Closed-object contract: complete with bad_file_descriptor
+        // instead of parking a waiter no accept machinery will signal.
+        if (fd_ < 0)
+        {
+            auto* op   = acquire_node();
+            op->cont   = std::move(cont);
+            op->ex     = ex;
+            op->ec_out = ec;
+            op->err    = EBADF;
+            sched_->post(op);
+            return std::noop_coroutine();
+        }
+        // A live arming drains the kernel queue as connections
+        // arrive, so a poll on the listener would miss them; read
+        // waits complete from the delivery queue.
+        if (w == wait_type::read)
+        {
+            park_read_wait(std::move(cont), ex, token, ec);
+            return std::noop_coroutine();
+        }
+        // Writability carries no meaning for a listening socket;
+        // fail uniformly instead of never completing.
+        if (w == wait_type::write)
+        {
+            auto* op   = acquire_node();
+            op->cont   = std::move(cont);
+            op->ex     = ex;
+            op->ec_out = ec;
+            op->err    = ENOTSUP;
+            sched_->post(op);
+            return std::noop_coroutine();
+        }
+        // Errors are not consumed by the accept machinery, so the
+        // error wait still polls the descriptor.
+        wait_op_.prepare(
+            std::move(cont), ex, ec, fd_, sched_, detail::object_ref(this),
+            POLLPRI | POLLERR | POLLHUP, token);
+        sched_->work_started_for_io();
+        if (wait_op_.cancelled.load(std::memory_order_acquire))
+        {
+            sched_->post_deferred(&wait_op_);
+            return std::noop_coroutine();
+        }
+        uring_submit_op(*sched_, &wait_op_);
+        return std::noop_coroutine();
     }
 
     /** Reset state for recycling.
@@ -505,6 +562,7 @@ public:
         BOOST_COROSIO_ASSERT(ready_fds_.empty());
         BOOST_COROSIO_ASSERT(waiters_.empty());
         BOOST_COROSIO_ASSERT(read_wait_ == nullptr);
+        BOOST_COROSIO_ASSERT(!wait_op_.stop_cb);
         BOOST_COROSIO_ASSERT(armed_ == nullptr);
         family_  = AF_UNSPEC;
         closing_ = false;
@@ -959,6 +1017,14 @@ public:
     }
 
 private:
+    /// Cancel this acceptor's readiness wait, if one is in flight.
+    void cancel_wait_op() noexcept
+    {
+        wait_op_.request_cancel();
+        if (fd_ >= 0)
+            sched_->cancel_ops({&wait_op_});
+    }
+
     /** Submit @p op as the live arming, or recycle it.
 
         @param admit Runs under `mutex_`, itself under the ring mutex;
