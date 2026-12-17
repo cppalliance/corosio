@@ -762,18 +762,13 @@ struct posix_stream_descriptor_test
         BOOST_TEST(ec != std::errc::not_a_socket);
     }
 
-    void testWaitErrorParksThenNamesRealCode()
+    void testWaitErrorParksThenCompletes()
     {
-        // Same ENOTSOCK hazard as the write case above, but through the
-        // wait_error_op arm: wait(error) must genuinely park (the fd is
-        // still healthy when wait() probes it) so the later dispatch
-        // reaches invoke_deferred_io rather than the speculative
-        // fast-path probe in do_wait(), which never touches SO_ERROR.
-        //
-        // select's exceptional set does not cover a pipe whose peer
-        // closed (verified: except_fds never comes back set for it,
-        // unlike a TCP reset), so on select the bound below is what
-        // ends the wait and the error assertions are skipped.
+        // The reader closing a pipe completes a parked error wait on the
+        // write end with no error, as on a socket: the write that follows
+        // names EPIPE. The wait must genuinely park (the fd is still
+        // healthy when wait() probes it) so the later dispatch reaches
+        // the parked arm rather than the start probe.
         io_context ioc(Backend);
         posix_stream_descriptor d(ioc);
         int fds[2];
@@ -806,19 +801,10 @@ struct posix_stream_descriptor_test
         ioc.run();
 
         BOOST_TEST(done);
-#if BOOST_COROSIO_HAS_SELECT
-        constexpr bool is_select =
-            std::is_same_v<std::remove_const_t<decltype(Backend)>, select_t>;
-#else
-        constexpr bool is_select = false;
-#endif
-        if constexpr (!is_select)
-        {
-            // Never the cancel: that would say the close reached
-            // nothing and the bound is what ended the wait.
-            BOOST_TEST(ec != capy::cond::canceled);
-            BOOST_TEST(ec == std::errc::io_error);
-        }
+        // Never the cancel: that would say the close reached nothing and
+        // the bound is what ended the wait.
+        BOOST_TEST(ec != capy::cond::canceled);
+        BOOST_TEST(!ec);
     }
 
     void testWaitOnClosedDescriptor()
@@ -979,7 +965,8 @@ struct posix_stream_descriptor_test
 
     void testWaitErrorOnHungUpReadEnd()
     {
-        // Hangup first, then wait: every backend completes with a code.
+        // Hangup first, then wait: every backend completes, with no
+        // error; the read that follows sees the end of the stream.
         io_context ioc(Backend);
         posix_stream_descriptor d(ioc);
         int fds[2];
@@ -998,10 +985,10 @@ struct posix_stream_descriptor_test
         ioc.run();
 
         BOOST_TEST(done);
-        BOOST_TEST(ec == std::errc::io_error);
+        BOOST_TEST(!ec);
     }
 
-    void testWaitErrorParksOnReadEndThenNamesCode()
+    void testWaitErrorParksOnReadEnd()
     {
         waitErrorParksOnReadEnd(false);
         // Data still unread when the writer closes: epoll reports
@@ -1011,11 +998,10 @@ struct posix_stream_descriptor_test
 
     void waitErrorParksOnReadEnd(bool leave_data)
     {
-        // The read-end twin of testWaitErrorParksThenNamesRealCode:
-        // epoll reports a writer close on the read end as EPOLLHUP
-        // alone and kqueue reports EV_EOF with fflags == 0, both of
-        // which must still reach the parked error wait. select raises
-        // no event for it, as described there.
+        // The read-end twin of testWaitErrorParksThenCompletes: epoll
+        // reports a writer close on the read end as EPOLLHUP alone and
+        // kqueue reports EV_EOF with fflags == 0, both of which must
+        // still reach the parked error wait.
         io_context ioc(Backend);
         posix_stream_descriptor d(ioc);
         int fds[2];
@@ -1048,17 +1034,8 @@ struct posix_stream_descriptor_test
         ioc.run();
 
         BOOST_TEST(done);
-#if BOOST_COROSIO_HAS_SELECT
-        constexpr bool is_select =
-            std::is_same_v<std::remove_const_t<decltype(Backend)>, select_t>;
-#else
-        constexpr bool is_select = false;
-#endif
-        if constexpr (!is_select)
-        {
-            BOOST_TEST(ec != capy::cond::canceled);
-            BOOST_TEST(ec == std::errc::io_error);
-        }
+        BOOST_TEST(ec != capy::cond::canceled);
+        BOOST_TEST(!ec);
     }
 
     void testSelectDoesNotSpinOnReadableIdleFd()
@@ -1463,14 +1440,14 @@ struct posix_stream_descriptor_test
         testGatherReadWrite();
         testReassignRearmsNonblockingLatch();
         testParkedWriteOnBrokenPipeReportsEpipe();
-        testWaitErrorParksThenNamesRealCode();
+        testWaitErrorParksThenCompletes();
         testWaitOnClosedDescriptor();
         testConcurrentFirstReadAndWrite();
         testUnpollableCharDeviceAdoptsEverywhere();
         testUnpollableWaitThatWouldParkIsNotSupported();
         testSelectFdSetsizeIsRejected();
         testWaitErrorOnHungUpReadEnd();
-        testWaitErrorParksOnReadEndThenNamesCode();
+        testWaitErrorParksOnReadEnd();
         testSelectDoesNotSpinOnReadableIdleFd();
         testWriteSomeArmsNonblocking();
         testStopTokenCancelsRead();

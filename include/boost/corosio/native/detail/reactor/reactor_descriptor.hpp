@@ -100,9 +100,10 @@ struct reactor_descriptor_wait_op final
     using base_type = reactor_wait_op<
         reactor_descriptor_base_op<Traits, Descriptor, Acceptor>>;
 
-    /** Probe like reactor_wait_op::probe, but name a code for an error
-        wait that sees POLLERR or POLLHUP. A non-socket has no SO_ERROR
-        to consult, and success would claim no error condition exists.
+    /** Probe like reactor_wait_op::probe, but ignore the urgent bit
+        Darwin reports on a FIFO that merely holds data. A hangup or an
+        error completes the wait with no error, as on a socket: the next
+        read or write names it.
     */
     static bool probe(int fd, std::uint32_t event, int& err) noexcept
     {
@@ -125,11 +126,11 @@ struct reactor_descriptor_wait_op final
         }
         if (r == 0)
             return false;
-        if (pfd.revents & POLLNVAL)
+        // Darwin reports POLLNVAL on valid character devices; only a
+        // descriptor fcntl() rejects is gone.
+        if ((pfd.revents & POLLNVAL) && ::fcntl(fd, F_GETFD) < 0)
             err = EBADF;
-        else if (pfd.revents & (POLLERR | POLLHUP))
-            err = EIO;
-        else if (is_fifo(fd))
+        else if (!(pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && is_fifo(fd))
             // Darwin reports POLLPRI on a pipe that merely holds data;
             // a FIFO has no exceptional condition to signal.
             return false;

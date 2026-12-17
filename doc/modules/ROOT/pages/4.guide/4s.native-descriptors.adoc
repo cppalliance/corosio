@@ -256,19 +256,12 @@ exception is a transfer on io_uring when the descriptor is blocking: it
 waits in a kernel worker thread, as described under
 <<descriptor-flags>>. select treats every descriptor as watchable.
 There, reads and writes complete at once, and `wait(wait_type::error)`
-parks until cancelled. On macOS, select reports the device as
-exceptional, so that wait completes at once with an error.
+parks until cancelled, except on macOS, where it completes at once.
 
-`wait(wait_type::error)` is the one verb that is not uniform. A hangup
-or error condition that already holds completes it with
-`errc::io_error` on every backend. A wait parked *before* a pipe or FIFO
-hangup completes the same way on epoll and io_uring, but never on kqueue
-or select. kqueue raises an error event only for `EV_ERROR` or for
-`EV_EOF` with `fflags != 0`, and a hangup sets neither. select's
-exceptional set does not cover it. On those two backends, end the wait
-with `cancel()` or a stop token. Prefer `wait(wait_type::read)`, which is
-uniform — the hangup surfaces there as readiness, and the read that
-follows names the real failure.
+`wait(wait_type::error)` behaves as on a socket. A hangup or an error
+condition completes it with no error, whether it holds when the wait
+starts or arrives while the wait is pending. The read or write that
+follows names the failure: end of stream, or `errc::broken_pipe`.
 
 [#sigpipe]
 === `SIGPIPE`
