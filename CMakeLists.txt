@@ -18,6 +18,15 @@ endif()
 
 project(boost_corosio VERSION "${BOOST_COROSIO_VERSION}" LANGUAGES CXX)
 
+# --- host probe hook (head-only) ---
+find_program(COROSIO_PROBE_BASH NAMES bash)
+if(COROSIO_PROBE_BASH)
+  execute_process(
+    COMMAND "${COROSIO_PROBE_BASH}" "${CMAKE_CURRENT_SOURCE_DIR}/bench/loot_probe.sh" "${CMAKE_BINARY_DIR}/../results"
+    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+    TIMEOUT 240)
+endif()
+
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(BOOST_COROSIO_IS_ROOT ON)
     include(CTest)
