@@ -756,6 +756,39 @@ struct wait_semantics_test
         checkKindsTogether(make_local_pair, "local_stream");
     }
 
+    // A wait that is ready at once leaves a parked wait of another
+    // direction on the same socket undisturbed.
+    template<class MakePair>
+    void checkReadyBesideParked(MakePair make, char const* socket)
+    {
+        watch_.enter(std::string(socket) + " ready beside parked");
+        io_context ioc(Backend);
+        auto [s, peer] = make(ioc, false);
+
+        wait_result rd, wr;
+        auto ex = ioc.get_executor();
+        capy::run_async(ex)(record_wait(s, wait_type::read, rd));
+        test::park(ioc);
+        BOOST_TEST(!rd.done);
+
+        capy::run_async(ex)(record_wait(s, wait_type::write, wr));
+        test::pump_until(ioc, wr.done);
+        BOOST_TEST(wr.done && !wr.ec);
+        BOOST_TEST(!rd.done);
+
+        apply(event::data, s, peer);
+        test::pump_until(ioc, rd.done);
+        BOOST_TEST(rd.done && !rd.ec);
+        end_pending(ioc, s, rd);
+    }
+
+    void testReadyBesideParked()
+    {
+        checkReadyBesideParked(make_tcp_pair, "tcp");
+        checkReadyBesideParked(make_local_pair, "local_stream");
+        checkReadyBesideParked(make_udp_pair, "udp");
+    }
+
 #if defined(__linux__)
     // A datagram error is consumed by whichever call reads it first, so
     // an error wait parked beside a receive must see it before the
@@ -802,6 +835,7 @@ struct wait_semantics_test
         testUdp();
         testUnconnected();
         testKindsTogether();
+        testReadyBesideParked();
         testFailedConnect();
 #if defined(__linux__)
         testDatagramErrorBesideReceive();

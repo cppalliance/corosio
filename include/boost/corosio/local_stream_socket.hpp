@@ -381,6 +381,10 @@ public:
         direction, or an error condition is reported. No bytes
         are transferred.
 
+        @par Thread Safety
+        A read wait, a write wait and an error wait may be pending at
+        once, one of each direction.
+
         @param w The wait direction (read, write, or error).
 
         @return An awaitable that completes with `results<>`.

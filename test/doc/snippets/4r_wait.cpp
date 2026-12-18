@@ -40,6 +40,7 @@
 #include <boost/corosio/wait_type.hpp>
 #include <boost/capy/cond.hpp>
 #include <boost/capy/task.hpp>
+#include <boost/capy/when_any.hpp>
 #include <iostream>
 
 namespace corosio = boost::corosio;
@@ -126,12 +127,17 @@ drive_foreign(corosio::io_context& ioc, foreign_conn* conn)
             co_return std::make_error_code(std::errc::io_error);
     }
 
-    // Write side: retry exactly when the socket can make progress.
+    // Write side: a peer blocked sending to us stops reading until we
+    // read, so wait for either direction and drain input on a read.
     while (foreign_flush(conn) == 1)
     {
-        auto [ec] = co_await sock.wait(corosio::wait_type::write);
-        if (ec)
-            co_return ec;
+        auto r = co_await capy::when_any(
+            sock.wait(corosio::wait_type::read),
+            sock.wait(corosio::wait_type::write));
+        if (r.index() == 0)
+            co_return std::get<0>(r);
+        if (r.index() == 1 && foreign_consume(conn) != 0)
+            co_return std::make_error_code(std::errc::io_error);
     }
     // end::foreign_adopt[]
     co_return std::error_code{};
