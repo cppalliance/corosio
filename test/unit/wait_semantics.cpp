@@ -30,12 +30,19 @@
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
+#include <mutex>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <tuple>
 #include <type_traits>
+#include <thread>
 #include <utility>
 
 #if BOOST_COROSIO_POSIX
@@ -418,9 +425,94 @@ make_udp_pair(io_context& ioc, bool /*to_fill*/)
 
 } // namespace
 
+namespace {
+
+/** Abort, naming the cell, when one takes longer than two minutes.
+
+    A hang otherwise ends only when CI kills the job, hours later and
+    with no output; this turns it into a crash whose log names the cell.
+*/
+class hang_watch
+{
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::string cell_;
+    std::chrono::steady_clock::time_point since_;
+    bool stop_ = false;
+    std::thread thread_;
+
+    void watch()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!stop_)
+        {
+            cv_.wait_for(lock, std::chrono::seconds(5));
+            if (!stop_ && !cell_.empty() &&
+                std::chrono::steady_clock::now() - since_ >
+                    std::chrono::minutes(2))
+            {
+                std::fprintf(
+                    stderr, "wait_semantics: hung in cell: %s\n",
+                    cell_.c_str());
+                std::fflush(stderr);
+                std::abort();
+            }
+        }
+    }
+
+public:
+    hang_watch() : thread_([this] { watch(); }) {}
+
+    ~hang_watch()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        thread_.join();
+    }
+
+    hang_watch(hang_watch const&)            = delete;
+    hang_watch& operator=(hang_watch const&) = delete;
+
+    /// Record that the cell `name` starts now.
+    void enter(std::string name)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cell_  = std::move(name);
+        since_ = std::chrono::steady_clock::now();
+    }
+};
+
+std::string
+cell_name(
+    char const* socket,
+    std::string_view state,
+    wait_type k,
+    bool parked)
+{
+    std::string name = socket;
+    name += ' ';
+    name += state;
+    name += ' ';
+    name += kind_names[static_cast<std::size_t>(k)];
+    name += parked ? " parked" : " start";
+    return name;
+}
+
+} // namespace
+
 template<auto Backend>
 struct wait_semantics_test
 {
+    hang_watch watch_;
+
+    // A platform that never stalls a send buffer skips the write cells;
+    // count them, so a regression there cannot pass by testing nothing.
+    int write_cells_run_     = 0;
+    int write_cells_skipped_ = 0;
+
     using backend_type = std::remove_const_t<decltype(Backend)>;
 
     static constexpr bool is_uring =
@@ -468,14 +560,21 @@ struct wait_semantics_test
         if (rdhup_completes(r.what, k))
             want = outcome::ready;
 
+        watch_.enter(cell_name(socket, r.name, k, parked));
         io_context ioc(Backend);
         auto [s, peer] = make(ioc, k == wait_type::write);
 
         // A write wait has nothing to wait for until the send buffer
         // is full; a platform that never stalls has no cell to test.
-        if (k == wait_type::write &&
-            test::fill_send_buffer(s.native_handle()) == 0)
-            return;
+        if (k == wait_type::write)
+        {
+            if (test::fill_send_buffer(s.native_handle()) == 0)
+            {
+                ++write_cells_skipped_;
+                return;
+            }
+            ++write_cells_run_;
+        }
 
         wait_result res;
         if (!parked)
@@ -541,6 +640,7 @@ struct wait_semantics_test
 #endif
         for (auto k : all_kinds)
         {
+            watch_.enter(cell_name(socket, "unconnected", k, false));
             io_context ioc(Backend);
             Socket s(ioc);
             setup_ok(s.open(), "open unconnected");
@@ -566,6 +666,7 @@ struct wait_semantics_test
     {
         for (auto k : all_kinds)
         {
+            watch_.enter(cell_name("tcp", "failed_connect", k, false));
             io_context ioc(Backend);
 
             // A port bound and not listening refuses a connect, and stays
@@ -613,6 +714,7 @@ struct wait_semantics_test
     template<class MakePair>
     void checkKindsTogether(MakePair make, char const* socket)
     {
+        watch_.enter(std::string(socket) + " together");
         io_context ioc(Backend);
         auto [s, peer] = make(ioc, true);
         if (test::fill_send_buffer(s.native_handle()) == 0)
@@ -632,11 +734,13 @@ struct wait_semantics_test
                         char const* state) {
             report(verdict(ioc, s, k, r, want), socket, state, k, true);
         };
+        watch_.enter(std::string(socket) + " together data");
         apply(event::data, s, peer);
         cell(rd, wait_type::read, R, "together data");
         cell(wr, wait_type::write, P, "together data");
         cell(er, wait_type::error, P, "together data");
 
+        watch_.enter(std::string(socket) + " together shut_both");
         apply(event::shut_both, s, peer);
         cell(wr, wait_type::write, R, "together shut_both");
         cell(er, wait_type::error, R, "together shut_both");
@@ -658,6 +762,7 @@ struct wait_semantics_test
     // receive's own syscall takes it.
     void testDatagramErrorBesideReceive()
     {
+        watch_.enter("udp refused beside receive");
         io_context ioc(Backend);
         auto [s, peer] = make_udp_pair(ioc, false);
 
@@ -701,6 +806,10 @@ struct wait_semantics_test
 #if defined(__linux__)
         testDatagramErrorBesideReceive();
 #endif
+        if (write_cells_skipped_ != 0)
+            test_suite::log << "  skipped " << write_cells_skipped_
+                            << " write cells: no backpressure\n";
+        BOOST_TEST(write_cells_run_ > 0);
     }
 };
 
