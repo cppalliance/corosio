@@ -107,6 +107,65 @@ struct cross_ssl_stream_test
         }
     }
 
+    // OCSP stapling across backends. The WolfSSL roles are build-gated;
+    // the WolfSSL suite covers the fail-closed paths. On a build whose
+    // server cannot staple, only the OpenSSL server shows a WolfSSL
+    // client real staples, so that direction runs the full list.
+    void testCrossImplOcspStapling()
+    {
+        using namespace test;
+
+        std::string_view const good = as_bytes(ocsp_good_response);
+        std::string_view const chain_good =
+            as_bytes(ocsp_chain_good_response);
+
+        if (wolfssl_supports_ocsp(tls_role::client))
+        {
+            for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+            {
+                io_context ioc;
+                run_tls_test_no_shutdown(
+                    ioc, make_stapling_client_context(v),
+                    make_stapling_server_context(good), make_wolfssl,
+                    make_openssl);
+                // The OpenSSL server staples the leaf's status only.
+                run_tls_test_no_shutdown(
+                    ioc, make_stapling_client_context(v),
+                    make_chain_stapling_server_context(chain_good),
+                    make_wolfssl, make_openssl);
+                run_bad_staple_tests(v, make_wolfssl, make_openssl);
+            }
+        }
+
+        // TLS 1.3 only: an OpenSSL client refuses TLS 1.2 with CMake
+        // builds of WolfSSL 5.9, which send no renegotiation_info.
+        if (wolfssl_supports_ocsp(tls_role::server))
+        {
+            {
+                io_context ioc;
+                run_tls_test_no_shutdown(
+                    ioc, make_stapling_client_context(tls_version::tls_1_3),
+                    make_stapling_server_context(good), make_openssl,
+                    make_wolfssl);
+            }
+            {
+                io_context ioc;
+                run_tls_test_fail(
+                    ioc, make_stapling_client_context(tls_version::tls_1_3),
+                    make_stapling_server_context(
+                        as_bytes(ocsp_revoked_response)),
+                    make_openssl, make_wolfssl);
+            }
+            {
+                io_context ioc;
+                run_tls_test_no_shutdown(
+                    ioc, make_stapling_client_context(tls_version::tls_1_3),
+                    make_chain_stapling_server_context(chain_good),
+                    make_openssl, make_wolfssl);
+            }
+        }
+    }
+
     void testCrossImplFailure()
     {
         using namespace test;
@@ -156,6 +215,7 @@ struct cross_ssl_stream_test
     {
 #if defined(BOOST_COROSIO_HAS_OPENSSL) && defined(BOOST_COROSIO_HAS_WOLFSSL)
         testCrossImplSuccess();
+        testCrossImplOcspStapling();
         // Failure tests disabled: cancelling the underlying socket doesn't
         // propagate to TLS handshake operations - they have their own async
         // state machines that don't respond to socket cancellation. When one

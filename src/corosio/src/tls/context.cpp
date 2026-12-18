@@ -305,4 +305,21 @@ tls_context::set_revocation_policy(tls_revocation_policy policy)
     mutable_impl().revocation = policy;
 }
 
+std::error_code
+tls_context::set_ocsp_staple(std::string_view response)
+{
+    if (auto ec = check_size(response))
+        return ec;
+    // assign(ptr, len), not std::string(response): see the note in
+    // use_pkcs12.
+    mutable_impl().ocsp_staple.assign(response.data(), response.size());
+    return {};
+}
+
+void
+tls_context::set_require_ocsp_staple(bool require)
+{
+    mutable_impl().require_ocsp_staple = require;
+}
+
 } // namespace boost::corosio

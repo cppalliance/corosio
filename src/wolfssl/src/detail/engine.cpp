@@ -32,6 +32,19 @@
 #error "corosio's WolfSSL backend requires WolfSSL 5.7.0 or later"
 #endif
 
+// OCSP stapling, per role. A client checks a staple through the
+// stapling certificate manager with must-staple. A server hands WolfSSL
+// the configured response from a status callback, which works without
+// OPENSSL_ALL only from 5.8.4 on.
+#if defined(HAVE_OCSP) && defined(HAVE_CERTIFICATE_STATUS_REQUEST) && \
+    !defined(NO_WOLFSSL_CLIENT)
+#define BOOST_COROSIO_WOLFSSL_OCSP_CLIENT
+#endif
+#if defined(HAVE_OCSP) && defined(HAVE_CERTIFICATE_STATUS_REQUEST) && \
+    !defined(NO_WOLFSSL_SERVER) && LIBWOLFSSL_VERSION_HEX >= 0x05008004
+#define BOOST_COROSIO_WOLFSSL_OCSP_SERVER
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -112,6 +125,21 @@ wolfssl_supports_crl() noexcept
 }
 
 bool
+wolfssl_supports_ocsp(tls_role role) noexcept
+{
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_CLIENT)
+    if (role == tls_role::client)
+        return true;
+#endif
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_SERVER)
+    if (role == tls_role::server)
+        return true;
+#endif
+    (void)role;
+    return false;
+}
+
+bool
 wolfssl_supports_ip_alt_name() noexcept
 {
 #if defined(OPENSSL_EXTRA) && defined(WOLFSSL_IP_ALT_NAME)
@@ -149,6 +177,29 @@ wolfssl_sni_callback(WOLFSSL* ssl, int* /* alert */, void* arg)
 
     return 0; // Accept
 }
+
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_SERVER)
+// Status callback for a server that staples: hands WolfSSL a copy of the
+// configured response, which it frees with the session.
+static int
+wolfssl_ocsp_status_callback(WOLFSSL* ssl, void* arg)
+{
+    std::string const& staple =
+        static_cast<tls_context_data const*>(arg)->ocsp_staple;
+    auto* copy = static_cast<unsigned char*>(
+        XMALLOC(staple.size(), nullptr, DYNAMIC_TYPE_TMP_BUFFER));
+    if (!copy)
+        return WOLFSSL_OCSP_STATUS_CB_ALERT_FATAL;
+    std::memcpy(copy, staple.data(), staple.size());
+    if (wolfSSL_set_tlsext_status_ocsp_resp(
+            ssl, copy, static_cast<int>(staple.size())) != WOLFSSL_SUCCESS)
+    {
+        XFREE(copy, nullptr, DYNAMIC_TYPE_TMP_BUFFER);
+        return WOLFSSL_OCSP_STATUS_CB_ALERT_FATAL;
+    }
+    return WOLFSSL_OCSP_STATUS_CB_OK;
+}
+#endif
 
 #if defined(HAVE_CRL)
 // CRL error callback for the soft-fail revocation policy.
@@ -297,6 +348,10 @@ public:
     // from the immutable protocol list. Installed per-session (client offer
     // / server candidates); caching it avoids rebuilding per connection.
     std::string alpn_list_;
+
+    // Whether a client requires an OCSP staple, fixed with the
+    // must-staple setting so the two cannot disagree.
+    bool require_ocsp_staple_ = false;
 
     // WolfSSL adds every CA certificate a peer sends, once it verifies,
     // to the context's certificate manager, where later sessions would
@@ -699,6 +754,31 @@ public:
                 wolfSSL_CTX_set_session_cache_mode(
                     server_ctx_, WOLFSSL_SESS_CACHE_OFF);
 
+            // OCSP stapling. A client asks for a staple per session, in
+            // engine::init; must-staple fails a handshake without a
+            // usable one. OCSP lookups stay off: with them on, WolfSSL
+            // would accept a missing staple after an online check, or
+            // assume good for a certificate that names no responder.
+            require_ocsp_staple_ = cd.require_ocsp_staple;
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_CLIENT)
+            if (client_ctx_ && require_ocsp_staple_ &&
+                (wolfSSL_CTX_EnableOCSPStapling(client_ctx_) !=
+                     WOLFSSL_SUCCESS ||
+                 wolfSSL_CTX_EnableOCSPMustStaple(client_ctx_) !=
+                     WOLFSSL_SUCCESS))
+                setup_error_ = setup_error_ ? setup_error_ : 1;
+#endif
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_SERVER)
+            if (server_ctx_ && !cd.ocsp_staple.empty() &&
+                (wolfSSL_CTX_set_tlsext_status_cb(
+                     server_ctx_, wolfssl_ocsp_status_callback) !=
+                     WOLFSSL_SUCCESS ||
+                 wolfSSL_CTX_set_tlsext_status_arg(
+                     server_ctx_, const_cast<tls_context_data*>(&cd)) !=
+                     WOLFSSL_SUCCESS))
+                setup_error_ = setup_error_ ? setup_error_ : 1;
+#endif
+
             // Encode the ALPN protocol list once (comma-separated); each
             // session installs it via wolfSSL_UseALPN in engine::init.
             for (auto const& p : cd.alpn_protocols)
@@ -950,6 +1030,32 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
         wolfSSL_free(ssl_);
         ssl_ = nullptr;
         return std::make_error_code(std::errc::function_not_supported);
+    }
+#endif
+
+    // OCSP stapling. A build that cannot staple or check a staple in
+    // this role fails closed rather than skip what was configured. So
+    // does a client that also has a revocation policy: WolfSSL skips the
+    // CRL check of a certificate whose status it asked to be stapled.
+    bool const require_staple =
+        role == tls_role::client && native->require_ocsp_staple_;
+    bool const wants_ocsp =
+        role == tls_role::client ? require_staple : !cd.ocsp_staple.empty();
+    if ((wants_ocsp && !wolfssl_supports_ocsp(role)) ||
+        (require_staple && cd.revocation != tls_revocation_policy::disabled))
+    {
+        wolfSSL_free(ssl_);
+        ssl_ = nullptr;
+        return std::make_error_code(std::errc::function_not_supported);
+    }
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_CLIENT)
+    // No nonce: a stapled response is fetched before the handshake.
+    if (require_staple &&
+        wolfSSL_UseOCSPStapling(ssl_, WOLFSSL_CSR_OCSP, 0) != WOLFSSL_SUCCESS)
+    {
+        wolfSSL_free(ssl_);
+        ssl_ = nullptr;
+        return std::make_error_code(std::errc::invalid_argument);
     }
 #endif
 

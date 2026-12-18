@@ -1499,6 +1499,225 @@ testCrlRevocation(
     }
 }
 
+/** Test OCSP stapling.
+
+    The server presents ocsp_leaf_cert_pem, which the root CA issued, and
+    staples a response. The client trusts the root CA.
+
+    When both roles are supported, for TLS 1.2 and TLS 1.3:
+      1. A client that requires a staple accepts a good response signed
+         by the root CA or by its delegated responder.
+      2. It rejects every staple in run_bad_staple_tests.
+      3. It checks the staple under tls_verify_mode::none as well. (WolfSSL
+         before 5.8.4 rejects even a good one there, but such a build
+         cannot staple, so this branch does not run on it.)
+      4. A good staple seen once does not excuse a later server that
+         sends none.
+      5. A client that does not require a staple ignores one.
+      6. A leaf issued by an intermediate CA is checked the same way.
+    A client with no trust anchors rejects even a good staple.
+
+    Where crl_with_staple holds, a revocation policy covers the
+    certificates but not the staple's signer, and a good staple does not
+    excuse a leaf a CRL revokes. Elsewhere a client that combines the two
+    fails closed with function_not_supported.
+
+    A client-only build still rejects a server that never answers the
+    request. A role the build cannot support fails closed with
+    function_not_supported, and a context's OCSP settings for one role
+    do not affect a handshake in the other.
+*/
+template<typename StreamFactory>
+void
+testOcspStapling(
+    StreamFactory make_stream,
+    bool client_supported,
+    bool server_supported,
+    bool crl_with_staple)
+{
+    std::string_view const good = as_bytes(ocsp_good_response);
+    auto const versions = {tls_version::tls_1_2, tls_version::tls_1_3};
+
+    if (client_supported && server_supported)
+    {
+        for (auto v : versions)
+        {
+            for (std::string_view staple :
+                 {good, as_bytes(ocsp_delegated_response)})
+            {
+                io_context ioc;
+                run_tls_test(
+                    ioc, make_stapling_client_context(v),
+                    make_stapling_server_context(staple), make_stream,
+                    make_stream);
+            }
+
+            run_bad_staple_tests(v, make_stream, make_stream);
+
+            auto unverified_ctx = make_stapling_client_context(v);
+            require_ok(unverified_ctx.set_verify_mode(tls_verify_mode::none));
+            {
+                io_context ioc;
+                run_tls_test(
+                    ioc, unverified_ctx, make_stapling_server_context(good),
+                    make_stream, make_stream);
+            }
+            for (std::string_view staple :
+                 {std::string_view(), as_bytes(ocsp_revoked_response)})
+            {
+                io_context ioc;
+                run_tls_test_fail(
+                    ioc, unverified_ctx, make_stapling_server_context(staple),
+                    make_stream, make_stream);
+            }
+
+            {
+                auto client_ctx = make_stapling_client_context(v);
+                {
+                    io_context ioc;
+                    run_tls_test(
+                        ioc, client_ctx, make_stapling_server_context(good),
+                        make_stream, make_stream);
+                }
+                {
+                    io_context ioc;
+                    run_tls_test_fail(
+                        ioc, client_ctx, make_stapling_server_context({}),
+                        make_stream, make_stream);
+                }
+            }
+
+            {
+                io_context ioc;
+                run_tls_test(
+                    ioc, make_stapling_client_context(v, false),
+                    make_stapling_server_context(good), make_stream,
+                    make_stream);
+            }
+
+            // Through an intermediate CA: only the leaf's status is
+            // stapled, and its issuer signs it.
+            {
+                io_context ioc;
+                run_tls_test(
+                    ioc, make_stapling_client_context(v),
+                    make_chain_stapling_server_context(
+                        as_bytes(ocsp_chain_good_response)),
+                    make_stream, make_stream);
+            }
+            {
+                io_context ioc;
+                run_tls_test_fail(
+                    ioc, make_stapling_client_context(v),
+                    make_chain_stapling_server_context(
+                        as_bytes(ocsp_chain_revoked_response)),
+                    make_stream, make_stream);
+            }
+
+            if (crl_with_staple)
+            {
+                // The policy covers the certificates, not the staple's
+                // signer: a good staple passes without any CRL...
+                {
+                    io_context ioc;
+                    auto client_ctx = make_stapling_client_context(v);
+                    client_ctx.set_revocation_policy(
+                        tls_revocation_policy::soft_fail);
+                    run_tls_test(
+                        ioc, client_ctx, make_stapling_server_context(good),
+                        make_stream, make_stream);
+                }
+                // ...and with the root's CRL under hard_fail...
+                {
+                    io_context ioc;
+                    auto client_ctx = make_stapling_client_context(v);
+                    require_ok(client_ctx.add_crl(revoked_crl_pem));
+                    client_ctx.set_revocation_policy(
+                        tls_revocation_policy::hard_fail);
+                    run_tls_test(
+                        ioc, client_ctx, make_stapling_server_context(good),
+                        make_stream, make_stream);
+                }
+                // ...but does not excuse a leaf the CRL revokes.
+                {
+                    io_context ioc;
+                    auto client_ctx = make_stapling_client_context(v);
+                    require_ok(client_ctx.add_crl(ocsp_leaf_revoked_crl_pem));
+                    client_ctx.set_revocation_policy(
+                        tls_revocation_policy::hard_fail);
+                    run_tls_test_fail(
+                        ioc, client_ctx, make_stapling_server_context(good),
+                        make_stream, make_stream);
+                }
+            }
+        }
+
+        {
+            io_context ioc;
+            tls_context client_ctx;
+            client_ctx.set_require_ocsp_staple(true);
+            run_tls_test_fail(
+                ioc, client_ctx, make_stapling_server_context(good),
+                make_stream, make_stream);
+        }
+    }
+
+    if (client_supported && !crl_with_staple)
+    {
+        io_context ioc;
+        std::error_code client_ec;
+        auto client_ctx = make_stapling_client_context(tls_version::tls_1_3);
+        client_ctx.set_revocation_policy(tls_revocation_policy::soft_fail);
+        run_tls_test_fail(
+            ioc, client_ctx, make_stapling_server_context({}), make_stream,
+            make_stream, &client_ec);
+        BOOST_TEST(client_ec == std::errc::function_not_supported);
+    }
+
+    if (client_supported && !server_supported)
+    {
+        for (auto v : versions)
+        {
+            io_context ioc;
+            run_tls_test_fail(
+                ioc, make_stapling_client_context(v),
+                make_stapling_server_context({}), make_stream, make_stream);
+        }
+    }
+
+    if (!client_supported)
+    {
+        io_context ioc;
+        std::error_code client_ec;
+        run_tls_test_fail(
+            ioc, make_stapling_client_context(tls_version::tls_1_3),
+            make_stapling_server_context({}), make_stream, make_stream,
+            &client_ec);
+        BOOST_TEST(client_ec == std::errc::function_not_supported);
+    }
+
+    if (!server_supported)
+    {
+        io_context ioc;
+        std::error_code server_ec;
+        run_tls_test_fail(
+            ioc, make_stapling_client_context(tls_version::tls_1_3, false),
+            make_stapling_server_context(good), make_stream, make_stream,
+            nullptr, &server_ec);
+        BOOST_TEST(server_ec == std::errc::function_not_supported);
+    }
+
+    {
+        io_context ioc;
+        auto client_ctx =
+            make_stapling_client_context(tls_version::tls_1_3, false);
+        require_ok(client_ctx.set_ocsp_staple(good));
+        auto server_ctx = make_stapling_server_context({});
+        server_ctx.set_require_ocsp_staple(true);
+        run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
+    }
+}
+
 /** Test loading server credentials from a PKCS#12 bundle.
 
     1. A server context whose cert and key come from a PKCS#12 blob
