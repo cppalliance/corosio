@@ -27,8 +27,10 @@ include::example$snippets/4r_wait.cpp[tag=assume]
 
 == Overview
 
-Three directions are exposed via the cpp:wait_type[] enum. Keep at most
-one `wait()` of each direction outstanding per socket or acceptor.
+Three directions are exposed via the cpp:wait_type[] enum. A socket or
+acceptor holds one `wait()` of each direction at a time. Another wait of
+a direction already pending completes immediately with
+`std::errc::operation_in_progress` and leaves the first undisturbed.
 
 The awaitable yields an `error_code` with no `bytes_transferred`. On
 success the socket is ready. The wait consumes no data from it, and

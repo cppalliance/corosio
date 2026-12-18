@@ -110,9 +110,11 @@ include::example$snippets/4s_native_descriptors.cpp[tag=adopt_eventfd,indent=0]
 
 [NOTE]
 ====
-Distinct cpp:posix_stream_descriptor[] objects are safe to use from different
-threads. A shared object must not run two operations of the same kind
-at once. One read and one write may overlap.
+Distinct cpp:posix_stream_descriptor[] objects are safe to use from
+different threads. One read, one write and one wait of each direction
+may be in flight on a shared object at once. Another of the same kind
+completes immediately with `std::errc::operation_in_progress` and leaves
+the first undisturbed.
 ====
 
 An `inotify` watch. The descriptor is a stream of variable-length

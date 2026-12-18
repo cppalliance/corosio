@@ -91,6 +91,11 @@ class native_posix_stream_descriptor : public posix_stream_descriptor
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -117,6 +122,11 @@ class native_posix_stream_descriptor : public posix_stream_descriptor
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -138,6 +148,11 @@ class native_posix_stream_descriptor : public posix_stream_descriptor
             : self_(self)
             , w_(w)
         {
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::wait_kind(w_));
         }
 
         std::coroutine_handle<> dispatch(

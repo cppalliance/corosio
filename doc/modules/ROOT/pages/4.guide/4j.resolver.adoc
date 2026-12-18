@@ -219,9 +219,10 @@ NOTE: After a move, the destination uses the source's execution context.
 
 === Single-Inflight Constraint
 
-Each resolver can only have ONE resolve operation in progress at a time.
-Starting a second resolve() while the first is still pending results in
-undefined behavior.
+Each resolver can have one forward resolve and one reverse resolve in progress
+at a time. Another of the same kind, started while the first is still
+pending, completes immediately with `std::errc::operation_in_progress` and leaves the first
+undisturbed. Resolve sequentially, or use one resolver per concurrent lookup.
 
 [source,cpp]
 ----

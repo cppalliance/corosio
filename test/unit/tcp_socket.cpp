@@ -2907,10 +2907,14 @@ struct op_base_layout_test
 
     void run()
     {
-        static_assert(sizeof(void_probe) == sizeof(std::error_code));
+        static_assert(
+            sizeof(void_probe) ==
+            sizeof(std::error_code) + sizeof(detail::op_busy));
         static_assert(
             sizeof(bytes_probe) ==
-            sizeof(std::error_code) + sizeof(std::size_t));
+            sizeof(std::error_code) + sizeof(std::size_t) +
+                sizeof(detail::op_busy));
+        static_assert(sizeof(detail::op_busy) == sizeof(void*));
     }
 };
 

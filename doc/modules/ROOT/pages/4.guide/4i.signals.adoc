@@ -278,7 +278,9 @@ NOTE: After a move, the destination uses the source's execution context.
 |===
 
 Don't call `wait()`, `add()`, `remove()`, `clear()`, or `cancel()`
-concurrently on the same cpp:signal_set[].
+concurrently on the same cpp:signal_set[] from different threads. One `wait()`
+may be pending at a time; another completes immediately with `std::errc::operation_in_progress` and
+leaves the first undisturbed.
 
 == Example: Server with Graceful Shutdown
 

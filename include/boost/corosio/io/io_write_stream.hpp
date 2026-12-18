@@ -66,6 +66,11 @@ protected:
         io_write_stream& ios_;
         ConstBufferSequence buffers_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return ios_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,

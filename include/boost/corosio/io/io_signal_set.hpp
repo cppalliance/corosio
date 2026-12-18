@@ -49,6 +49,11 @@ class BOOST_COROSIO_DECL io_signal_set : public io_object
 
         io_signal_set& s_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return s_.busy_flag(detail::op_wait_read);
+        }
+
         explicit wait_awaitable(io_signal_set& s) noexcept : s_(s) {}
 
         std::coroutine_handle<> dispatch(

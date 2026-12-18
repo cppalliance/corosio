@@ -67,6 +67,11 @@ protected:
         io_read_stream& ios_;
         MutableBufferSequence buffers_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return ios_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,

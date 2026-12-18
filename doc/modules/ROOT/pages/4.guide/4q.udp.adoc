@@ -248,9 +248,10 @@ xref:4.guide/4m.error-handling.adoc[Error Handling].
 
 == Concurrent Operations
 
-A cpp:udp_socket[] permits one outstanding send and one outstanding receive at
-a time. Two simultaneous cpp:udp_socket::recv_from[recv_from] calls on the same socket are not
-supported. This is enough for the common pattern of a single coroutine that
+A cpp:udp_socket[] permits one outstanding send (`send` or `send_to`) and one
+outstanding receive (`recv` or `recv_from`) at a time. A second
+cpp:udp_socket::recv_from[recv_from] started while one is pending completes immediately with `std::errc::operation_in_progress`
+and leaves the first undisturbed. This is enough for the common pattern of a single coroutine that
 alternates send and receive. It also suits a pair of coroutines where one
 drives outbound traffic and the other drains the receive queue.
 

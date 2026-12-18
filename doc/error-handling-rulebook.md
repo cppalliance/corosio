@@ -13,8 +13,10 @@ by classifying its failures:
   foreign descriptors unfit for adoption — report through the
   **return value**.
 - **Misuse the object can observe** — calling on a closed object,
-  or another condition a different party can cause — reports
-  through the **return value** like any runtime condition.
+  starting an operation of a kind already in flight (another
+  coroutine may hold it; `operation_in_progress`), or another
+  condition a different party can cause — reports through the
+  **return value** like any runtime condition.
 - **Contract violations** — breaking a documented precondition on
   the caller's own argument values or call sequence (`to_v4`
   on the wrong family, a `to_buffer` too small, an out-of-range

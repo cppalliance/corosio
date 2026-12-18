@@ -82,6 +82,11 @@ class native_tcp_acceptor : public tcp_acceptor
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::wait_kind(w_));
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -108,9 +113,15 @@ class native_tcp_acceptor : public tcp_acceptor
 
         [[nodiscard]] capy::results<> await_resume() const noexcept
         {
+            this->busy_.release();
             if (!this->ec_)
                 give_peer(peer_, peer_h_);
             return {this->ec_};
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::op_read);
         }
 
         std::coroutine_handle<> dispatch(
@@ -137,7 +148,13 @@ class native_tcp_acceptor : public tcp_acceptor
 
         [[nodiscard]] capy::results<tcp_socket> await_resume() noexcept
         {
+            this->busy_.release();
             return take_peer(this->ec_, peer_h_);
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::op_read);
         }
 
         std::coroutine_handle<> dispatch(

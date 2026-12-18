@@ -91,6 +91,11 @@ class native_stream_file : public stream_file
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -114,6 +119,11 @@ class native_stream_file : public stream_file
             : self_(self)
             , buffers_(std::move(buffers))
         {
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_write);
         }
 
         std::coroutine_handle<> dispatch(

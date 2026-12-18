@@ -188,8 +188,12 @@ struct endpoint_name
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. A resolver must not have concurrent resolve
-    operations.
+    Shared objects: Unsafe. One forward resolve, through either
+    overload, and one reverse resolve may be in flight at once.
+    Another of the same kind, started before the first's caller
+    resumed, completes immediately with
+    `std::errc::operation_in_progress` and leaves the first
+    undisturbed.
 
     @par Semantics
     Wraps platform DNS resolution (`getaddrinfo`/`getnameinfo`).
@@ -243,6 +247,11 @@ class BOOST_COROSIO_DECL resolver : public io_object
         std::string service_;
         resolve_flags flags_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return r_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -257,6 +266,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         // memory reaches the awaiter.
         [[nodiscard]] capy::results<std::vector<endpoint>> await_resume() const
         {
+            detail::op_busy_guard const release{this->busy_};
             if (!this->ec_)
                 this->value_ = r_.get().take_results();
             return {this->ec_, std::move(this->value_)};
@@ -283,6 +293,11 @@ class BOOST_COROSIO_DECL resolver : public io_object
         std::string host_;
         resolve_flags flags_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return r_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -300,6 +315,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         [[nodiscard]] capy::results<std::vector<ip_address>>
         await_resume() const
         {
+            detail::op_busy_guard const release{this->busy_};
             if (!ec_)
                 value_ = r_.get().take_results();
             std::vector<ip_address> addrs;
@@ -346,6 +362,11 @@ class BOOST_COROSIO_DECL resolver : public io_object
         endpoint ep_;
         reverse_flags flags_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return r_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -360,6 +381,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         // memory reaches the awaiter.
         [[nodiscard]] capy::results<endpoint_name> await_resume() const
         {
+            detail::op_busy_guard const release{this->busy_};
             if (!this->ec_)
                 this->value_ = r_.get().take_name();
             return {this->ec_, std::move(this->value_)};

@@ -72,6 +72,11 @@ class native_win_stream_handle : public win_stream_handle
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -96,6 +101,11 @@ class native_win_stream_handle : public win_stream_handle
             : self_(self)
             , buffers_(std::move(buffers))
         {
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_write);
         }
 
         std::coroutine_handle<> dispatch(
