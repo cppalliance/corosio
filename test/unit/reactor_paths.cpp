@@ -2217,6 +2217,46 @@ struct reactor_paths_test
     }
 #endif
 
+#if defined(__linux__)
+    // A write parked on a full AF_UNIX socket ends when the peer shuts
+    // down both directions without closing: select sees that hangup in
+    // the read set only, never in the write set. Linux shuts this side's
+    // send direction too; FreeBSD leaves the write blocked on the full
+    // buffer, so there is nothing to wake.
+    void testParkedWriteSeesPeerHangup()
+    {
+        io_context ioc(Backend);
+        local_stream_socket s1(ioc), s2(ioc);
+        if (auto ec = connect_pair(s1, s2))
+            throw std::system_error(ec, "connect_pair");
+        if (test::fill_send_buffer(s1.native_handle()) == 0)
+            return; // the platform refuses to backpressure
+
+        bool done = false;
+        std::error_code wec;
+        auto writer = [&]() -> capy::task<> {
+            char const c = 'x';
+            auto [ec, n] = co_await s1.write_some(capy::const_buffer(&c, 1));
+            std::ignore  = n;
+            wec          = ec;
+            done         = true;
+        };
+        capy::run_async(ioc.get_executor())(writer());
+        test::park(ioc);
+        BOOST_TEST(!done);
+
+        BOOST_TEST(!s2.shutdown(shutdown_both));
+        test::pump_until(ioc, done);
+        if (!done)
+        {
+            s1.cancel();
+            test::pump_until(ioc, done);
+        }
+        BOOST_TEST(
+            wec == std::errc::broken_pipe ||
+            wec == std::errc::connection_reset);
+    }
+#endif
 #endif
 
     void testUnopenedSocketOpsBeforeRun()
@@ -2314,6 +2354,7 @@ struct reactor_paths_test
         testLocalStreamWriteEAGAIN();
 #if defined(__linux__)
         testErrorWaitSeesLaterUrgent();
+        testParkedWriteSeesPeerHangup();
 #endif
         testShutdownWithParkedOps();
         testNativeLocalAcceptorWaitClosedAndMovedFrom();
