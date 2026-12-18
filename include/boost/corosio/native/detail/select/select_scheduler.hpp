@@ -420,7 +420,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         reactor_descriptor_state* desc;
         std::uint32_t want;
         bool watch_hangup;
-        // Only a write wait is parked to see the hangup, no error wait.
+        // Only a write is parked to see the hangup, no wait for errors.
         bool write_side;
     };
     fd_entry snapshot[select_traits::max_descriptor];
@@ -453,7 +453,8 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
             snapshot[snapshot_count].want = want;
             snapshot[snapshot_count].watch_hangup =
                 !(io & reactor_event_read) &&
-                (desc->wait_error_op || desc->wait_write_op);
+                (desc->wait_error_op || desc->wait_write_op ||
+                 desc->write_op);
             snapshot[snapshot_count].write_side = !desc->wait_error_op;
             ++snapshot_count;
         }
@@ -474,12 +475,12 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
 
     // A hangup or a reset reaches select only through the read set: the
     // exceptional set carries urgent data alone, and a full AF_UNIX
-    // socket never turns writable. A parked error or write wait with no
-    // read interest watches the read set too, unless unread data would
-    // keep it level-ready and spin the loop; such a wait then sees the
-    // hangup once the data is read. A write wait asks about the hangup
-    // on its own side: macOS reports the peer's FIN as a hangup to a
-    // reader, though the socket can still send.
+    // socket never turns writable. A parked error wait, write wait or
+    // write with no read interest watches the read set too, unless
+    // unread data would keep it level-ready and spin the loop; it then
+    // sees the hangup once the data is read. A write asks about the
+    // hangup on its own side: macOS reports the peer's FIN as a hangup
+    // to a reader, though the socket can still send.
     pollfd hangup_probe[2 * select_traits::max_descriptor];
     int hangup_count = 0;
     for (int i = 0; i < snapshot_count; ++i)
@@ -577,7 +578,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
 
             std::uint32_t flags = 0;
             // The read set fired for a hangup watch: let the parked write
-            // wait re-probe as well.
+            // or write wait try again as well.
             if (FD_ISSET(fd, &read_fds))
                 flags |= snapshot[i].watch_hangup
                     ? (reactor_event_read | reactor_event_write)
