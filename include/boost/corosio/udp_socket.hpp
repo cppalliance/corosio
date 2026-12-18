@@ -63,9 +63,12 @@ namespace boost::corosio {
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. A socket must not have concurrent
-    operations of the same type (e.g., two simultaneous `recv_from`).
-    One `send_to` and one `recv_from` may be in flight simultaneously.
+    Shared objects: Unsafe. One receive (`recv` or `recv_from`), one
+    send (`send` or `send_to`), one connect and one wait of each
+    direction may be in flight at once. Another of the same kind,
+    started before the first's caller resumed, completes immediately
+    with `std::errc::operation_in_progress` and leaves the first
+    undisturbed.
 
     @par Example
     @par !example udp_socket
@@ -320,6 +323,11 @@ public:
         endpoint dest_;
         int flags_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return s_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -359,6 +367,11 @@ public:
         endpoint& source_;
         int flags_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return s_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -387,6 +400,11 @@ public:
         udp_socket& s_;
         endpoint endpoint_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return s_.busy_flag(detail::op_connect);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -409,6 +427,11 @@ public:
 
         udp_socket& s_;
         wait_type w_;
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return s_.busy_flag(detail::wait_kind(w_));
+        }
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
@@ -439,6 +462,11 @@ public:
         detail::buffer_param buf_;
         int flags_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return s_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -468,6 +496,11 @@ public:
         udp_socket& s_;
         detail::buffer_param buf_;
         int flags_;
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return s_.busy_flag(detail::op_read);
+        }
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
@@ -792,7 +825,9 @@ public:
 
         @par Thread Safety
         A read wait, a write wait and an error wait may be pending at
-        once, one of each direction.
+        once, one of each direction. Another wait of a direction
+        already pending completes immediately with
+        `std::errc::operation_in_progress`.
 
         @param w The wait direction (read, write, or error).
 

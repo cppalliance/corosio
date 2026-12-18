@@ -51,7 +51,11 @@ namespace boost::corosio {
     @par Thread Safety
     Distinct objects: Safe.@n
     Shared objects: Unsafe. Only one asynchronous operation
-    may be in flight at a time.
+    may be in flight at a time. A second read during a read, or a
+    second write during a write, completes immediately with
+    `std::errc::operation_in_progress` and leaves the first
+    undisturbed. A read overlapping a write is
+    not detected; both would start from the same position.
 
     @par Example
     @par !example stream_file

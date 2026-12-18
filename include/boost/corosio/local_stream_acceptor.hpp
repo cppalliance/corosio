@@ -79,8 +79,11 @@ enum class bind_option
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. An acceptor must not have concurrent
-    accept operations.
+    Shared objects: Unsafe. One accept, through any overload, and one
+    wait of each direction may be in flight at once. Another of the same
+    kind, started before the first's caller resumed, completes
+    immediately with `std::errc::operation_in_progress` and leaves the
+    first undisturbed.
 
     @par Example
     @par !example bind_listen_accept
@@ -103,6 +106,11 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         local_stream_acceptor& acc_;
         wait_type w_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::wait_kind(w_));
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -120,6 +128,11 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
 
         local_stream_acceptor& acc_;
         mutable handle peer_h_;
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::op_read);
+        }
 
         explicit move_accept_awaitable(local_stream_acceptor& acc) noexcept
             : acc_(acc)
@@ -139,6 +152,7 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         [[nodiscard]] capy::results<local_stream_socket>
         await_resume() const noexcept
         {
+            this->busy_.release();
             return take_peer(this->ec_, peer_h_);
         }
     };
@@ -152,6 +166,11 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         local_stream_acceptor& acc_;
         local_stream_socket& peer_;
         mutable handle peer_h_;
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::op_read);
+        }
 
         accept_awaitable(
             local_stream_acceptor& acc, local_stream_socket& peer) noexcept
@@ -172,6 +191,7 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
     public:
         [[nodiscard]] capy::results<> await_resume() const noexcept
         {
+            this->busy_.release();
             if (!this->ec_ && peer_h_)
                 peer_.h_ = std::move(peer_h_);
             return {this->ec_};
@@ -345,7 +365,8 @@ public:
 
         Completes when a new connection is available. On success
         @p peer is reset to the accepted connection. Only one
-        accept may be in flight at a time.
+        accept may be in flight at a time; another completes
+        immediately with `std::errc::operation_in_progress`.
 
         @throws std::bad_alloc If the accepted socket cannot be
             allocated; nothing is accepted.
@@ -381,7 +402,9 @@ public:
         consumed.
 
         @par Thread Safety
-        A read wait and an error wait may be pending at once.
+        A read wait and an error wait may be pending at once. Another
+        wait of a direction already pending completes immediately with
+        `std::errc::operation_in_progress`.
 
         @note `wait_type::write` is not usable on an acceptor:
         writability carries no meaning for a listening socket, so
@@ -407,7 +430,8 @@ public:
     /** Initiate an asynchronous accept, returning the socket.
 
         Completes when a new connection is available. Only one
-        accept may be in flight at a time.
+        accept may be in flight at a time; another completes
+        immediately with `std::errc::operation_in_progress`.
 
         @par Cancellation
         Supports cancellation via stop_token or cancel().

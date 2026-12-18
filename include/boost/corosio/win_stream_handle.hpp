@@ -81,7 +81,10 @@ namespace boost::corosio {
     @par Thread Safety
     Distinct objects: Safe.@n
     Shared objects: Unsafe. One read and one write may be in flight
-    simultaneously; two reads (or two writes) may not.
+    at once. Another of the same kind, started before the first's
+    caller resumed, completes immediately with
+    `std::errc::operation_in_progress` and leaves the first
+    undisturbed.
 
     @par Example
     @par !example win_stream_handle

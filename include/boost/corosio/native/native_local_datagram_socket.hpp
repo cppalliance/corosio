@@ -100,6 +100,11 @@ class native_local_datagram_socket : public local_datagram_socket
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -133,6 +138,11 @@ class native_local_datagram_socket : public local_datagram_socket
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -154,6 +164,11 @@ class native_local_datagram_socket : public local_datagram_socket
             : self_(self)
             , w_(w)
         {
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::wait_kind(w_));
         }
 
         std::coroutine_handle<> dispatch(
@@ -178,6 +193,11 @@ class native_local_datagram_socket : public local_datagram_socket
             : self_(self)
             , endpoint_(ep)
         {
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_connect);
         }
 
         std::coroutine_handle<> dispatch(
@@ -208,6 +228,11 @@ class native_local_datagram_socket : public local_datagram_socket
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -235,6 +260,11 @@ class native_local_datagram_socket : public local_datagram_socket
             , buffers_(std::move(buffers))
             , flags_(flags)
         {
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_read);
         }
 
         std::coroutine_handle<> dispatch(

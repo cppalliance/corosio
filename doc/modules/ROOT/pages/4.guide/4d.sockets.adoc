@@ -314,8 +314,11 @@ See xref:4.guide/4n.buffers.adoc[Buffer Sequences] for details.
 | NOT safe for concurrent operations of the same type
 |===
 
-You can have one read and one write in flight simultaneously on the same
-socket. But don't start two reads or two writes concurrently.
+You can have one read, one write, one connect and one wait of each
+direction in flight on the same socket. Another operation of the same
+kind, started before the first one's caller resumed, completes
+immediately with `std::errc::operation_in_progress` and leaves the first
+undisturbed, on every backend.
 
 == Example: Echo Client
 

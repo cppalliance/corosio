@@ -60,8 +60,10 @@ namespace boost::corosio {
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. A `signal_set` must not have concurrent
-    wait operations.
+    Shared objects: Unsafe. One wait may be in flight at a time.
+    Another, started before the first's caller resumed, completes
+    immediately with `std::errc::operation_in_progress` and leaves the first
+    undisturbed.
 
     @par Semantics
     Wraps platform signal handling (`sigaction` on POSIX, C runtime

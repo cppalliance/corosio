@@ -79,6 +79,11 @@ class native_resolver : public resolver
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -93,6 +98,7 @@ class native_resolver : public resolver
         // memory reaches the awaiter.
         [[nodiscard]] capy::results<std::vector<endpoint>> await_resume() const
         {
+            detail::op_busy_guard const release{this->busy_};
             if (!this->ec_)
                 this->value_ = self_.get_impl().take_results();
             return {this->ec_, std::move(this->value_)};
@@ -118,6 +124,11 @@ class native_resolver : public resolver
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -130,6 +141,7 @@ class native_resolver : public resolver
         [[nodiscard]] capy::results<std::vector<ip_address>>
         await_resume() const
         {
+            detail::op_busy_guard const release{this->busy_};
             if (!this->ec_)
                 this->value_ = self_.get_impl().take_results();
             std::vector<ip_address> addrs;
@@ -170,6 +182,11 @@ class native_resolver : public resolver
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -181,6 +198,7 @@ class native_resolver : public resolver
 
         [[nodiscard]] capy::results<endpoint_name> await_resume() const
         {
+            detail::op_busy_guard const release{this->busy_};
             if (!this->ec_)
                 this->value_ = self_.get_impl().take_name();
             return {this->ec_, std::move(this->value_)};

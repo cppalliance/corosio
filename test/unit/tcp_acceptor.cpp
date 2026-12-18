@@ -2467,8 +2467,8 @@ struct tcp_acceptor_test
 #endif
 
     // An accept awaited from a non-io_context executor takes the deferring
-    // branch. The queued continuation must survive the next accept reusing
-    // the op.
+    // branch. Its queued continuation must survive, and a second accept
+    // started before it resumes must be refused.
     void testDeferredExecutorCompletion()
     {
         io_context ioc(Backend);
@@ -2484,7 +2484,6 @@ struct tcp_acceptor_test
         std::latch started(1);
         std::latch hold(1);
         std::atomic<bool> c1_done{false};
-        std::atomic<bool> c2_done{false};
         tcp_socket s1(ioc);
         tcp_socket s2(ioc);
 
@@ -2517,13 +2516,20 @@ struct tcp_acceptor_test
         ioc.run();
         ioc.restart();
 
-        // Reuses the op while the pool still holds the first continuation.
-        tcp_socket client2(ioc);
-        capy::run_async(ioc.get_executor())(accepter(acc, s2, c2_done));
-        capy::run_async(ioc.get_executor())(connector(client2, ep));
+        // The first accept is in flight until its caller resumes, so a
+        // second one is refused instead of reusing the op the pool's
+        // queued continuation came from.
+        std::error_code second_ec;
+        capy::run_async(ioc.get_executor())(
+            [](tcp_acceptor& a, tcp_socket& s,
+               std::error_code& out) -> capy::task<> {
+                auto [ec] = co_await a.accept(s);
+                out       = ec;
+            }(acc, s2, second_ec));
         ioc.run();
         ioc.restart();
-        BOOST_TEST(c2_done.load());
+        BOOST_TEST(second_ec == std::errc::operation_in_progress);
+        BOOST_TEST(!s2.is_open());
 
         hold.count_down();
         std::latch drained(1);

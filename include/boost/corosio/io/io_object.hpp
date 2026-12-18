@@ -14,6 +14,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/detail/except.hpp>
+#include <boost/corosio/detail/op_kind.hpp>
 #include <boost/capy/ex/execution_context.hpp>
 
 #include <atomic>
@@ -86,6 +87,21 @@ public:
 
         /// In-flight + service references; starts at the service's 1.
         std::atomic<std::size_t> refs_{1};
+
+        /** Per-kind marks of an awaited operation in flight.
+
+            Indexed by @ref detail::op_kind. Set while an operation of
+            that kind is in flight, so a second one is refused before
+            it reaches the backend's single operation record.
+        */
+        detail::op_slot busy_[detail::op_kind_count] = {};
+
+        /// Clear every in-flight mark.
+        void clear_busy() noexcept
+        {
+            for (auto& b : busy_)
+                b.store(false, std::memory_order_relaxed);
+        }
     };
 
     /** Constructs, closes, and destroys platform implementations on
@@ -165,6 +181,8 @@ public:
             , svc_(&svc)
             , impl_(p)
         {
+            if (impl_)
+                impl_->clear_busy();
         }
 
         /// Construct a handle bound to a context and service.
@@ -173,6 +191,9 @@ public:
             , svc_(&svc)
             , impl_(svc_->construct())
         {
+            // A recycled implementation keeps the flag of a frame
+            // destroyed mid-await.
+            impl_->clear_busy();
         }
 
         /// Move construct from another handle.
@@ -243,6 +264,8 @@ public:
                 svc_->destroy(impl_);
             }
             impl_ = p;
+            if (impl_)
+                impl_->clear_busy();
         }
 
         /// Return the execution context.
@@ -283,6 +306,18 @@ protected:
             detail::throw_logic_error(
                 "io_object::create_handle: service not installed");
         return handle(ctx, *svc);
+    }
+
+    /** Return the in-flight mark for one kind of operation.
+
+        @param k The kind of operation.
+
+        @return The slot, or `nullptr` when no implementation is owned.
+    */
+    detail::op_slot* busy_flag(detail::op_kind k) const noexcept
+    {
+        auto* p = h_.get();
+        return p ? &p->busy_[k] : nullptr;
     }
 
     /// Construct an I/O object from a handle.

@@ -69,6 +69,11 @@ class native_signal_set : public signal_set
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_wait_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,

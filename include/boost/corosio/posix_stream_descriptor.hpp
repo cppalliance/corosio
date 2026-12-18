@@ -128,9 +128,11 @@ namespace boost::corosio {
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. A descriptor must not have concurrent
-    operations of the same type (e.g. two simultaneous reads). One
-    read and one write may be in flight simultaneously.
+    Shared objects: Unsafe. One read, one write and one wait of each
+    direction may be in flight at once. Another of the same kind,
+    started before the first's caller resumed, completes immediately
+    with `std::errc::operation_in_progress` and leaves the first
+    undisturbed.
 
     @see @ref io_stream, @ref stream_file, @ref wait_type
 */
@@ -202,6 +204,11 @@ public:
 
         posix_stream_descriptor& d_;
         wait_type w_;
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return d_.busy_flag(detail::wait_kind(w_));
+        }
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
@@ -349,7 +356,9 @@ public:
 
         @par Thread Safety
         A read wait, a write wait and an error wait may be pending at
-        once, one of each direction.
+        once, one of each direction. Another wait of a direction
+        already pending completes immediately with
+        `std::errc::operation_in_progress`.
 
         @param w The direction to wait on.
 

@@ -252,7 +252,11 @@ NOTE: After a move, the destination uses the source's execution context.
 | NOT safe for concurrent operations
 |===
 
-Don't start multiple `accept()` operations concurrently on the same tcp_acceptor.
+One `accept()`, through either overload, and one `wait()` of each
+direction may be in flight on the same tcp_acceptor. Another of the same
+kind, started before the first one's caller resumed, completes
+immediately with `std::errc::operation_in_progress` and leaves the first
+undisturbed.
 
 == Example: Accept Loop
 

@@ -91,6 +91,11 @@ class native_tcp_socket : public tcp_socket
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_read);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -116,6 +121,11 @@ class native_tcp_socket : public tcp_socket
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_write);
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -138,6 +148,11 @@ class native_tcp_socket : public tcp_socket
         {
         }
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::wait_kind(w_));
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -158,6 +173,11 @@ class native_tcp_socket : public tcp_socket
             : self_(self)
             , endpoint_(ep)
         {
+        }
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return self_.busy_flag(detail::op_connect);
         }
 
         std::coroutine_handle<> dispatch(

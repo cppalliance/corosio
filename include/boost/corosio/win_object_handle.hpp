@@ -65,7 +65,10 @@ namespace boost::corosio {
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. One wait may be pending at a time.
+    Shared objects: Unsafe. One wait may be in flight at a time.
+    Another, started before the first's caller resumed, completes
+    immediately with `std::errc::operation_in_progress` and leaves the first
+    undisturbed.
 
     @see @ref win_stream_handle, @ref timeout
 */
@@ -127,6 +130,11 @@ public:
         friend detail::void_op_base<wait_awaitable>;
 
         win_object_handle& o_;
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return o_.busy_flag(detail::op_wait_read);
+        }
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,

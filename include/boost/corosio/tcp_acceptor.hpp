@@ -52,8 +52,11 @@ namespace boost::corosio {
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. An acceptor must not have concurrent accept
-    operations.
+    Shared objects: Unsafe. One accept, through either overload, and one
+    wait of each direction may be in flight at once. Another of the same
+    kind, started before the first's caller resumed, completes
+    immediately with `std::errc::operation_in_progress` and leaves the
+    first undisturbed.
 
     @par Semantics
     Wraps the platform TCP listener. Operations dispatch to
@@ -83,6 +86,11 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
         tcp_acceptor& acc_;
         wait_type w_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::wait_kind(w_));
+        }
+
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -102,6 +110,11 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
         tcp_socket& peer_;
         mutable handle peer_h_;
 
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::op_read);
+        }
+
         accept_awaitable(tcp_acceptor& acc, tcp_socket& peer) noexcept
             : acc_(acc)
             , peer_(peer)
@@ -120,6 +133,7 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
     public:
         [[nodiscard]] capy::results<> await_resume() const noexcept
         {
+            this->busy_.release();
             if (!this->ec_ && peer_h_)
                 peer_.h_ = std::move(peer_h_);
             return {this->ec_};
@@ -134,6 +148,11 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
 
         tcp_acceptor& acc_;
         mutable handle peer_h_;
+
+        detail::op_slot* busy_flag() const noexcept
+        {
+            return acc_.busy_flag(detail::op_read);
+        }
 
         explicit accept_value_awaitable(tcp_acceptor& acc) noexcept : acc_(acc)
         {
@@ -151,6 +170,7 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
     public:
         [[nodiscard]] capy::results<tcp_socket> await_resume() noexcept
         {
+            this->busy_.release();
             return take_peer(this->ec_, peer_h_);
         }
     };
@@ -452,7 +472,9 @@ public:
         it immediately. No connection is consumed.
 
         @par Thread Safety
-        A read wait and an error wait may be pending at once.
+        A read wait and an error wait may be pending at once. Another
+        wait of a direction already pending completes immediately with
+        `std::errc::operation_in_progress`.
 
         @note `wait_type::write` is not usable on an acceptor:
         writability carries no meaning for a listening socket, so
