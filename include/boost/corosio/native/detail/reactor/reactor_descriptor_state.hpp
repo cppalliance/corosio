@@ -348,24 +348,6 @@ reactor_descriptor_state::invoke_deferred_io()
                 }
             }
         }
-        if (err)
-        {
-            if (read_op)
-            {
-                read_op->complete(err, 0);
-                local_ops.push(std::exchange(read_op, nullptr));
-            }
-            if (write_op)
-            {
-                write_op->complete(err, 0);
-                local_ops.push(std::exchange(write_op, nullptr));
-            }
-            if (connect_op)
-            {
-                connect_op->complete(err, 0);
-                local_ops.push(std::exchange(connect_op, nullptr));
-            }
-        }
     }
 
     // Execute first handler inline — the scheduler's work_cleanup
