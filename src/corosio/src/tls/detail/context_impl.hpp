@@ -100,6 +100,11 @@ struct tls_context_data
     std::vector<std::string> crls;
     tls_revocation_policy revocation = tls_revocation_policy::disabled;
 
+    // OCSP stapling
+
+    std::string ocsp_staple; // DER response a server staples; empty for none
+    bool require_ocsp_staple = false;
+
     // Password
 
     std::function<std::string(std::size_t, tls_password_purpose)>

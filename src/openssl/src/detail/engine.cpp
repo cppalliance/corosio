@@ -20,6 +20,9 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/bio.h>
+#ifndef OPENSSL_NO_OCSP
+#include <openssl/ocsp.h>
+#endif
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/pkcs12.h>
@@ -329,6 +332,167 @@ sni_callback(SSL* ssl, int* /* alert */, void* /* arg */)
     return SSL_TLSEXT_ERR_OK;
 }
 
+#ifndef OPENSSL_NO_OCSP
+// Whether `cand` issued `leaf`: names and key identifiers match, and
+// its key signed the leaf.
+static bool
+issued(X509* cand, X509* leaf)
+{
+    return cand != leaf && X509_check_issued(cand, leaf) == X509_V_OK &&
+        X509_verify(leaf, X509_get0_pubkey(cand)) == 1;
+}
+
+// Find the certificate that issued `leaf`: among those the peer sent,
+// then among the trust anchors. Returns a new reference, or nullptr.
+static X509*
+find_issuer(X509* leaf, STACK_OF(X509)* peer_chain, X509_STORE* store)
+{
+    for (int i = 0; i < sk_X509_num(peer_chain); ++i)
+    {
+        X509* cand = sk_X509_value(peer_chain, i);
+        if (issued(cand, leaf) && X509_up_ref(cand))
+            return cand;
+    }
+    // Every anchor with the issuer's name: a rolled-over CA may have
+    // several.
+    X509* issuer            = nullptr;
+    X509_STORE_CTX* sctx    = X509_STORE_CTX_new();
+    STACK_OF(X509)* anchors = sctx &&
+            X509_STORE_CTX_init(sctx, store, leaf, nullptr) == 1
+        ? X509_STORE_CTX_get1_certs(sctx, X509_get_issuer_name(leaf))
+        : nullptr;
+    for (int i = 0; !issuer && i < sk_X509_num(anchors); ++i)
+    {
+        X509* cand = sk_X509_value(anchors, i);
+        if (issued(cand, leaf) && X509_up_ref(cand))
+            issuer = cand;
+    }
+    sk_X509_pop_free(anchors, X509_free);
+    X509_STORE_CTX_free(sctx);
+    return issuer;
+}
+
+// Whether `bs` reports `leaf` good and is within its validity period,
+// which must end.
+// The response may hold several statuses, each identified by a hash of
+// its own choosing. Every one for the leaf must be good.
+static bool
+leaf_is_good(OCSP_BASICRESP* bs, X509* leaf, X509* issuer)
+{
+    bool found = false;
+    for (int i = 0; i < OCSP_resp_count(bs); ++i)
+    {
+        OCSP_SINGLERESP* single = OCSP_resp_get0(bs, i);
+        ASN1_OBJECT* md_oid     = nullptr;
+        OCSP_id_get0_info(
+            nullptr, &md_oid, nullptr, nullptr,
+            const_cast<OCSP_CERTID*>(OCSP_SINGLERESP_get0_id(single)));
+        EVP_MD const* md = md_oid ? EVP_get_digestbyobj(md_oid) : nullptr;
+        OCSP_CERTID* id  = md ? OCSP_cert_to_id(md, leaf, issuer) : nullptr;
+        // An entry that cannot be matched might be the leaf's.
+        if (!id)
+            return false;
+        bool const mine =
+            OCSP_id_cmp(id, OCSP_SINGLERESP_get0_id(single)) == 0;
+        OCSP_CERTID_free(id);
+        if (!mine)
+            continue;
+        ASN1_GENERALIZEDTIME* this_up = nullptr;
+        ASN1_GENERALIZEDTIME* next_up = nullptr;
+        // No clock-skew allowance, as on WolfSSL. A response without a
+        // nextUpdate would never expire, so it is refused.
+        if (OCSP_single_get0_status(
+                single, nullptr, nullptr, &this_up, &next_up) !=
+                V_OCSP_CERTSTATUS_GOOD ||
+            !next_up || OCSP_check_validity(this_up, next_up, 0, -1) != 1)
+            return false;
+        found = true;
+    }
+    return found;
+}
+
+// Check the OCSP response the server stapled. It must be a successful
+// response that verifies against the trust anchors, signed by the
+// leaf's issuer or a responder the issuer certified for OCSP signing,
+// and that reports the leaf good within its validity period.
+static bool
+staple_is_valid(SSL* ssl)
+{
+    unsigned char const* der = nullptr;
+    long const der_len =
+        SSL_get_tlsext_status_ocsp_resp(ssl, static_cast<void*>(&der));
+    STACK_OF(X509)* chain    = SSL_get_peer_cert_chain(ssl);
+    if (der_len <= 0 || !der || sk_X509_num(chain) <= 0)
+        return false;
+    X509* leaf = sk_X509_value(chain, 0); // the client's chain starts there
+
+    OCSP_RESPONSE* resp = d2i_OCSP_RESPONSE(nullptr, &der, der_len);
+    OCSP_BASICRESP* bs  = resp &&
+            OCSP_response_status(resp) == OCSP_RESPONSE_STATUS_SUCCESSFUL
+         ? OCSP_response_get1_basic(resp)
+         : nullptr;
+    X509_STORE* store = SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl));
+    X509* issuer      = bs ? find_issuer(leaf, chain, store) : nullptr;
+
+    // OCSP_basic_verify looks for the signer among the response's
+    // certificates and these, never in the store, so add the issuer: it
+    // signs most responses, and a trust anchor is not sent by the peer.
+    // OCSP_NOEXPLICIT: only the issuer and the responders it certified
+    // may sign, even when a system trust store marks some root as
+    // trusted for OCSP signing.
+    STACK_OF(X509)* certs = issuer ? sk_X509_dup(chain) : nullptr;
+    bool const good       = certs && sk_X509_push(certs, issuer) > 0 &&
+        OCSP_basic_verify(bs, certs, store, OCSP_NOEXPLICIT) > 0 &&
+        leaf_is_good(bs, leaf, issuer);
+    sk_X509_free(certs);
+
+    X509_free(issuer);
+    OCSP_BASICRESP_free(bs);
+    OCSP_RESPONSE_free(resp);
+    return good;
+}
+
+// Installed via SSL_CTX_set_tlsext_status_cb on every context. One
+// SSL_CTX serves both roles: a server hands OpenSSL a copy of the
+// configured response, a client checks the response it received.
+static int
+ocsp_status_callback(SSL* ssl, void* /* arg */)
+{
+    auto* cd = static_cast<tls_context_data const*>(
+        SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sni_ctx_data_index()));
+    // A client returns 0 to reject: never accept a staple unchecked.
+    if (!cd) // LCOV_EXCL_LINE set at context build
+        return SSL_is_server(ssl) ? SSL_TLSEXT_ERR_NOACK : 0; // LCOV_EXCL_LINE
+
+    if (SSL_is_server(ssl))
+    {
+        if (cd->ocsp_staple.empty())
+            return SSL_TLSEXT_ERR_NOACK;
+        // OpenSSL takes ownership of the response and frees it with the
+        // session, so each handshake gets its own copy.
+        auto* copy = static_cast<unsigned char*>(
+            OPENSSL_memdup(cd->ocsp_staple.data(), cd->ocsp_staple.size()));
+        if (!copy ||
+            !SSL_set_tlsext_status_ocsp_resp(
+                ssl, copy, static_cast<long>(cd->ocsp_staple.size())))
+        {
+            OPENSSL_free(copy);
+            return SSL_TLSEXT_ERR_ALERT_FATAL;
+        }
+        return SSL_TLSEXT_ERR_OK;
+    }
+
+    // A client asks for a staple only when it requires one. A rejected
+    // staple fails the handshake with a bad_certificate_status_response
+    // alert. The check may queue errors even when it passes, which
+    // SSL_get_error would read as a failed handshake: drop them.
+    ERR_set_mark();
+    bool const valid = staple_is_valid(ssl);
+    ERR_pop_to_mark();
+    return valid ? 1 : 0;
+}
+#endif
+
 class openssl_native_context : public native_context_base
 {
 public:
@@ -359,11 +523,21 @@ public:
         if (!ctx_)
             return;
 
-        SSL_CTX_set_ex_data(
-            ctx_, sni_ctx_data_index(), const_cast<tls_context_data*>(&cd));
+        // The callbacks read the context data from here; without it they
+        // could not apply what was configured.
+        if (!SSL_CTX_set_ex_data(
+                ctx_, sni_ctx_data_index(),
+                const_cast<tls_context_data*>(&cd)))
+            setup_failed_ = true; // LCOV_EXCL_LINE allocation failure
 
         if (cd.servername_callback)
             SSL_CTX_set_tlsext_servername_callback(ctx_, sni_callback);
+
+#ifndef OPENSSL_NO_OCSP
+        // A server staples when it has a response; a client asks for a
+        // staple in prepare(), and only then does OpenSSL call this.
+        SSL_CTX_set_tlsext_status_cb(ctx_, ocsp_status_callback);
+#endif
 
         // ALPN server-side selection. The callback only fires when this
         // context is used as a server; the client offer (encoded once here)
@@ -701,8 +875,13 @@ public:
                 ERR_clear_error();
                 BIO_free(bio);
             }
-            X509_STORE_set_flags(
-                store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+            // On the context's verify parameters, not the store: a
+            // handshake applies both, while OCSP_basic_verify checks a
+            // staple's signer against the store alone, and the policy
+            // does not cover the staple.
+            X509_VERIFY_PARAM_set_flags(
+                SSL_CTX_get0_param(ctx_),
+                X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
             ERR_clear_error();
         }
 
@@ -886,6 +1065,26 @@ engine::prepare(
     // silently.
     if (role == tls_role::client && !apply_alpn_offer())
         return std::make_error_code(std::errc::invalid_argument);
+
+#ifndef OPENSSL_NO_OCSP
+    // Set the staple request on every client handshake, either way: a
+    // server handshake leaves the last peer's request in the session,
+    // where a reset() into the client role would otherwise reuse it.
+    // -1 is "no request", as SSL_get_tlsext_status_type reports it.
+    constexpr int no_status_request = -1;
+    if (role == tls_role::client &&
+        SSL_set_tlsext_status_type(
+            ssl_,
+            nc_->cd_->require_ocsp_staple ? TLSEXT_STATUSTYPE_ocsp
+                                          : no_status_request) != 1)
+        return std::make_error_code(std::errc::invalid_argument);
+#else
+    // An OpenSSL built without OCSP can neither staple nor check a
+    // staple; fail closed rather than skip what was configured.
+    if (role == tls_role::client ? nc_->cd_->require_ocsp_staple
+                                 : !nc_->cd_->ocsp_staple.empty())
+        return std::make_error_code(std::errc::function_not_supported);
+#endif
 
     return {};
 }

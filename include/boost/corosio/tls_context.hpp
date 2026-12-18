@@ -963,15 +963,97 @@ public:
             requires a CRL from the issuer of each certificate in the
             chain. On WolfSSL `soft_fail` accepts only a missing CRL: an
             expired one rejects, because WolfSSL does not look the
-            certificate up in it. OCSP-based revocation is not available
-            (see the TLS guide). On WolfSSL a non-disabled policy
-            requires a `HAVE_CRL` build, else the handshake fails with
+            certificate up in it. The policy does not apply to OCSP
+            stapling, which @ref set_require_ocsp_staple controls. On
+            WolfSSL a non-disabled policy requires a `HAVE_CRL` build,
+            else the handshake fails with
             `std::errc::function_not_supported`.
 
         @see @ref tls_revocation_policy
         @see @ref add_crl
     */
     void set_revocation_policy(tls_revocation_policy policy);
+
+    /** Set the OCSP response a server staples to its certificate.
+
+        OCSP stapling lets a server send a client its certificate's
+        revocation status during the handshake. The status is an OCSP
+        response, signed by the certificate's issuer or by a responder
+        the issuer authorized. The client checks the response without
+        contacting the responder.
+
+        The server staples the response only for a client that asks
+        for one. It sends the response unchanged and does not check
+        it. A response expires at its `nextUpdate` time, after which
+        a client that checks it rejects the handshake. Fetch a fresh
+        response before then, and serve it from a new context.
+
+        @param response The DER-encoded OCSP response for the entity
+            certificate. An empty response turns stapling off.
+
+        @return Success, or `std::errc::value_too_large` for input of
+            2 GiB or more.
+
+        @note On WolfSSL, stapling requires a build for which
+            `wolfssl_supports_ocsp( tls_role::server )` returns `true`.
+            On another build, a server handshake from a context with a
+            response fails with `std::errc::function_not_supported`.
+
+        @par Example
+        @par !example set_ocsp_staple
+
+        @see @ref set_require_ocsp_staple
+    */
+    [[nodiscard]] std::error_code set_ocsp_staple(std::string_view response);
+
+    /** Require the server to staple a valid OCSP response.
+
+        A client that requires a staple asks the server for one during
+        the handshake. The handshake then fails unless the server
+        staples a response that meets all of these conditions:
+
+        - The certificate's issuer signed it, or a responder that the
+          issuer certified for OCSP signing did.
+        - The signer chains to a trust anchor of this context.
+        - It gives the status of the server's own certificate as good.
+        - It has a `nextUpdate` time, and the current time lies between
+          its `thisUpdate` and `nextUpdate` times.
+
+        A revoked or unknown status therefore fails the handshake. So
+        do a missing response and a response that does not verify.
+        Only the server's own certificate is checked. Check the
+        intermediate certificates with CRLs, through
+        @ref set_revocation_policy. The policy applies to the
+        certificates as usual, but not to the staple's signer.
+
+        @param require `true` to require a valid staple. The default,
+            `false`, neither asks for nor checks a staple.
+
+        @note The response is checked against this context's trust
+            anchors, so set them before requiring a staple. Set
+            @ref tls_verify_mode::peer as well: the staple vouches for
+            a certificate, and only peer verification authenticates
+            the server that presents it.
+
+        @note On WolfSSL, requiring a staple needs a build for which
+            `wolfssl_supports_ocsp( tls_role::client )` returns `true`.
+            On another build, a client handshake from such a context
+            fails with `std::errc::function_not_supported`. It fails the
+            same way with a revocation policy other than `disabled`.
+            WolfSSL skips the CRL check of a certificate whose status
+            it asked to be stapled.
+
+        @note WolfSSL accepts a response without a `nextUpdate` time.
+            WolfSSL before 5.8.4 also rejects a good staple under
+            @ref tls_verify_mode::none.
+
+        @par Example
+        @par !example set_require_ocsp_staple
+
+        @see @ref set_ocsp_staple
+        @see @ref set_revocation_policy
+    */
+    void set_require_ocsp_staple(bool require);
 
     //
     // Password Handling

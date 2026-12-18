@@ -295,6 +295,24 @@ BOOST_COROSIO_DECL bool wolfssl_supports_alpn() noexcept;
 */
 BOOST_COROSIO_DECL bool wolfssl_supports_crl() noexcept;
 
+/** Report whether this WolfSSL build supports OCSP stapling in a role.
+
+    A client that requires a staple needs a WolfSSL built with
+    `HAVE_OCSP` and `HAVE_CERTIFICATE_STATUS_REQUEST`. A server that
+    staples a response needs the same options and WolfSSL 5.8.4 or
+    later. On a build without them, a handshake in that role fails with
+    `std::errc::function_not_supported`. It never proceeds without the
+    staple or the check that was configured.
+
+    @param role The handshake role to query.
+
+    @return `true` if this build supports OCSP stapling in @p role.
+
+    @see @ref tls_context::set_ocsp_staple,
+        @ref tls_context::set_require_ocsp_staple
+*/
+BOOST_COROSIO_DECL bool wolfssl_supports_ocsp(tls_role role) noexcept;
+
 /** Report whether this WolfSSL build can verify IP-literal hostnames.
 
     Matching an IP literal against a certificate's iPAddress entries
