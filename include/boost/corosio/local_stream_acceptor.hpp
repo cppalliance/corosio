@@ -380,6 +380,9 @@ public:
         wait begins completes it immediately. No connection is
         consumed.
 
+        @par Thread Safety
+        A read wait and an error wait may be pending at once.
+
         @note `wait_type::write` is not usable on an acceptor:
         writability carries no meaning for a listening socket, so
         the wait fails with `errc::operation_not_supported` on

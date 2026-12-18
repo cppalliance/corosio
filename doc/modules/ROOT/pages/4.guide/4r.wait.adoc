@@ -104,6 +104,12 @@ configuration is untouched.
 include::example$snippets/4r_wait.cpp[tag=foreign_adopt,indent=0]
 ----
 
+The flush loop waits for either direction, not for write alone. A peer
+that is blocked sending to us may stop reading what we send until we
+read. So the loop drains input whenever the socket turns readable. A
+read wait and a write wait may be pending on one socket at once;
+`when_any` cancels the one that loses.
+
 Never call `read_some()` or `write_some()` on the adopted socket.
 The library owns the byte stream. Corosio supplies readiness only.
 

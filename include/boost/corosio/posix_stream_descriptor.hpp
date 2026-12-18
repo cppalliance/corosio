@@ -347,6 +347,10 @@ public:
         its flags -- which is what makes it safe on a descriptor
         another library owns.
 
+        @par Thread Safety
+        A read wait, a write wait and an error wait may be pending at
+        once, one of each direction.
+
         @param w The direction to wait on.
 
         @return An awaitable yielding `capy::results<>`. Yields
