@@ -137,10 +137,12 @@ timer::rearm_wait(waiter_node& w, duration d) noexcept
     return true;
 }
 
-// completion_op and canceller definitions live here, non-inline, for
-// the same reason wait() does: the inline waiter_node constructor in
-// timer.hpp references do_complete and the vtable from translation
-// units that never include timer_service.hpp.
+waiter_node::waiter_node() noexcept
+{
+    op_.waiter_ = this;
+}
+
+waiter_node::~waiter_node() = default;
 
 void
 waiter_node::canceller::operator()() const
