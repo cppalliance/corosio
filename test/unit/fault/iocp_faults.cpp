@@ -1510,13 +1510,14 @@ struct iocp_faults
         }
         // The two NT calls answer with a status, which the poller
         // turns into ERROR_GEN_FAILURE; their arm's error goes unread.
+        // So does the lookup's, unless it says the handle is no socket.
         struct
         {
             sys which;
             DWORD err;
             std::error_code want;
         } const cases[] = {
-            {sys::WSAIoctl, WSAEOPNOTSUPP,
+            {sys::WSAIoctl, WSAEFAULT,
              std::make_error_code(std::errc::operation_not_supported)},
             {sys::NtCreateFile, ERROR_GEN_FAILURE, win_err(ERROR_GEN_FAILURE)},
             {sys::CreateIoCompletionPort, ERROR_NO_SYSTEM_RESOURCES,
@@ -1557,6 +1558,64 @@ struct iocp_faults
             s1.close();
             s2.close();
         }
+    }
+
+    /* Sockets share helper handles, 32 to a handle.
+
+       A helper is opened only when no group has room, and a socket
+       that closes leaves its place to the next one.
+    */
+    void testSocketsShareHelperHandles()
+    {
+        if (!hook_is_live(sys::NtCreateFile))
+        {
+            skip_dead_hook("NtCreateFile");
+            return;
+        }
+        constexpr int per_helper = 32;
+
+        io_context ioc(iocp);
+        std::vector<udp_socket> socks;
+        socks.reserve(2 * per_helper + 9);
+        // Counts the helpers opened; an arm this far out fails none.
+        fault_scope helpers(sys::NtCreateFile, ERROR_GEN_FAILURE, 1u << 30);
+        unsigned two_groups = 0;
+        unsigned refilled   = 0;
+        unsigned overflowed = 0;
+        bool served         = true;
+        bool expired        = false;
+        // A UDP socket is writable at once. Its wait puts it in a
+        // group, where it stays until it closes.
+        auto join = [&](int n) -> capy::task<> {
+            for (; n > 0; --n)
+            {
+                auto& s = socks.emplace_back(ioc);
+                if (s.open() || s.bind(endpoint(ipv4_address::loopback(), 0)))
+                    served = false;
+                auto [ec] = co_await s.wait(wait_type::write);
+                if (ec)
+                    served = false;
+            }
+        };
+        auto body = [&]() -> capy::task<> {
+            co_await join(2 * per_helper);
+            two_groups = helpers.count();
+            for (int i = 0; i < 8; ++i)
+                socks[i].close();
+            co_await join(8);
+            refilled = helpers.count();
+            co_await join(1);
+            overflowed = helpers.count();
+            ioc.stop();
+        };
+        capy::run_async(ioc.get_executor())(body());
+        capy::run_async(ioc.get_executor())(stop_guard(ioc, expired));
+        ioc.run();
+        BOOST_TEST(!expired);
+        BOOST_TEST(served);
+        BOOST_TEST_EQ(two_groups, 2u);
+        BOOST_TEST_EQ(refilled, 2u);
+        BOOST_TEST_EQ(overflowed, 3u);
     }
 
     /* No wait reads the socket's error.
@@ -1667,6 +1726,36 @@ struct iocp_faults
         s2.close();
         h1.close();
         h2.close();
+    }
+
+    /* A wait that starts on a handle already closed behind the
+       library's back names the failure as a read on it does.
+    */
+    void testWaitOnHandleAlreadyClosed()
+    {
+        io_context ioc(iocp);
+        auto [s1, s2] = must(make_socket_pair(ioc));
+        std::error_code wec, rec;
+        bool expired = false;
+        auto body    = [&]() -> capy::task<> {
+            ::closesocket(static_cast<SOCKET>(s1.native_handle()));
+            auto [wc]    = co_await s1.wait(wait_type::read);
+            wec          = wc;
+            char c       = 0;
+            auto [rc, n] = co_await s1.read_some(capy::mutable_buffer(&c, 1));
+            std::ignore  = n;
+            rec          = rc;
+            ioc.stop();
+        };
+        capy::run_async(ioc.get_executor())(body());
+        capy::run_async(ioc.get_executor())(stop_guard(ioc, expired));
+        ioc.run();
+        BOOST_TEST(!expired);
+        BOOST_TEST(wec == std::errc::not_a_socket);
+        BOOST_TEST(rec == std::errc::not_a_socket);
+        // s1's handle is already gone, as in the test above.
+        s1.close();
+        s2.close();
     }
 
     /* A context whose extension-pointer bootstrap never ran.
@@ -1916,8 +2005,10 @@ struct iocp_faults
         testUdpSetupFails();
         testUdpIoFails();
         testWaitRefusedBySystem();
+        testSocketsShareHelperHandles();
         testWaitLeavesSoError();
         testWaitOnHandleClosedElsewhere();
+        testWaitOnHandleAlreadyClosed();
         testLocalSetupFails();
         testLocalConnectAcceptFails();
         testLocalIoFails();
