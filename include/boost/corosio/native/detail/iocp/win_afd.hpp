@@ -196,23 +196,26 @@ open_helper(DWORD& err) noexcept
     `SIO_BSP_HANDLE_POLL` is asked for the handle one layer down and
     the first question is put again from there.
 
-    @return The base handle, or `INVALID_SOCKET` when the lookup fails.
+    @param base Receives the base handle.
+
+    @return 0, `WSAENOTSOCK` when `s` is not a socket, or
+        `WSAEOPNOTSUPP` when its provider keeps the handle to itself.
 */
-inline SOCKET
-base_socket(SOCKET s) noexcept
+inline DWORD
+base_socket(SOCKET s, SOCKET& base) noexcept
 {
     for (;;)
     {
-        SOCKET base = INVALID_SOCKET;
+        base        = INVALID_SOCKET;
         DWORD bytes = 0;
         if (::WSAIoctl(
                 s, SIO_BASE_HANDLE, nullptr, 0, &base, sizeof(base), &bytes,
                 nullptr, nullptr) == 0 &&
             base != INVALID_SOCKET)
-            return base;
+            return 0;
 
         if (::WSAGetLastError() == WSAENOTSOCK)
-            return INVALID_SOCKET;
+            return WSAENOTSOCK;
 
         base  = INVALID_SOCKET;
         bytes = 0;
@@ -220,7 +223,7 @@ base_socket(SOCKET s) noexcept
                 s, SIO_BSP_HANDLE_POLL, nullptr, 0, &base, sizeof(base), &bytes,
                 nullptr, nullptr) != 0 ||
             base == INVALID_SOCKET || base == s)
-            return INVALID_SOCKET;
+            return WSAEOPNOTSUPP;
         s = base;
     }
 }
@@ -228,15 +231,19 @@ base_socket(SOCKET s) noexcept
 /// The number of wait kinds; each has a slot in a socket's state.
 inline constexpr std::size_t wait_kinds = 3;
 
-static_assert(
-    static_cast<int>(wait_type::read) == 0 &&
-    static_cast<int>(wait_type::write) == 1 &&
-    static_cast<int>(wait_type::error) == 2);
-
+/// The slot of a wait kind.
 inline std::size_t
 wait_index(wait_type w) noexcept
 {
-    return static_cast<std::size_t>(w);
+    switch (w)
+    {
+    case wait_type::read:
+        return 0;
+    case wait_type::write:
+        return 1;
+    default:
+        return 2;
+    }
 }
 
 /// The events a wait asks the driver for.

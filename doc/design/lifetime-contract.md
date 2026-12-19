@@ -124,9 +124,11 @@ or is refused.
 ### 5.3 IOCP and OS callbacks
 
 An `OVERLAPPED` inside an op is held by the kernel until its packet is
-dequeued; the op's reference covers that. Callbacks on OS threads
-(`GetAddrInfoExW`) take their own reference and are counted, so that
-teardown can wait for them (§6).
+dequeued; the op's reference covers that. A socket's poll request is an
+`OVERLAPPED` outside any op, so it holds a reference of its own from
+the moment the driver accepts it until its packet is handled. Callbacks
+on OS threads (`GetAddrInfoExW`) take their own reference and are
+counted, so that teardown can wait for them (§6).
 
 Once an initiator hands a pending op to the scheduler
 (`on_pending`), another thread may complete it and recycle the

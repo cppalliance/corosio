@@ -76,8 +76,8 @@ namespace boost::corosio::detail {
     when it closes. Cancelling a request costs the kernel a walk over
     the requests pending on that handle, which the group size bounds.
 
-    A socket whose base handle cannot be found is not served: its wait
-    completes with WSAEOPNOTSUPP.
+    A socket whose provider keeps the base handle to itself is not
+    served: its wait completes with WSAEOPNOTSUPP.
 
     Thread-safe: wait, shutdown and close may be called from any thread.
 
@@ -183,9 +183,9 @@ inline win_afd_poller::~win_afd_poller()
 inline DWORD
 win_afd_poller::attach(SOCKET fd, win_afd_state& st)
 {
-    SOCKET const base = win_afd::base_socket(fd);
-    if (base == INVALID_SOCKET)
-        return WSAEOPNOTSUPP;
+    SOCKET base = INVALID_SOCKET;
+    if (DWORD const err = win_afd::base_socket(fd, base); err != 0)
+        return err;
 
     std::lock_guard lock(mutex_);
     while (first_free_ < groups_.size() &&

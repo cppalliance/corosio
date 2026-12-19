@@ -41,8 +41,8 @@ namespace {
 //   load, while socket_mutex_ serializes closesocket() against CancelIoEx and
 //   SO_UPDATE_CONNECT_CONTEXT.
 // - close_socket() short-circuits when socket_ == INVALID_SOCKET, unless the
-//   socket has waited through the poller since it was opened; the poller's
-//   close() returns at once for one that never did.
+//   socket has waited through the poller since it was opened; for one that
+//   never did, the poller's close() only marks its waits cancelled.
 #if BOOST_COROSIO_HAS_IOCP
 using tcp_service_key = detail::win_tcp_service;
 #else
