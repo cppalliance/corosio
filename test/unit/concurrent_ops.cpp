@@ -300,6 +300,36 @@ struct concurrent_ops_test
         concurrent_ops_detail::check_second(again);
     }
 
+    // A wait kind outside the three is an error wait, so it is refused
+    // beside a pending error wait and pends beside a read wait.
+    void testUnnamedWaitKindIsErrorWait()
+    {
+        caller er, unnamed, rd;
+
+        io_context ioc(Backend);
+        auto ex       = ioc.get_executor();
+        auto [s1, s2] = test::must(test::make_socket_pair(ioc));
+
+        std::stop_source ss;
+        capy::run_async(ex, ss.get_token())(
+            track(er, nullptr, [&] { return s1.wait(wait_type::error); }));
+        capy::run_async(ex)(track(
+            unnamed, &er, [&] { return s1.wait(static_cast<wait_type>(7)); }));
+        capy::run_async(ex)(
+            track(rd, nullptr, [&] { return s1.wait(wait_type::read); }));
+        auto finish = [&]() -> capy::task<> {
+            (void)co_await s2.write_some(capy::const_buffer("x", 1));
+            ss.request_stop();
+        };
+        capy::run_async(ex)(finish());
+        ioc.run_for(safety);
+
+        BOOST_TEST_EQ(er.resumed, 1);
+        BOOST_TEST(er.ec == capy::cond::canceled);
+        concurrent_ops_detail::check_second(unnamed);
+        concurrent_ops_detail::check_first(rd);
+    }
+
     // The native awaitables claim the same kinds, so a second native
     // read, or a read through the base class, is refused as well.
     void testNativeReads()
@@ -550,6 +580,7 @@ struct concurrent_ops_test
         testTwoParkedWrites();
         testReadAndWriteTogether();
         testWaitsByDirection();
+        testUnnamedWaitKindIsErrorWait();
         testNativeReads();
         testCancelReleases();
         testTwoAccepts();

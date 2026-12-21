@@ -53,14 +53,15 @@ using op_slot = std::atomic<bool>;
 constexpr op_kind
 wait_kind(wait_type w) noexcept
 {
+    // Every backend serves a kind outside the three with its error wait.
     switch (w)
     {
+    case wait_type::read:
+        return op_wait_read;
     case wait_type::write:
         return op_wait_write;
-    case wait_type::error:
-        return op_wait_error;
     default:
-        return op_wait_read;
+        return op_wait_error;
     }
 }
 
