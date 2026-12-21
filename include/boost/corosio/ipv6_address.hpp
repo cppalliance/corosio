@@ -74,7 +74,7 @@ namespace boost::corosio {
         @ref ipv4_address,
         @ref make_ipv6_address
 */
-class BOOST_COROSIO_DECL ipv6_address
+class BOOST_COROSIO_SYMBOL_VISIBLE ipv6_address
 {
     std::array<unsigned char, 16> addr_{};
     std::uint32_t scope_id_ = 0;
@@ -127,7 +127,7 @@ public:
         @param scope_id The zone the address belongs to, as an
         interface index; 0 means unscoped.
     */
-    explicit ipv6_address(
+    BOOST_COROSIO_DECL explicit ipv6_address(
         bytes_type const& bytes, std::uint32_t scope_id = 0) noexcept;
 
     /** Return the zone the address belongs to.
@@ -161,7 +161,7 @@ public:
         @li <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2"
             >2.5.5.2. IPv4-Mapped IPv6 Address (rfc4291)</a>
     */
-    explicit ipv6_address(ipv4_address const& addr) noexcept;
+    BOOST_COROSIO_DECL explicit ipv6_address(ipv4_address const& addr) noexcept;
 
     /** Return the address as bytes, in network byte order.
 
@@ -190,7 +190,7 @@ public:
         @li <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.2">
             2.2. Text Representation of Addresses (rfc4291)</a>
     */
-    std::string to_string() const;
+    BOOST_COROSIO_DECL std::string to_string() const;
 
     /** Write a string representing the address to a buffer.
 
@@ -205,7 +205,8 @@ public:
 
         @return The formatted string view.
     */
-    std::string_view to_buffer(char* dest, std::size_t dest_size) const;
+    BOOST_COROSIO_DECL std::string_view
+    to_buffer(char* dest, std::size_t dest_size) const;
 
     /** Return true if the address is unspecified.
 
@@ -225,7 +226,7 @@ public:
         @li <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.2">
             2.5.2. The Unspecified Address (rfc4291)</a>
     */
-    bool is_unspecified() const noexcept;
+    BOOST_COROSIO_DECL bool is_unspecified() const noexcept;
 
     /** Return true if the address is a loopback address.
 
@@ -245,7 +246,7 @@ public:
         @li <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.3">
             2.5.3. The Loopback Address (rfc4291)</a>
     */
-    bool is_loopback() const noexcept;
+    BOOST_COROSIO_DECL bool is_loopback() const noexcept;
 
     /** Return true if the address is a mapped IPv4 address.
 
@@ -258,7 +259,7 @@ public:
         @li <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2">
             2.5.5.2. IPv4-Mapped IPv6 Address (rfc4291)</a>
     */
-    bool is_v4_mapped() const noexcept;
+    BOOST_COROSIO_DECL bool is_v4_mapped() const noexcept;
 
     /** Convert a v4-mapped address to the IPv4 address it maps.
 
@@ -279,7 +280,7 @@ public:
         @see
             @ref is_v4_mapped
     */
-    ipv4_address to_v4() const;
+    BOOST_COROSIO_DECL ipv4_address to_v4() const;
 
     /** Return true if the address is a multicast address.
 
@@ -297,7 +298,7 @@ public:
         @li <a href="https://datatracker.ietf.org/doc/html/rfc4291#section-2.7">
             2.7. Multicast Addresses (rfc4291)</a>
     */
-    bool is_multicast() const noexcept;
+    BOOST_COROSIO_DECL bool is_multicast() const noexcept;
 
     /** Return true if two addresses are equal.
 
@@ -355,7 +356,7 @@ public:
 
         @return The loopback address (::1).
     */
-    static ipv6_address loopback() noexcept;
+    BOOST_COROSIO_DECL static ipv6_address loopback() noexcept;
 
     /** Format the address to an output stream.
 

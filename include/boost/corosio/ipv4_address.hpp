@@ -51,7 +51,7 @@ namespace boost::corosio {
         @ref make_ipv4_address,
         @ref ipv6_address
 */
-class BOOST_COROSIO_DECL ipv4_address
+class BOOST_COROSIO_SYMBOL_VISIBLE ipv4_address
 {
     std::uint32_t addr_ = 0;
 
@@ -95,7 +95,7 @@ public:
 
         @param u The integer to construct from.
     */
-    explicit ipv4_address(uint_type u) noexcept;
+    BOOST_COROSIO_DECL explicit ipv4_address(uint_type u) noexcept;
 
     /** Construct from an array of bytes.
 
@@ -105,19 +105,19 @@ public:
 
         @param bytes The value to construct from.
     */
-    explicit ipv4_address(bytes_type const& bytes) noexcept;
+    BOOST_COROSIO_DECL explicit ipv4_address(bytes_type const& bytes) noexcept;
 
     /** Return the address as bytes, in network byte order.
 
         @return The address as an array of bytes.
     */
-    bytes_type to_bytes() const noexcept;
+    BOOST_COROSIO_DECL bytes_type to_bytes() const noexcept;
 
     /** Return the address as an unsigned integer.
 
         @return The address as an unsigned integer.
     */
-    uint_type to_uint() const noexcept;
+    BOOST_COROSIO_DECL uint_type to_uint() const noexcept;
 
     /** Return the address as a string in dotted decimal format.
 
@@ -126,7 +126,7 @@ public:
 
         @return The address as a string.
     */
-    std::string to_string() const;
+    BOOST_COROSIO_DECL std::string to_string() const;
 
     /** Write a dotted decimal string representing the address to a buffer.
 
@@ -141,25 +141,26 @@ public:
 
         @return The formatted string view.
     */
-    std::string_view to_buffer(char* dest, std::size_t dest_size) const;
+    BOOST_COROSIO_DECL std::string_view
+    to_buffer(char* dest, std::size_t dest_size) const;
 
     /** Return true if the address is a loopback address.
 
         @return `true` if the address is a loopback address.
     */
-    bool is_loopback() const noexcept;
+    BOOST_COROSIO_DECL bool is_loopback() const noexcept;
 
     /** Return true if the address is unspecified.
 
         @return `true` if the address is unspecified.
     */
-    bool is_unspecified() const noexcept;
+    BOOST_COROSIO_DECL bool is_unspecified() const noexcept;
 
     /** Return true if the address is a multicast address.
 
         @return `true` if the address is a multicast address.
     */
-    bool is_multicast() const noexcept;
+    BOOST_COROSIO_DECL bool is_multicast() const noexcept;
 
     /** Return true if two addresses are equal.
 

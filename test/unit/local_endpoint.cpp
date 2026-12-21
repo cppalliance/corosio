@@ -109,6 +109,9 @@ struct local_endpoint_test
         auto [ec, ep] = make_local_endpoint(at_limit);
         BOOST_TEST(!ec);
         BOOST_TEST_EQ(ep.path(), at_limit);
+        // Binding the constant by reference makes a shared build check
+        // that a program can link it.
+        BOOST_TEST_EQ(ep.path().size(), local_endpoint::max_path_length);
 
         std::string over(local_endpoint::max_path_length + 1, 'a');
         auto [oec, oep] = make_local_endpoint(over);

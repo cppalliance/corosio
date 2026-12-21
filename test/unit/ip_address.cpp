@@ -273,6 +273,10 @@ struct ip_address_test
 
     void testToBuffer()
     {
+        // Binding the constants by reference makes a shared build check
+        // that a program can link them.
+        BOOST_TEST_EQ(ip_address::max_str_len, ipv6_address::max_str_len);
+
         char buf[ip_address::max_str_len];
         auto sv =
             ip_address(ipv4_address(0x01020304)).to_buffer(buf, sizeof(buf));
