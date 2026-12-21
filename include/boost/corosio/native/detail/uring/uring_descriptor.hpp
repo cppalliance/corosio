@@ -362,7 +362,7 @@ public:
 
         // Without poll support there is no error condition to watch;
         // the kernel would refuse the poll with EINVAL.
-        if (w == wait_type::error && !pollable_)
+        if (&op == &waits_.er && !pollable_)
         {
             op.res = -EOPNOTSUPP;
             sched_->post_deferred(&op);
