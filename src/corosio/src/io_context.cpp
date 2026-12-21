@@ -178,8 +178,10 @@ create_thread_pool(
 //   disallowed by contract, so win_scheduler::post(capy::work_item&&) pushes to
 //   a userspace capy::work_queue (fast_ops_) instead of issuing a
 //   PostQueuedCompletionStatus + GetQueuedCompletionStatus syscall pair per
-//   work item. When pending_io_ > 0, do_one_wait() polls GQCS(..., 0) every 64
-//   fast_ops_ items so reposting coroutines cannot starve completed kernel I/O.
+//   work item. do_one_wait() polls GQCS(..., 0) every 64 fast_ops_ items,
+//   whether or not I/O is pending, so reposting coroutines cannot starve what
+//   arrives through the port: completed kernel I/O, expired timers, lookups
+//   and posted handles.
 // - In locking_mode::safe, post() and stop() continue to route through
 //   PostQueuedCompletionStatus so multi-threaded wakeups and fault-injection
 //   tests (test/unit/fault/iocp_faults.cpp) preserve exact kernel semantics.
