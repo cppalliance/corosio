@@ -36,11 +36,8 @@ timer::timer(capy::execution_context& ctx)
 {
 }
 
-// Not inline for the same reason as wait() below: retire() needs
-// timer_service's complete type (to reach pool_), which timer.hpp only
-// forward-declares.
 void
-timer::implementation::retire() noexcept
+timer::implementation::recycle() noexcept
 {
     svc_->pool_.recycle(this);
 }
@@ -139,8 +136,8 @@ timer::rearm_wait(waiter_node& w, duration d) noexcept
 
 // completion_op and canceller definitions live here, non-inline, for
 // the same reason wait() does: the inline waiter_node constructor in
-// timer.hpp references do_complete and the vtable from translation
-// units that never include timer_service.hpp.
+// timer.hpp references do_complete from translation units that never
+// include timer_service.hpp.
 
 void
 waiter_node::canceller::operator()() const
@@ -159,11 +156,11 @@ waiter_node::completion_op::do_complete(
     // is unreachable because completion_op overrides destroy() directly,
     // bypassing scheduler_op::destroy() which would call func_(nullptr, ...).
     BOOST_COROSIO_ASSERT(owner);
-    static_cast<completion_op*>(base)->operator()();
+    static_cast<completion_op*>(base)->complete();
 }
 
 void
-waiter_node::completion_op::operator()() noexcept
+waiter_node::completion_op::complete() noexcept
 {
     // The node lives in the resuming coroutine's frame: dispatching
     // the continuation is the last access, since the frame (and node)
@@ -184,7 +181,7 @@ waiter_node::completion_op::operator()() noexcept
 }
 
 void
-waiter_node::completion_op::destroy()
+waiter_node::completion_op::discard()
 {
     // Called during scheduler shutdown drain when this completion_op is
     // in the scheduler's ready queue (posted by cancel_timer() or
@@ -192,8 +189,8 @@ waiter_node::completion_op::destroy()
     // implementation::wait(), keeping the run-loop counter sane; no
     // shutdown path waits on that counter.
     //
-    // This override also prevents scheduler_op::destroy() from calling
-    // do_complete(nullptr, ...). See also: timer_service::shutdown()
+    // Routing destroy() here also keeps scheduler_op::destroy() from
+    // calling do_complete(nullptr, ...). See also: timer_service::shutdown()
     // which drains waiters still in the timer heap (the other path).
     // Unwinding the frame also ends the node's storage, so the
     // reset is the last access.
