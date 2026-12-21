@@ -730,8 +730,7 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
         {
             if (stopped())
                 return 0;
-            if (pending_io_.load(std::memory_order_relaxed) == 0 ||
-                ++fast_streak_ <= 64)
+            if (++fast_streak_ <= 64)
             {
                 auto item = fast_ops_.pop();
                 finish_on_exit on_exit{this};

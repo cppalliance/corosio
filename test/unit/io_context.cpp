@@ -531,6 +531,13 @@ set_event_task(capy::async_event& evt)
     co_return capy::results<>{std::error_code{}};
 }
 
+// Completes without suspending.
+inline capy::task<capy::results<>>
+ready_task()
+{
+    co_return capy::results<>{std::error_code{}};
+}
+
 inline capy::task<void>
 when_all_set_event_main(bool& finished)
 {
@@ -1741,6 +1748,40 @@ struct io_context_test
         BOOST_TEST(done);
     }
 
+    // In the fully lockless tier, coroutines that keep resuming one
+    // another never let the queue drain, so timers must still be served
+    // between handlers.
+    void testUnsafeBusyQueueDoesNotStarveTimers()
+    {
+        io_context_options opts;
+        opts.locking = locking_mode::unsafe;
+        io_context ioc(Backend, opts, 1);
+        auto ex = ioc.get_executor();
+
+        bool fired = false;
+        bool seen  = false;
+
+        auto timer = [&]() -> capy::task<> {
+            std::ignore = co_await delay(std::chrono::milliseconds(1));
+            fired       = true;
+        };
+        // Gives up after five seconds, so a starved timer fails the test
+        // instead of hanging it.
+        auto spinner = [&]() -> capy::task<> {
+            auto const give_up =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!fired && std::chrono::steady_clock::now() < give_up)
+                std::ignore =
+                    co_await capy::when_all(ready_task(), ready_task());
+            seen = fired;
+        };
+        capy::run_async(ex)(timer());
+        capy::run_async(ex)(spinner());
+
+        ioc.run();
+        BOOST_TEST(seen);
+    }
+
     void testWhenAllSetEvent()
     {
         io_context ctx;
@@ -1985,6 +2026,7 @@ struct io_context_test
         testMultithreadedNotifyAndWaitFor();
         testWhenAllSetEvent();
         testRepostingHandlerDoesNotStarveIo();
+        testUnsafeBusyQueueDoesNotStarveTimers();
         testShutdownDestroysPostedCoroutineFrames();
         testContinuationOpDestroyOnShutdown();
     }
