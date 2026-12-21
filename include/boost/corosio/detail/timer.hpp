@@ -142,13 +142,21 @@ public:
             BOOST_COROSIO_ASSERT(waiter_ == nullptr);
         }
 
-        /** Recycle into the owning service's pool at zero references.
+        /// Recycle into the owning service's pool at zero references.
+        void retire() noexcept override
+        {
+            recycle();
+        }
+
+        /** Return this implementation to the owning service's pool.
 
             Defined in timer.cpp: calling `svc_->pool_` needs
             `timer_service`'s complete type, which this header only
-            forward-declares.
+            forward-declares. `retire` stays inline so the class has no
+            key function: every translation unit then emits its own
+            vtable, which a DLL never exports on its own.
         */
-        void retire() noexcept override;
+        BOOST_COROSIO_DECL void recycle() noexcept;
 
         /** Check whether the timer is expired and absent from the heap.
 
@@ -393,11 +401,12 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE waiter_node
     : intrusive_list<waiter_node>::node
 {
     // Embedded completion op — avoids heap allocation per fire/cancel.
-    // Members are exported and defined non-inline in timer.cpp: the
-    // inline waiter_node constructor references do_complete and the
+    // The inline waiter_node constructor references do_complete and the
     // vtable from translation units that reach this header through
-    // delay.hpp without ever including timer_service.hpp, so the one
-    // strong definition must live in a TU that is always linked.
+    // delay.hpp without ever including timer_service.hpp, so the work
+    // is exported from timer.cpp. The overrides stay inline so the class
+    // has no key function: every TU then emits its own vtable, which a
+    // DLL never exports on its own.
     struct BOOST_COROSIO_SYMBOL_VISIBLE completion_op final : scheduler_op
     {
         waiter_node* waiter_ = nullptr;
@@ -408,8 +417,21 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE waiter_node
 
         completion_op() noexcept : scheduler_op(&do_complete) {}
 
-        BOOST_COROSIO_DECL void operator()() noexcept override;
-        BOOST_COROSIO_DECL void destroy() override;
+        void operator()() noexcept override
+        {
+            complete();
+        }
+
+        void destroy() override
+        {
+            discard();
+        }
+
+        /// Resume the waiting coroutine, or let its re-arm hook keep it parked.
+        BOOST_COROSIO_DECL void complete() noexcept;
+
+        /// Release the wait without resuming, during scheduler shutdown.
+        BOOST_COROSIO_DECL void discard();
     };
 
     // Per-waiter stop_token cancellation
