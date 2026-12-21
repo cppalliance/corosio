@@ -303,6 +303,11 @@ win_scheduler::post(std::coroutine_handle<> h) const
 inline void
 win_scheduler::post_deferred(capy::work_item&& w) const
 {
+    // GCC speculates this do_complete behind every indirect func_ call
+    // and flags its delete where the op is a member of another object;
+    // only heap-allocated post_handlers ever carry this func_.
+    BOOST_COROSIO_GCC_WARNING_PUSH
+    BOOST_COROSIO_GCC_WARNING_DISABLE("-Wfree-nonheap-object")
     struct post_handler final : scheduler_op
     {
         capy::work_item w_;
@@ -327,6 +332,7 @@ win_scheduler::post_deferred(capy::work_item&& w) const
         {
         }
     };
+    BOOST_COROSIO_GCC_WARNING_POP
 
     auto* ph = new post_handler(std::move(w));
     outstanding_work_.fetch_add(1, std::memory_order_relaxed);
