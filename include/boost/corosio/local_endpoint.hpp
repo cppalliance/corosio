@@ -44,7 +44,7 @@ namespace boost::corosio {
 
     @see @ref boost::corosio::make_local_endpoint
 */
-class BOOST_COROSIO_DECL local_endpoint
+class BOOST_COROSIO_SYMBOL_VISIBLE local_endpoint
 {
     struct from_path_t
     {};

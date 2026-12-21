@@ -61,7 +61,7 @@ namespace boost::corosio {
         @ref ipv6_address,
         @ref make_ip_address
 */
-class BOOST_COROSIO_DECL ip_address
+class BOOST_COROSIO_SYMBOL_VISIBLE ip_address
 {
     ipv4_address v4_;
     ipv6_address v6_;
@@ -243,7 +243,8 @@ public:
 
         @return The formatted string view.
     */
-    std::string_view to_buffer(char* dest, std::size_t dest_size) const;
+    BOOST_COROSIO_DECL std::string_view
+    to_buffer(char* dest, std::size_t dest_size) const;
 
     /** Return true if two addresses are equal.
 

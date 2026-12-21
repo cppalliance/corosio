@@ -11,6 +11,7 @@
 #include <boost/corosio/ipv4_address.hpp>
 
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 #include <system_error>
 
@@ -130,6 +131,12 @@ struct ipv4_address_test
 
     void testToBuffer()
     {
+        // Binding the constant by reference makes a shared build check
+        // that a program can link it.
+        BOOST_TEST_EQ(
+            ipv4_address::max_str_len,
+            std::string_view("255.255.255.255").size());
+
         char buf[ipv4_address::max_str_len];
         auto sv = ipv4_address(0x01020304).to_buffer(buf, sizeof(buf));
         BOOST_TEST_EQ(sv, "1.2.3.4");
