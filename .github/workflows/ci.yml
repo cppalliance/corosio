@@ -159,16 +159,24 @@ jobs:
           ref: ${{ steps.capy-ref.outputs.ref }}
           path: capy-root
 
-      # clang64 links against UCRT, so its TLS libraries come from the same
-      # MSYS2 environment rather than mingw64 or the vcpkg mingw triplet.
-      - name: Setup MSYS2 (MinGW Clang)
-        if: matrix.msys2 == 'clang64'
+      # The MSYS2 environments link against UCRT, so their TLS libraries come
+      # from the same environment rather than mingw64 or the vcpkg mingw
+      # triplet. ucrt64 brings GCC 16: the runner's GCC 15 libstdc++ keeps a
+      # private atomic-wait table in each DLL, which deadlocks stop_token.
+      - name: Setup MSYS2
+        if: matrix.msys2
         shell: bash
         run: |
-          /c/msys64/usr/bin/pacman.exe -S --noconfirm \
-            mingw-w64-clang-x86_64-clang \
-            ${{ !matrix.execution && 'mingw-w64-clang-x86_64-openssl mingw-w64-clang-x86_64-wolfssl' || '' }}
-          echo "C:/msys64/clang64/bin" >> "$GITHUB_PATH"
+          case "${{ matrix.msys2 }}" in
+            clang64) prefix=mingw-w64-clang-x86_64 compiler=clang ;;
+            ucrt64)  prefix=mingw-w64-ucrt-x86_64 compiler=gcc ;;
+          esac
+          packages="${prefix}-${compiler}"
+          if [ "${{ matrix.execution }}" != "true" ]; then
+            packages="${packages} ${prefix}-openssl ${prefix}-wolfssl"
+          fi
+          /c/msys64/usr/bin/pacman.exe -S --noconfirm ${packages}
+          echo "C:/msys64/${{ matrix.msys2 }}/bin" >> "$GITHUB_PATH"
 
       - name: Clone Boost
         if: ${{ !matrix.standalone-cmake && !matrix.coverage && !matrix.time-trace && !matrix.clang-tidy }}
