@@ -923,15 +923,19 @@ struct posix_stream_descriptor_test
             posix_stream_descriptor zero(ioc);
             BOOST_TEST(!zero.assign(::open("/dev/zero", O_RDONLY)));
 
-            std::error_code ec;
+            // A kind outside the three is an error wait.
+            std::error_code ec, unnamed_ec;
             auto t = [&]() -> capy::task<> {
-                auto [e] = co_await zero.wait(wait_type::error);
-                ec       = e;
+                auto [e]   = co_await zero.wait(wait_type::error);
+                ec         = e;
+                auto [u]   = co_await zero.wait(static_cast<wait_type>(7));
+                unnamed_ec = u;
             };
             capy::run_async(ioc.get_executor())(t());
             ioc.run();
 
             BOOST_TEST(ec == std::errc::operation_not_supported);
+            BOOST_TEST(unnamed_ec == std::errc::operation_not_supported);
         }
     }
 
