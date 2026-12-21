@@ -151,6 +151,17 @@
       "b2_toolset": "clang",
       "build_cmake": false,
       "msys2": "clang64"
+    },
+    {
+      "version": "*",
+      "cxxstd": "20,23",
+      "latest_cxxstd": "23",
+      "runs_on": "windows-2025",
+      "cxx": "g++",
+      "cc": "gcc",
+      "b2_toolset": "gcc",
+      "build_cmake": false,
+      "msys2": "ucrt64"
     }
   ],
   "clang-cl": [
