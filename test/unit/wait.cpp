@@ -42,6 +42,7 @@
 // Raw descriptor access for the write-backpressure tests.
 #include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #else
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 #include <ws2tcpip.h>
@@ -993,10 +994,47 @@ struct wait_closed_test
         checkClosedReadWrite<local_stream_socket>();
     }
 
+    // The error is the platform's, so only its agreement with the read's
+    // is portable.
+    void testWaitOnHandleClosedElsewhere()
+    {
+        io_context ioc(Backend);
+        auto ex       = ioc.get_executor();
+        auto [s1, s2] = test::must(test::make_socket_pair(ioc));
+
+        std::error_code wait_ec, read_ec;
+        bool done = false;
+
+        auto io = [&]() -> capy::task<> {
+#if BOOST_COROSIO_POSIX
+            ::close(s1.native_handle());
+#else
+            ::closesocket(static_cast<SOCKET>(s1.native_handle()));
+#endif
+            auto [wec]    = co_await s1.wait(wait_type::read);
+            wait_ec       = wec;
+            char c        = 0;
+            auto [rec, n] = co_await s1.read_some(capy::mutable_buffer(&c, 1));
+            std::ignore   = n;
+            read_ec       = rec;
+            done          = true;
+        };
+
+        capy::run_async(ex)(io());
+        ioc.run();
+
+        BOOST_TEST(done);
+        BOOST_TEST(wait_ec);
+        BOOST_TEST(wait_ec == read_ec);
+        s1.close();
+        s2.close();
+    }
+
     void run()
     {
         testWaitOnUnopenedSocket();
         testReadWriteOnUnopenedSocket();
+        testWaitOnHandleClosedElsewhere();
     }
 };
 
