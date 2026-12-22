@@ -50,6 +50,10 @@ struct overlapped_op;
 class win_timers;
 class win_afd_poller;
 
+namespace iocp {
+struct scheduler_context;
+} // namespace iocp
+
 BOOST_COROSIO_MSVC_WARNING_PUSH
 BOOST_COROSIO_MSVC_WARNING_DISABLE(4324) // structure was padded due to alignment specifier
 
@@ -113,6 +117,75 @@ public:
     inline void
     on_completion(overlapped_op* op, DWORD error, DWORD bytes) const;
 
+    /** Set the inline completion budget and the skip-on-success choice.
+
+        @param budget_max Inline completions each dispatched handler
+            may run; zero queues every result.
+        @param skip_on_success Whether the services put the handles
+            they open in `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode.
+    */
+    void
+    configure_completions(unsigned budget_max, bool skip_on_success) noexcept
+    {
+        inline_budget_max_ = static_cast<int>(budget_max);
+        skip_on_success_   = skip_on_success;
+    }
+
+    /// Return true if services should set skip-on-success on handles they open.
+    bool skip_on_success() const noexcept
+    {
+        return skip_on_success_;
+    }
+
+    /** Largest transfer completed inline.
+
+        Completing inline saves one trip through the port, a fixed
+        cost, and keeps the connection's next step on this thread.
+        Past a few pages of copying that trip no longer matters, and
+        holding the thread starves other connections' small requests.
+    */
+    static constexpr DWORD inline_bytes_max = 16384;
+
+    /** Consume one unit of the calling thread's inline budget.
+
+        @return `true` if this thread runs this scheduler and had
+            budget left; `false` otherwise.
+    */
+    inline bool try_consume_inline_budget() const noexcept;
+
+    /** Complete an operation that succeeded without queuing a packet.
+
+        The handle is in skip-on-success mode, so nothing else will
+        deliver the result. Within the calling thread's inline budget
+        a transfer of at most `inline_bytes_max` bytes returns the
+        awaiting coroutine for symmetric transfer; any other result is
+        queued to the port.
+
+        @par Preconditions
+        The caller started work for the operation and set its
+        keepalive. `Op::finish` resumes nothing and requires the
+        keepalive already taken.
+
+        @param op The operation, issued on a skip-on-success handle.
+        @param bytes The byte count the call reported.
+
+        @return The coroutine to resume, or `std::noop_coroutine()`.
+    */
+    template<class Op>
+    std::coroutine_handle<> complete_now(Op& op, DWORD bytes) noexcept
+    {
+        if (bytes > inline_bytes_max || !try_consume_inline_budget())
+        {
+            on_completion(&op, 0, bytes);
+            return std::noop_coroutine();
+        }
+        op.store_result(bytes, 0);
+        // Cannot reach zero: the handler running on this thread holds work.
+        work_finished();
+        auto keep = std::move(op.object_ref_);
+        return Op::finish(&op);
+    }
+
     // Timer service integration
     inline void update_timeout();
 
@@ -147,7 +220,8 @@ private:
     // Record a failed wakeup for the next run or poll call to retry,
     // then throw it.
     [[noreturn]] inline void throw_wakeup_failure(unsigned long err);
-    inline std::size_t do_one(unsigned long timeout_ms);
+    inline std::size_t
+    do_one(unsigned long timeout_ms, iocp::scheduler_context& frame);
     inline std::size_t do_one_wait(unsigned long timeout_ms, bool& took_wake);
 
     // Hand the packet of a poll request to the poller; returns true if
@@ -161,6 +235,10 @@ private:
     void* iocp_;
     bool scheduler_locking_disabled_ = false;
     bool io_locking_enabled_         = true;
+    // A context built without options keeps the defaults of
+    // io_context_options, with the automatic mode they imply.
+    bool skip_on_success_  = true;
+    int inline_budget_max_ = 16;
 
     BOOST_COROSIO_MSVC_WARNING_PUSH
     BOOST_COROSIO_MSVC_WARNING_DISABLE(
@@ -229,6 +307,9 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE scheduler_context
 {
     win_scheduler const* key;
     scheduler_context* next;
+
+    /// Inline completions left to the handler this thread is running.
+    int inline_budget = 0;
 };
 
 BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local scheduler_context*
@@ -240,7 +321,7 @@ struct thread_context_guard
     running_scheduler_guard running_;
 
     explicit thread_context_guard(win_scheduler const* ctx) noexcept
-        : frame_{ctx, context_stack}
+        : frame_{ctx, context_stack, 0}
         , running_(ctx)
     {
         context_stack = &frame_;
@@ -393,6 +474,24 @@ win_scheduler::running_in_this_thread() const noexcept
     for (auto* c = iocp::context_stack; c != nullptr; c = c->next)
         if (c->key == this)
             return true;
+    return false;
+}
+
+inline bool
+win_scheduler::try_consume_inline_budget() const noexcept
+{
+    if (inline_budget_max_ == 0)
+        return false;
+    for (auto* c = iocp::context_stack; c != nullptr; c = c->next)
+    {
+        if (c->key == this)
+        {
+            if (c->inline_budget <= 0)
+                return false;
+            --c->inline_budget;
+            return true;
+        }
+    }
     return false;
 }
 
@@ -560,7 +659,7 @@ win_scheduler::run()
     std::size_t n = 0;
     for (;;)
     {
-        if (!do_one(INFINITE))
+        if (!do_one(INFINITE, ctx.frame_))
             break;
         if (n != (std::numeric_limits<std::size_t>::max)())
             ++n;
@@ -585,7 +684,7 @@ win_scheduler::run_one()
     }
 
     iocp::thread_context_guard ctx(this);
-    auto n = do_one(INFINITE);
+    auto n = do_one(INFINITE, ctx.frame_);
     report_stop_failure();
     return n;
 }
@@ -608,7 +707,7 @@ win_scheduler::wait_one(long usec)
         timeout_ms = ms >= 0xFFFFFFFELL ? static_cast<unsigned long>(0xFFFFFFFE)
                                         : static_cast<unsigned long>(ms);
     }
-    auto n = do_one(timeout_ms);
+    auto n = do_one(timeout_ms, ctx.frame_);
     report_stop_failure();
     return n;
 }
@@ -626,7 +725,7 @@ win_scheduler::poll()
     iocp::thread_context_guard ctx(this);
 
     std::size_t n = 0;
-    while (do_one(0))
+    while (do_one(0, ctx.frame_))
         if (n != (std::numeric_limits<std::size_t>::max)())
             ++n;
     report_stop_failure();
@@ -644,7 +743,7 @@ win_scheduler::poll_one()
     }
 
     iocp::thread_context_guard ctx(this);
-    auto n = do_one(0);
+    auto n = do_one(0, ctx.frame_);
     report_stop_failure();
     return n;
 }
@@ -668,8 +767,12 @@ win_scheduler::post_deferred_completions(op_queue& ops)
 }
 
 inline std::size_t
-win_scheduler::do_one(unsigned long timeout_ms)
+win_scheduler::do_one(unsigned long timeout_ms, iocp::scheduler_context& frame)
 {
+    // Each dispatched handler starts with a full budget, which bounds
+    // how long one chain of inline completions holds this thread.
+    frame.inline_budget = inline_budget_max_;
+
     bool took_wake = false;
     std::size_t n  = do_one_wait(timeout_ms, took_wake);
     // Without the timer thread, the wake is all that tells a thread

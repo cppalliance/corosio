@@ -23,6 +23,7 @@
 #include <boost/corosio/native/detail/iocp/win_validate_handle.hpp>
 #include <boost/corosio/native/detail/iocp/win_udp_socket.hpp>
 #include <boost/corosio/native/detail/iocp/win_scheduler.hpp>
+#include <boost/corosio/native/detail/iocp/win_skip_on_success.hpp>
 #include <boost/corosio/native/detail/iocp/win_completion_key.hpp>
 #include <boost/corosio/native/detail/iocp/win_wsa_init.hpp>
 
@@ -179,7 +180,13 @@ send_to_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    finish(op).resume();
+}
+
+inline std::coroutine_handle<>
+send_to_op::finish(send_to_op* op) noexcept
+{
+    return op->resume_handle();
 }
 
 // recv_from_op completion handler
@@ -199,6 +206,13 @@ recv_from_op::do_complete(
         return;
     }
 
+    auto prevent_premature_destruction = std::move(op->object_ref_);
+    finish(op).resume();
+}
+
+inline std::coroutine_handle<>
+recv_from_op::finish(recv_from_op* op) noexcept
+{
     op->stop_cb.reset();
 
     // Extract source endpoint on success
@@ -209,8 +223,7 @@ recv_from_op::do_complete(
         *op->source_out = from_sockaddr(op->source_storage);
     }
 
-    auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler(is_cancelled);
+    return op->resume_handle(is_cancelled);
 }
 
 // Connected-mode cancellation
@@ -304,7 +317,13 @@ udp_send_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    finish(op).resume();
+}
+
+inline std::coroutine_handle<>
+udp_send_op::finish(udp_send_op* op) noexcept
+{
+    return op->resume_handle();
 }
 
 inline void
@@ -323,7 +342,13 @@ udp_recv_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    finish(op).resume();
+}
+
+inline std::coroutine_handle<>
+udp_recv_op::finish(udp_recv_op* op) noexcept
+{
+    return op->resume_handle();
 }
 
 // win_udp_socket
@@ -345,6 +370,7 @@ win_udp_socket::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
     BOOST_COROSIO_ASSERT(family_ == AF_UNSPEC);
+    BOOST_COROSIO_ASSERT(!skip_on_success_);
     // A connect completing on another thread while the socket closed
     // can still have written these.
     local_endpoint_  = endpoint{};
@@ -434,6 +460,9 @@ win_udp_socket::send_to(
         reinterpret_cast<sockaddr*>(&dest_storage), dest_len, &op,
         nullptr);
 
+    if (result == 0 && skip_on_success_)
+        return svc_.scheduler().complete_now(op, op.sync_bytes());
+
     if (result == SOCKET_ERROR)
     {
         DWORD err = ::WSAGetLastError();
@@ -510,6 +539,9 @@ win_udp_socket::recv_from(
         socket_, wsabufs, wsabuf_count, nullptr, &recv_flags,
         reinterpret_cast<sockaddr*>(&op.source_storage), &op.source_len, &op,
         nullptr);
+
+    if (result == 0 && skip_on_success_)
+        return svc_.scheduler().complete_now(op, op.sync_bytes());
 
     if (result == SOCKET_ERROR)
     {
@@ -613,6 +645,9 @@ win_udp_socket::send(
         socket_, wsabufs, wsabuf_count, nullptr,
         static_cast<DWORD>(to_native_msg_flags(flags)), &op, nullptr);
 
+    if (result == 0 && skip_on_success_)
+        return svc_.scheduler().complete_now(op, op.sync_bytes());
+
     if (result == SOCKET_ERROR)
     {
         DWORD err = ::WSAGetLastError();
@@ -680,6 +715,9 @@ win_udp_socket::recv(
 
     int result = ::WSARecv(
         socket_, wsabufs, wsabuf_count, nullptr, &recv_flags, &op, nullptr);
+
+    if (result == 0 && skip_on_success_)
+        return svc_.scheduler().complete_now(op, op.sync_bytes());
 
     if (result == SOCKET_ERROR)
     {
@@ -760,7 +798,8 @@ win_udp_socket::close_socket() noexcept
         afd_state_.clear_local();
     }
 
-    family_ = AF_UNSPEC;
+    family_          = AF_UNSPEC;
+    skip_on_success_ = false;
 
     local_endpoint_  = endpoint{};
     remote_endpoint_ = endpoint{};
@@ -812,6 +851,7 @@ win_udp_socket::release_socket() noexcept
             socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
             afd_state_.clear_local();
             family_          = AF_UNSPEC;
+            skip_on_success_ = false;
             local_endpoint_  = endpoint{};
             remote_endpoint_ = endpoint{};
         }
@@ -918,6 +958,8 @@ win_udp_service::open_socket(
 
     impl.socket_ = sock;
     impl.family_ = family;
+    impl.skip_on_success_ =
+        try_skip_on_success(sched_.skip_on_success(), sock, family, type);
     return {};
 }
 
@@ -953,9 +995,6 @@ win_udp_service::assign_socket(
     if (proto_info.iSocketType != SOCK_DGRAM)
         return make_err(WSAEPROTOTYPE);
 
-    if (has_skip_on_success(reinterpret_cast<HANDLE>(s)))
-        return std::make_error_code(std::errc::operation_not_supported);
-
     HANDLE result = ::CreateIoCompletionPort(
         reinterpret_cast<HANDLE>(s), static_cast<HANDLE>(iocp_), key_io, 0);
     if (result == nullptr)
@@ -963,6 +1002,8 @@ win_udp_service::assign_socket(
 
     sock.socket_ = s;
     sock.family_ = proto_info.iAddressFamily;
+    // An adopted socket keeps the mode it came with.
+    sock.skip_on_success_ = has_skip_on_success(reinterpret_cast<HANDLE>(s));
 
     endpoint local_ep, remote_ep;
     sockaddr_storage local_storage{};

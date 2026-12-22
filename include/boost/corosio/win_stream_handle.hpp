@@ -52,19 +52,22 @@ namespace boost::corosio {
     hands it back. It fails and keeps the handle while an operation
     is still in flight, or if Windows refuses the detach.
 
-    While the handle is bound to a completion port, every overlapped
-    call on it queues a packet to that port. Do not issue your own
-    overlapped I/O on it, such as `ConnectNamedPipe`, `WaitCommEvent`,
-    or `DeviceIoControl`. The exception is a call whose `OVERLAPPED`
-    has the low-order bit of `hEvent` set, which suppresses the
-    packet. Connect a pipe server before `assign()`.
+    While the handle is bound to a completion port, an overlapped call
+    on it queues a packet to that port. One that succeeds at once on a
+    handle in `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode queues none.
+    Do not issue your own overlapped I/O on it, such as
+    `ConnectNamedPipe`, `WaitCommEvent`, or `DeviceIoControl`. The
+    exception is a call whose `OVERLAPPED` has the low-order bit of
+    `hEvent` set, which suppresses the packet. Connect a pipe server
+    before `assign()`.
 
     @par Rejected Handles
     Console handles, sockets, disk files, and directories are rejected
     with `errc::operation_not_supported`. So are handles opened without
     `FILE_FLAG_OVERLAPPED`, including both ends of an anonymous
-    `CreatePipe` pipe, and handles already in
-    skip-completion-port-on-success mode. A named pipe created with
+    `CreatePipe` pipe. A handle already in
+    `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode is accepted and keeps
+    it. A named pipe created with
     `FILE_FLAG_OVERLAPPED` is the substitute for `CreatePipe`;
     @ref stream_file adopts disk files. A handle already bound to
     another completion port fails with `errc::invalid_argument`.
@@ -192,8 +195,7 @@ public:
             completion port. `errc::bad_file_descriptor` when @p h is
             null, invalid, or closed. `errc::operation_not_supported`
             when @p h is a console, a socket, a synchronous-mode
-            handle, a handle in skip-completion-port-on-success mode,
-            a disk file, or a directory. It is also returned when the
+            handle, a disk file, or a directory. It is also returned when the
             handle's I/O mode cannot be queried. Otherwise the error
             the system reported, or an empty code.
 

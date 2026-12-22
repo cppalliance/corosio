@@ -69,6 +69,9 @@ struct read_op : overlapped_op
         std::uint32_t error);
     static void do_cancel_impl(overlapped_op* op) noexcept;
 
+    /// Decode the result and return the coroutine to resume.
+    static std::coroutine_handle<> finish(read_op* op) noexcept;
+
     explicit read_op(win_tcp_socket& internal_) noexcept;
 };
 
@@ -84,6 +87,9 @@ struct write_op : overlapped_op
         std::uint32_t bytes,
         std::uint32_t error);
     static void do_cancel_impl(overlapped_op* op) noexcept;
+
+    /// Decode the result and return the coroutine to resume.
+    static std::coroutine_handle<> finish(write_op* op) noexcept;
 
     explicit write_op(win_tcp_socket& internal_) noexcept;
 };
@@ -118,6 +124,8 @@ class win_tcp_socket final
     std::atomic<SOCKET> socket_{INVALID_SOCKET};
     int family_    = AF_UNSPEC;
     bool bound_    = false;
+    // The socket queues no packet for an operation that succeeds at once.
+    bool skip_on_success_ = false;
     endpoint local_endpoint_;
     endpoint remote_endpoint_;
 
@@ -199,7 +207,10 @@ public:
     void cancel() noexcept override;
 
     /// Used by the acceptor's `accept_op` to finish setting up the peer.
-    void set_socket(SOCKET s, int family = AF_UNSPEC) noexcept;
+    void set_socket(
+        SOCKET s,
+        int family           = AF_UNSPEC,
+        bool skip_on_success = false) noexcept;
     void set_endpoints(endpoint local, endpoint remote) noexcept;
 
     void close_socket() noexcept;

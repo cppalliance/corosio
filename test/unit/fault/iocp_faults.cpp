@@ -21,7 +21,10 @@
 #include <boost/corosio/local_endpoint.hpp>
 #include <boost/corosio/local_stream_acceptor.hpp>
 #include <boost/corosio/local_stream_socket.hpp>
+#include <boost/corosio/native/detail/iocp/win_skip_on_success.hpp>
+#include <boost/corosio/native/detail/iocp/win_validate_handle.hpp>
 #include <boost/corosio/socket_option.hpp>
+#include <boost/corosio/stream_file.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/test/socket_pair.hpp>
@@ -33,6 +36,9 @@
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
 
+#include <atomic>
+#include <string>
+#include <string_view>
 #include <chrono>
 #include <coroutine>
 #include <cstdio>
@@ -586,7 +592,7 @@ struct iocp_faults
 
     void testTcpConnectFails()
     {
-        io_context ioc(iocp);
+        io_context ioc(iocp, through_port());
         tcp_acceptor acc(ioc, loopback());
         auto const ep =
             endpoint(ipv4_address::loopback(), acc.local_endpoint().port());
@@ -640,7 +646,7 @@ struct iocp_faults
 
     void testTcpReadWriteFails()
     {
-        io_context ioc(iocp);
+        io_context ioc(iocp, through_port());
         auto [a, b] = must(make_socket_pair(ioc));
         char buf[8] = {};
         char out[4] = "abc";
@@ -1047,7 +1053,7 @@ struct iocp_faults
 
     void testUdpIoFails()
     {
-        io_context ioc(iocp);
+        io_context ioc(iocp, through_port());
         udp_socket a(ioc), b(ioc);
         BOOST_TEST(!a.open(family::v4));
         BOOST_TEST(!a.bind(loopback()));
@@ -1968,6 +1974,128 @@ struct iocp_faults
         BOOST_TEST(sdec == win_err(WSAENOTCONN));
     }
 
+    // A socket or file the mode is refused for is opened without it, and
+    // its transfers still complete through the port.
+    void testSkipOnSuccessRefused()
+    {
+        auto in_mode = [](native_handle_type h) {
+            return corosio::detail::has_skip_on_success(
+                reinterpret_cast<HANDLE>(h));
+        };
+        io_context ioc(iocp, 1);
+
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open());
+        BOOST_TEST(!acc.bind(loopback()));
+        BOOST_TEST(!acc.listen());
+        tcp_socket client(ioc), server(ioc);
+        {
+            fault_scope f(
+                sys::SetFileCompletionNotificationModes,
+                ERROR_INVALID_PARAMETER);
+            BOOST_TEST(!client.open());
+            BOOST_TEST(f.fired());
+        }
+        BOOST_TEST(!in_mode(client.native_handle()));
+
+        char got[3]       = {};
+        std::size_t n_got = 0;
+        std::error_code cec, aec, wec, rec;
+        auto body = [&]() -> capy::task<> {
+            auto [e1] = co_await client.connect(acc.local_endpoint());
+            cec       = e1;
+            auto [e2] = co_await acc.accept(server);
+            aec       = e2;
+            auto [e3, n3] =
+                co_await server.write_some(capy::const_buffer("abc", 3));
+            std::ignore = n3;
+            wec         = e3;
+            while (n_got < sizeof(got))
+            {
+                auto [e4, n4] = co_await client.read_some(
+                    capy::mutable_buffer(got + n_got, sizeof(got) - n_got));
+                rec = e4;
+                if (e4)
+                    break;
+                n_got += n4;
+            }
+        };
+        capy::run_async(ioc.get_executor())(body());
+        ioc.run();
+        BOOST_TEST(!cec);
+        BOOST_TEST(!aec);
+        BOOST_TEST(!wec);
+        BOOST_TEST(!rec);
+        BOOST_TEST(in_mode(server.native_handle()));
+        BOOST_TEST(std::string_view(got, n_got) == "abc");
+
+        test::temp_file tf("fault_skip_refused_", "hello");
+        stream_file file(ioc);
+        {
+            fault_scope f(
+                sys::SetFileCompletionNotificationModes,
+                ERROR_INVALID_PARAMETER);
+            BOOST_TEST(!file.open(tf.path, file_base::read_only));
+            BOOST_TEST(f.fired());
+        }
+        BOOST_TEST(!in_mode(file.native_handle()));
+        std::string content;
+        std::error_code fec;
+        auto reader = [&]() -> capy::task<> {
+            for (;;)
+            {
+                char c;
+                auto [e, n] =
+                    co_await file.read_some(capy::mutable_buffer(&c, 1));
+                if (e)
+                {
+                    fec = e;
+                    co_return;
+                }
+                content.append(&c, n);
+            }
+        };
+        ioc.restart();
+        capy::run_async(ioc.get_executor())(reader());
+        ioc.run();
+        BOOST_TEST(fec == capy::error::eof);
+        BOOST_TEST(content == "hello");
+    }
+
+    // A failed provider query leaves the socket out of the mode and
+    // nothing remembered, so the next socket asks again.
+    void testProviderQueryFailureNotRemembered()
+    {
+        io_context ioc(iocp, 1);
+        SOCKET s = ::WSASocketW(
+            AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED);
+        BOOST_TEST(s != INVALID_SOCKET);
+
+        std::atomic<signed char> known{0};
+        {
+            fault_scope f(sys::getsockopt, WSAENOTSOCK);
+            BOOST_TEST(
+                !corosio::detail::socket_allows_skip_on_success(s, known));
+            BOOST_TEST(f.fired());
+        }
+        BOOST_TEST_EQ(known.load(), 0);
+
+        BOOST_TEST(corosio::detail::socket_allows_skip_on_success(s, known));
+        BOOST_TEST_EQ(known.load(), 1);
+        {
+            // A remembered answer asks nothing.
+            fault_scope f(sys::getsockopt, WSAENOTSOCK);
+            BOOST_TEST(
+                corosio::detail::socket_allows_skip_on_success(s, known));
+            BOOST_TEST(!f.fired());
+        }
+
+        // A provider without IFS handles is remembered as refused.
+        known.store(-1);
+        BOOST_TEST(!corosio::detail::socket_allows_skip_on_success(s, known));
+        BOOST_TEST(::closesocket(s) == 0);
+    }
+
     void run()
     {
         testSchedulerConstructFails();
@@ -2012,6 +2140,8 @@ struct iocp_faults
         testLocalSetupFails();
         testLocalConnectAcceptFails();
         testLocalIoFails();
+        testSkipOnSuccessRefused();
+        testProviderQueryFailureNotRemembered();
     }
 };
 

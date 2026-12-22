@@ -69,6 +69,50 @@ enum class locking_mode
     unsafe
 };
 
+/** Selects whether the IOCP backend puts the sockets and files it
+    opens in `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode.
+
+    In the mode, an operation that succeeds as soon as it is issued
+    queues no completion packet. Its result reaches the caller without
+    a trip through the completion port. Within the inline
+    completion budget, a transfer of at most 16 KiB resumes the
+    awaiting coroutine at once; a larger one, or one past the budget,
+    is queued to the context instead.
+
+    The mode belongs to the socket or file, so a duplicate of the
+    handle shares it while the context holds the original. Code that
+    uses such a handle must not wait for a packet after an operation
+    that succeeds at once, or it waits forever. `release()` takes the
+    handle out of the mode as it detaches it from the completion port.
+    Before Windows 8.1 a socket cannot be detached and keeps the mode.
+    Choose `disabled` for a context whose handles reach code that does
+    not expect the mode.
+
+    The mode is set only where Windows supports it: never on a socket
+    whose provider does not return IFS handles. Handles adopted through
+    `assign()` are never put in the mode, but one that already has it
+    is accepted. Ignored on other backends.
+
+    @see @ref io_context_options::skip_on_success
+*/
+enum class skip_on_success_mode
+{
+    /** Set the mode where it saves work (default): when the context's
+        inline completion budget is above zero. With no budget, a
+        result that skipped the port would have to be queued to it
+        anyway, at the cost of an extra system call. A context built
+        with options left at their defaults and `concurrency_hint > 1`
+        has no budget, so the mode stays off. */
+    automatic,
+
+    /** Set the mode on every socket, accepted connection and file the
+        context opens. Listeners complete no transfers and never get it. */
+    enabled,
+
+    /// Never set the mode; every completion goes through the port.
+    disabled
+};
+
 /** Configures scheduler and reactor tuning for an @ref io_context.
 
     All fields have defaults that match the library's built-in
@@ -77,8 +121,9 @@ enum class locking_mode
 
     Options that apply only to a specific backend family are ignored
     when the active backend does not use them. The exceptions are
-    `max_events_per_poll` and `inline_budget_max`, which are
-    range-checked on every platform with a reactor backend.
+    `max_events_per_poll`, range-checked on every platform with a
+    reactor backend, and `inline_budget_max`, range-checked on every
+    platform.
 
     @par Example
     @par !example configure
@@ -107,9 +152,10 @@ struct io_context_options
         many speculative inline completions before forcing a
         re-queue. Applies to reactor backends only.
 
-        @note Constructing an `io_context` with `concurrency_hint > 1`
-        and all three budget fields at their defaults overrides them to
-        disable inline completion, giving post-everything mode.
+        @note Constructing an `io_context` from options with
+        `concurrency_hint > 1` and all three budget fields at their
+        defaults overrides them to disable inline completion, giving
+        post-everything mode.
         Multi-thread workloads benefit from cross-thread work-stealing.
         Setting any budget field to a non-default
             value disables the override.
@@ -121,13 +167,12 @@ struct io_context_options
         On reactor backends, the budget doubles each cycle it is fully
         consumed, up to this ceiling. When work is queued with no
         assisting thread, it resets to `unassisted_budget` instead.
-        On `io_uring`, this value sets the fixed per-handler inline
-        budget directly. Adaptive ramp-up, `inline_budget_initial`,
-        `unassisted_budget`, and the `concurrency_hint > 1` override
-        are reactor-only. Setting `0` disables inline completions on
-        both reactor and `io_uring` backends. Must be in
-        [ 0, `INT_MAX` ]; validated where a reactor or `io_uring`
-        backend is available, whichever backend is active.
+        On `io_uring` and IOCP, this value sets the fixed per-handler
+        inline budget directly. Adaptive ramp-up, `inline_budget_initial`
+        and `unassisted_budget` are reactor-only; the
+        `concurrency_hint > 1` override also applies to IOCP. Setting
+        `0` disables inline completions on every backend. Must be in
+        [ 0, `INT_MAX` ]; validated on every platform.
     */
     unsigned inline_budget_max = 16;
 
@@ -152,6 +197,14 @@ struct io_context_options
         restrictions.
     */
     locking_mode locking = locking_mode::safe;
+
+    /** Whether IOCP handles skip the completion port on success.
+
+        See @ref skip_on_success_mode for the choices and what the mode
+        means for handles passed to other code. Applies to the IOCP
+        backend only.
+    */
+    skip_on_success_mode skip_on_success = skip_on_success_mode::automatic;
 
     /** Enable IORING_SETUP_SQPOLL on the io_uring backend.
 
@@ -343,7 +396,7 @@ public:
         @throws std::invalid_argument If `opts.thread_pool_size` is
             less than 1 (POSIX), `opts.max_events_per_poll` is outside
             the range its member documents, or `opts.inline_budget_max`
-            exceeds `INT_MAX` (platforms with a reactor backend).
+            exceeds `INT_MAX`.
 
         @throws std::system_error If the backend's infrastructure
             could not be created.
@@ -396,7 +449,7 @@ public:
         @throws std::invalid_argument If `opts.thread_pool_size` is
             less than 1 (POSIX), `opts.max_events_per_poll` is outside
             the range its member documents, or `opts.inline_budget_max`
-            exceeds `INT_MAX` (platforms with a reactor backend).
+            exceeds `INT_MAX`.
 
         @throws std::system_error If the backend's infrastructure
             could not be created.

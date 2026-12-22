@@ -894,10 +894,11 @@ struct stream_file_test
     void testFileReleaseWithPendingFailsAndKeeps()
     {
         // A read is in flight until the run loop dequeues its packet,
-        // even when the disk finished it at once. poll_one() starts the
-        // reader, which issues the read, and stops there.
+        // even when the disk finished it at once, unless the file skips
+        // the port on success: the mode is off here. poll_one() starts
+        // the reader, which issues the read, and stops there.
         temp_file tmp("sf_relbusy_", "hello world");
-        io_context a(Backend);
+        io_context a(Backend, test::through_port());
         io_context b(Backend);
         stream_file fa(a);
         stream_file fb(b);
@@ -942,10 +943,11 @@ struct stream_file_test
     {
         // close() and assign() run while the old read's packet is still
         // queued. Its bytes came from the old file, so they must not
-        // move the new file's position.
+        // move the new file's position. In skip-on-success mode the
+        // read would complete inline and leave no packet behind.
         temp_file ta("sf_stale_a_", "hello");
         temp_file tb("sf_stale_b_", "WORLD");
-        io_context ioc(Backend);
+        io_context ioc(Backend, test::through_port());
         native_handle_type rawb{};
         {
             stream_file t(ioc);
@@ -1450,7 +1452,7 @@ struct stream_file_test
         // A read already in flight when close() + assign() swap the file
         // must not advance the new file's position: on POSIX it runs on
         // the pool, on IOCP its cancelled completion may still carry
-        // bytes.
+        // bytes. That needs the read's packet, so the mode is off.
 #if BOOST_COROSIO_HAS_URING
         // No pool on io_uring: the ring cancels the old fd's read.
         if constexpr (
@@ -1470,7 +1472,7 @@ struct stream_file_test
         int moved = 0;
         for (int i = 0; i < 200; ++i)
         {
-            io_context ioc(Backend);
+            io_context ioc(Backend, test::through_port(), 1);
             stream_file f(ioc);
             BOOST_TEST(!f.open(tmp1.path, file_base::read_only));
 
@@ -1652,13 +1654,14 @@ struct stream_file_test
     // canceled implies nothing moved, and a completed op is reported
     // verbatim. The loop samples both sides of the race; every
     // interleaving must land on one of the two conforming outcomes.
+    // On IOCP the race needs the op's packet queued, so the mode is off.
     void testStopRaceReportsTransfer()
     {
         int bad_writes = 0;
         int bad_reads  = 0;
         for (int i = 0; i < 25; ++i)
         {
-            io_context ioc(Backend);
+            io_context ioc(Backend, test::through_port(), 1);
             auto ex = ioc.get_executor();
 
             // Write race: canceled ⟹ the file stayed empty.

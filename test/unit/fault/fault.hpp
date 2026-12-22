@@ -147,6 +147,7 @@ enum class sys
     GetQueuedCompletionStatus,
     PostQueuedCompletionStatus,
     CancelIoEx,
+    SetFileCompletionNotificationModes,
     CloseHandle,
     CreateFileW,
     CreateFile2,

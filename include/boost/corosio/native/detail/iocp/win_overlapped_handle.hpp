@@ -26,6 +26,7 @@
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_scheduler.hpp>
+#include <boost/corosio/native/detail/iocp/win_skip_on_success.hpp>
 #include <boost/corosio/native/detail/iocp/win_validate_handle.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/ex/coro_chain.hpp>
@@ -128,8 +129,21 @@ public:
         {
             ::CancelIoEx(handle_, nullptr);
             ::CloseHandle(handle_);
-            handle_ = INVALID_HANDLE_VALUE;
+            handle_          = INVALID_HANDLE_VALUE;
+            skip_on_success_ = false;
         }
+    }
+
+    /** Take a handle this context opened, setting skip-on-success
+        mode if the context wants it.
+
+        @param h An overlapped handle registered with the port.
+    */
+    void set_opened_handle(HANDLE h) noexcept
+    {
+        handle_ = h;
+        skip_on_success_ =
+            sched_.skip_on_success() && enable_skip_on_success(h);
     }
 
     /// Cancel an overlapped operation (or all if @p op is null) under handle_mutex_.
@@ -159,6 +173,8 @@ protected:
                 return std::make_error_code(std::errc::invalid_argument);
             return iocp_make_err(err, /*accept_path=*/false);
         }
+        // An adopted handle keeps the mode it came with.
+        skip_on_success_ = has_skip_on_success(h);
         return {};
     }
 
@@ -182,6 +198,7 @@ protected:
             return {
                 std::make_error_code(std::errc::operation_not_supported),
                 INVALID_HANDLE_VALUE};
+        skip_on_success_ = false;
         return {
             std::error_code{}, std::exchange(handle_, INVALID_HANDLE_VALUE)};
     }
@@ -191,15 +208,18 @@ protected:
         The caller has filled `h`, `ex`, `ec_out`, `bytes_out`,
         `is_read`, `owner` and `object_ref_`, called `start(token)` and
         `work_started()`.
+
+        @return The coroutine to resume, or `std::noop_coroutine()`.
     */
-    void start_io(
-        handle_io_op& op, std::uint64_t offset, buffer_param param) noexcept
+    template<class Op>
+    std::coroutine_handle<>
+    start_io(Op& op, std::uint64_t offset, buffer_param param) noexcept
     {
         // Closed-object contract: bad_file_descriptor without the kernel.
         if (handle_ == INVALID_HANDLE_VALUE)
         {
             sched_.on_completion(&op, ERROR_INVALID_HANDLE, 0);
-            return;
+            return std::noop_coroutine();
         }
 
         // ReadFile/WriteFile take a single contiguous buffer; unroll at
@@ -210,7 +230,7 @@ protected:
         {
             op.empty_buffer = true;
             sched_.on_completion(&op, 0, 0);
-            return;
+            return std::noop_coroutine();
         }
 
         void* const ptr = buf.data();
@@ -222,14 +242,18 @@ protected:
         BOOL const ok = op.is_read
             ? ::ReadFile(handle_, ptr, len, nullptr, &op)
             : ::WriteFile(handle_, ptr, len, nullptr, &op);
+        if (ok && skip_on_success_)
+            return sched_.complete_now(op, op.sync_bytes());
+
         DWORD const err = ok ? 0 : ::GetLastError();
 
         // ERROR_MORE_DATA completed a partial message and still queues
-        // a packet, so it joins the pending path.
+        // a packet, so it joins the pending path. It is a warning, not
+        // a success, so skip-on-success mode queues it too.
         if (err != 0 && err != ERROR_IO_PENDING && err != ERROR_MORE_DATA)
         {
             sched_.on_completion(&op, err, 0);
-            return;
+            return std::noop_coroutine();
         }
 
         // Re-check cancellation now that the kernel I/O is issued. This
@@ -242,12 +266,15 @@ protected:
             ::CancelIoEx(handle_, &op);
 
         sched_.on_pending(&op);
+        return std::noop_coroutine();
     }
 
     win_scheduler& sched_;
     io_object::implementation& io_;
     mutable win_mutex handle_mutex_;
     HANDLE handle_ = INVALID_HANDLE_VALUE;
+    // The handle queues no packet for an operation that succeeds at once.
+    bool skip_on_success_ = false;
 };
 
 inline handle_io_op::handle_io_op(func_type f) noexcept : overlapped_op(f)
@@ -391,6 +418,13 @@ protected:
                 return;
             }
 
+            auto keep = std::move(op->object_ref_);
+            finish(op).resume();
+        }
+
+        /// Decode the result and return the coroutine to resume.
+        static std::coroutine_handle<> finish(slot_op* op) noexcept
+        {
             auto* self = static_cast<win_slot_handle*>(op->owner);
             // A completion from before assign()/release() belongs to the
             // old handle; its byte count must not move the new position.
@@ -413,9 +447,8 @@ protected:
 
             auto c                = std::move(op->cont);
             capy::executor_ref ex = op->ex;
-            auto keep             = std::move(op->object_ref_);
             op->in_flight.store(false, std::memory_order_release);
-            dispatch_coro(ex, std::move(c)).resume();
+            return dispatch_coro(ex, std::move(c));
         }
     };
 
@@ -442,10 +475,9 @@ protected:
         sched_.work_started();
         op.generation = generation_.load(std::memory_order_acquire);
         op.in_flight.store(true, std::memory_order_release);
-        start_io(
+        return start_io(
             op, track_offset_ ? offset_.load(std::memory_order_acquire) : 0,
             param);
-        return std::noop_coroutine();
     }
 
     slot_op rd_;
@@ -557,6 +589,14 @@ protected:
                 return;
             }
 
+            finish(op).resume();
+        }
+
+        /// Decode the result and return the coroutine to resume.
+        static std::coroutine_handle<> finish(concurrent_op* op) noexcept
+        {
+            auto* self = static_cast<win_concurrent_handle*>(op->owner);
+            op->stop_cb.reset();
             DWORD const err = normalize_handle_error(op->dwError, op->is_read);
             decode_results(
                 op->ec_out, op->bytes_out,
@@ -570,7 +610,7 @@ protected:
             capy::executor_ref ex = op->ex;
             // Once recycled, a concurrent initiation may refill the op.
             self->recycle_op(op);
-            dispatch_coro(ex, std::move(c)).resume();
+            return dispatch_coro(ex, std::move(c));
         }
     };
 
@@ -621,8 +661,7 @@ protected:
             std::lock_guard<win_mutex> lock(ops_mutex_);
             outstanding_ops_.push_back(op);
         }
-        start_io(*op, offset, param);
-        return std::noop_coroutine();
+        return start_io(*op, offset, param);
     }
 
     win_mutex ops_mutex_;

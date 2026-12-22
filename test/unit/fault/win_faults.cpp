@@ -267,7 +267,7 @@ struct win_common_faults
 
     void testStreamFileIoFails()
     {
-        io_context ioc(iocp);
+        io_context ioc(iocp, through_port());
         auto path = temp_path("winsf3");
         stream_file sf(ioc);
         BOOST_TEST(!sf.open(path, file_base::read_write | file_base::create));
@@ -337,7 +337,7 @@ struct win_common_faults
 
     void testRandomAccessFileFails()
     {
-        io_context ioc(iocp);
+        io_context ioc(iocp, through_port());
         auto path = temp_path("winraf");
         random_access_file rf(ioc);
         {
@@ -550,7 +550,12 @@ struct win_common_faults
             BOOST_TEST(!a.is_open() && !b.is_open());
         });
         // Adoption of the first descriptor fails; both are the
-        // library's to close.
+        // library's to close. A pair formed first answers the
+        // provider query the mode needs, so the fault reaches adoption.
+        {
+            local_stream_socket a(ioc), b(ioc);
+            BOOST_TEST(!connect_pair(a, b));
+        }
         expect_no_handle_leak([&] {
             local_stream_socket a(ioc), b(ioc);
             fault_scope f(sys::getsockopt, WSAENOTSOCK);

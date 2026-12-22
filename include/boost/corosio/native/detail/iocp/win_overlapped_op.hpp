@@ -193,9 +193,10 @@ struct overlapped_op
         dwError           = err;
     }
 
-    /** Write results to output parameters and resume coroutine, using a
-        previously snapshotted cancellation flag (caller already reset stop_cb). */
-    void invoke_handler(bool is_cancelled)
+    /** Write results to output parameters and return the coroutine to
+        resume, using a previously snapshotted cancellation flag (caller
+        already reset stop_cb). The op is not touched afterwards. */
+    std::coroutine_handle<> resume_handle(bool is_cancelled) noexcept
     {
         decode_results(
             ec_out, bytes_out, is_cancelled,
@@ -205,14 +206,40 @@ struct overlapped_op
 
         auto c = std::move(cont);
         auto e = ex;
-        dispatch_coro(e, std::move(c)).resume();
+        return dispatch_coro(e, std::move(c));
+    }
+
+    /** Write results to output parameters and return the coroutine to
+        resume. */
+    std::coroutine_handle<> resume_handle() noexcept
+    {
+        stop_cb.reset();
+        return resume_handle(cancelled.load(std::memory_order_acquire));
+    }
+
+    /** Write results to output parameters and resume coroutine, using a
+        previously snapshotted cancellation flag (caller already reset
+        stop_cb). */
+    void invoke_handler(bool is_cancelled)
+    {
+        resume_handle(is_cancelled).resume();
     }
 
     /** Write results to output parameters and resume coroutine. */
     void invoke_handler()
     {
-        stop_cb.reset();
-        invoke_handler(cancelled.load(std::memory_order_acquire));
+        resume_handle().resume();
+    }
+
+    /** Return the byte count of an operation that completed when issued.
+
+        The kernel writes the status block before the call returns, so it
+        is valid without the out-parameter the API asks overlapped
+        callers not to pass.
+    */
+    DWORD sync_bytes() const noexcept
+    {
+        return static_cast<DWORD>(InternalHigh);
     }
 };
 

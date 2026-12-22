@@ -26,6 +26,7 @@
 #include <boost/corosio/native/detail/iocp/win_wsa_init.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 #include <boost/corosio/native/detail/iocp/win_scheduler.hpp>
+#include <boost/corosio/native/detail/iocp/win_skip_on_success.hpp>
 #include <boost/corosio/native/detail/iocp/win_completion_key.hpp>
 
 #include <boost/corosio/native/detail/iocp/win_tcp_socket.hpp>
@@ -351,7 +352,13 @@ read_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    finish(op).resume();
+}
+
+inline std::coroutine_handle<>
+read_op::finish(read_op* op) noexcept
+{
+    return op->resume_handle();
 }
 
 // write_op completion handler
@@ -372,7 +379,13 @@ write_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    finish(op).resume();
+}
+
+inline std::coroutine_handle<>
+write_op::finish(write_op* op) noexcept
+{
+    return op->resume_handle();
 }
 
 // win_tcp_socket
@@ -399,6 +412,7 @@ win_tcp_socket::reuse() noexcept
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
     BOOST_COROSIO_ASSERT(family_ == AF_UNSPEC);
     BOOST_COROSIO_ASSERT(!bound_);
+    BOOST_COROSIO_ASSERT(!skip_on_success_);
     // A connect completing on another thread while the socket closed
     // can still have written these.
     local_endpoint_  = endpoint{};
@@ -410,11 +424,12 @@ win_tcp_socket::reuse() noexcept
 }
 
 inline void
-win_tcp_socket::set_socket(SOCKET s, int family) noexcept
+win_tcp_socket::set_socket(SOCKET s, int family, bool skip_on_success) noexcept
 {
-    socket_ = s;
-    family_ = family;
-    bound_  = (s != INVALID_SOCKET);
+    socket_          = s;
+    family_          = family;
+    bound_           = (s != INVALID_SOCKET);
+    skip_on_success_ = skip_on_success;
 }
 
 inline void
@@ -494,6 +509,13 @@ win_tcp_socket::connect(
         socket_, reinterpret_cast<sockaddr*>(&storage),
         static_cast<int>(addrlen), nullptr, 0, nullptr, &op);
 
+    // Rare enough that the result goes through the port.
+    if (result && skip_on_success_)
+    {
+        svc_.on_completion(&op, 0, 0);
+        return std::noop_coroutine();
+    }
+
     if (!result)
     {
         DWORD err = ::WSAGetLastError();
@@ -572,6 +594,9 @@ win_tcp_socket::read_some(
     int result = ::WSARecv(
         socket_, wsabufs, wsabuf_count, nullptr, &flags, &op, nullptr);
 
+    if (result == 0 && skip_on_success_)
+        return svc_.scheduler().complete_now(op, op.sync_bytes());
+
     if (result == SOCKET_ERROR)
     {
         DWORD err = ::WSAGetLastError();
@@ -645,6 +670,9 @@ win_tcp_socket::write_some(
 
     int result = ::WSASend(
         socket_, wsabufs, wsabuf_count, nullptr, 0, &op, nullptr);
+
+    if (result == 0 && skip_on_success_)
+        return svc_.scheduler().complete_now(op, op.sync_bytes());
 
     if (result == SOCKET_ERROR)
     {
@@ -730,8 +758,9 @@ win_tcp_socket::close_socket() noexcept
         afd_state_.clear_local();
     }
 
-    family_ = AF_UNSPEC;
-    bound_  = false;
+    family_          = AF_UNSPEC;
+    bound_           = false;
+    skip_on_success_ = false;
 
     // Clear cached endpoints
     local_endpoint_  = endpoint{};
@@ -793,6 +822,7 @@ win_tcp_socket::release_socket() noexcept
             afd_state_.clear_local();
             family_          = AF_UNSPEC;
             bound_           = false;
+            skip_on_success_ = false;
             local_endpoint_  = endpoint{};
             remote_endpoint_ = endpoint{};
         }
@@ -915,8 +945,10 @@ win_tcp_service::open_socket(
         return make_err(dwError);
     }
 
-    impl.socket_ = sock;
-    impl.family_ = family;
+    impl.socket_          = sock;
+    impl.family_          = family;
+    impl.skip_on_success_ = try_skip_on_success(
+        sched_.skip_on_success(), sock, family, SOCK_STREAM);
     return {};
 }
 
@@ -942,9 +974,6 @@ win_tcp_service::assign_socket(win_tcp_socket& impl, native_handle_type fd)
     if (proto_info.iSocketType != SOCK_STREAM)
         return make_err(WSAEPROTOTYPE);
 
-    if (has_skip_on_success(reinterpret_cast<HANDLE>(sock)))
-        return std::make_error_code(std::errc::operation_not_supported);
-
     HANDLE result = ::CreateIoCompletionPort(
         reinterpret_cast<HANDLE>(sock), static_cast<HANDLE>(iocp_), key_io, 0);
     if (result == nullptr)
@@ -952,6 +981,8 @@ win_tcp_service::assign_socket(win_tcp_socket& impl, native_handle_type fd)
 
     impl.socket_ = sock;
     impl.family_ = proto_info.iAddressFamily;
+    // An adopted socket keeps the mode it came with.
+    impl.skip_on_success_ = has_skip_on_success(reinterpret_cast<HANDLE>(sock));
 
     endpoint local_ep, remote_ep;
     sockaddr_storage local_storage{};
@@ -1130,9 +1161,6 @@ win_tcp_service::assign_acceptor_socket(
     if (proto_info.iSocketType != SOCK_STREAM)
         return make_err(WSAEPROTOTYPE);
 
-    if (has_skip_on_success(reinterpret_cast<HANDLE>(sock)))
-        return std::make_error_code(std::errc::operation_not_supported);
-
     HANDLE result = ::CreateIoCompletionPort(
         reinterpret_cast<HANDLE>(sock), static_cast<HANDLE>(iocp_), key_io, 0);
     if (result == nullptr)
@@ -1140,6 +1168,8 @@ win_tcp_service::assign_acceptor_socket(
 
     impl.socket_ = sock;
     impl.family_ = proto_info.iAddressFamily;
+    // An adopted socket keeps the mode it came with.
+    impl.skip_on_success_ = has_skip_on_success(reinterpret_cast<HANDLE>(sock));
 
     // AcceptEx sizes its address buffers from this cache, so an
     // unseeded endpoint breaks accepts on an adopted v6 listener.

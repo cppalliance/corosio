@@ -111,7 +111,8 @@ check_options([[maybe_unused]] io_context_options const& opts)
         throw std::invalid_argument("thread_pool_size must be at least 1");
 #endif
 #if BOOST_COROSIO_HAS_EPOLL || BOOST_COROSIO_HAS_KQUEUE || \
-    BOOST_COROSIO_HAS_SELECT || BOOST_COROSIO_HAS_URING
+    BOOST_COROSIO_HAS_SELECT || BOOST_COROSIO_HAS_URING || \
+    BOOST_COROSIO_HAS_IOCP
     // The scheduler narrows these to int.
     constexpr auto int_max =
         static_cast<unsigned>((std::numeric_limits<int>::max)());
@@ -198,7 +199,8 @@ make_threading_config(io_context_options const& opts)
 // Apply runtime tuning after construction. `concurrency_hint` is the effective
 // hint (normalized to 1 for lockless tiers). Budget heuristic: with default
 // budgets and hint > 1, disable the inline-completion fast path so multi-thread
-// runs post everything for cross-thread work-stealing.
+// runs post everything for cross-thread work-stealing. On IOCP that also keeps
+// an automatic skip-on-success mode off, since it pays only with a budget.
 void
 apply_scheduler_options(
     [[maybe_unused]] detail::scheduler& sched,
@@ -207,20 +209,34 @@ apply_scheduler_options(
 {
     sched.configure_threading(make_threading_config(opts));
 
+    // Detect "user kept the defaults" by comparing all three to the
+    // io_context-options-defined struct defaults.
+    [[maybe_unused]] io_context_options const defaults;
+    [[maybe_unused]] bool const budget_at_defaults =
+        opts.inline_budget_initial == defaults.inline_budget_initial &&
+        opts.inline_budget_max == defaults.inline_budget_max &&
+        opts.unassisted_budget == defaults.unassisted_budget;
+
+#if BOOST_COROSIO_HAS_IOCP
+    {
+        unsigned const budget = budget_at_defaults && concurrency_hint > 1
+            ? 0u
+            : opts.inline_budget_max;
+        bool const skip =
+            opts.skip_on_success == skip_on_success_mode::enabled ||
+            (opts.skip_on_success == skip_on_success_mode::automatic &&
+             budget > 0);
+        if (auto* win = dynamic_cast<detail::win_scheduler*>(&sched))
+            win->configure_completions(budget, skip);
+    }
+#endif
+
 #if BOOST_COROSIO_HAS_EPOLL || BOOST_COROSIO_HAS_KQUEUE || \
     BOOST_COROSIO_HAS_SELECT
     // dynamic_cast — when io_uring is also linked, the runtime probe may
     // have selected uring_scheduler instead of a reactor_scheduler.
     if (auto* reactor = dynamic_cast<detail::reactor_scheduler*>(&sched))
     {
-        // Detect "user kept the defaults" by comparing all three to the
-        // io_context-options-defined struct defaults.
-        io_context_options defaults;
-        bool budget_at_defaults =
-            opts.inline_budget_initial == defaults.inline_budget_initial &&
-            opts.inline_budget_max == defaults.inline_budget_max &&
-            opts.unassisted_budget == defaults.unassisted_budget;
-
         unsigned init = opts.inline_budget_initial;
         unsigned max  = opts.inline_budget_max;
         unsigned ua   = opts.unassisted_budget;

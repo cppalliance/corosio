@@ -378,22 +378,22 @@ need sector-aligned offsets, lengths, and buffers. A misaligned request
 fails with the kernel's error.
 
 While an overlapped type or a file type holds a handle, the handle is
-bound to the context's completion port. Every overlapped call on it
-queues a packet to that port. Do not issue your own overlapped I/O on
-it, such as `ConnectNamedPipe`, `WaitCommEvent`, or `DeviceIoControl`.
-The exception is an `OVERLAPPED` whose `hEvent` has its low-order bit
-set, which suppresses the packet. Connect a pipe server before
-`assign()`. A successful `release()` detaches the handle, which lifts
-the restriction. cpp:win_object_handle[] never binds to the completion port.
+bound to the context's completion port. An overlapped call on it queues
+a packet to that port. One that succeeds at once on a handle in
+`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode queues none. Do not issue
+your own overlapped I/O on it, such as `ConnectNamedPipe`,
+`WaitCommEvent`, or `DeviceIoControl`. The exception is an `OVERLAPPED`
+whose `hEvent` has its low-order bit set, which suppresses the packet.
+Connect a pipe server before `assign()`. A successful `release()`
+detaches the handle, which lifts the restriction.
+cpp:win_object_handle[] never binds to the completion port.
 
 [#windows-rejected]
 === What Is Rejected
 
 Each type checks a handle before `assign()` changes anything. The file
 types column covers cpp:stream_file[] and cpp:random_access_file[],
-which apply the same checks on Windows. A handle is in skip-on-success
-mode once `SetFileCompletionNotificationModes` has set
-`FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` on it.
+which apply the same checks on Windows.
 
 [cols="3,1,1,1,1"]
 |===
@@ -430,12 +430,6 @@ mode once `SetFileCompletionNotificationModes` has set
 | Not applicable
 
 | Socket
-| Rejected
-| Rejected
-| Rejected
-| Not applicable
-
-| Handle already in skip-on-success mode
 | Rejected
 | Rejected
 | Rejected
@@ -492,6 +486,12 @@ The object then keeps the handle. Call it again
 once the cancelled operations have completed. Detaching requires
 Windows 8.1 or later; on earlier versions `release()` on these types
 always reports `errc::operation_not_supported`.
+
+`assign()` accepts a handle on which `SetFileCompletionNotificationModes`
+has set `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, and leaves the mode as
+it finds it. A file the library opens may be put in the mode; see
+cpp:skip_on_success_mode[]. Detaching a handle takes it out of the
+mode, so a released handle never has it.
 
 === Waiting on Kernel Objects
 

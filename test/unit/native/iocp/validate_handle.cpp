@@ -113,14 +113,22 @@ struct win_validate_handle_test
             BOOST_TEST(rejects(d.get(), k));
     }
 
-    void testRejectsSkipCompletionPortOnSuccess()
+    // The adopter delivers a synchronous success itself, so the mode
+    // is no reason to refuse a handle.
+    void testAcceptsSkipCompletionPortOnSuccess()
     {
         test::temp_path p("skip_on_success");
         auto f = test::open_file(p.path, /*overlapped=*/true);
+        BOOST_TEST(!has_skip_on_success(f.get()));
         BOOST_TEST(::SetFileCompletionNotificationModes(
             f.get(), FILE_SKIP_COMPLETION_PORT_ON_SUCCESS));
-        for (auto k : all_kinds)
-            BOOST_TEST(rejects(f.get(), k));
+        BOOST_TEST(has_skip_on_success(f.get()));
+        BOOST_TEST(
+            !validate_overlapped_handle(f.get(), handle_kind::stream_file));
+        BOOST_TEST(!validate_overlapped_handle(
+            f.get(), handle_kind::random_access_file));
+        BOOST_TEST(!validate_overlapped_handle(
+            f.get(), handle_kind::random_access_handle));
     }
 
     void testConsoleRejectedEvenWhenOverlapped()
@@ -243,7 +251,7 @@ struct win_validate_handle_test
         testDiskFile();
         testDirectoryRejected();
         testConsoleRejectedEvenWhenOverlapped();
-        testRejectsSkipCompletionPortOnSuccess();
+        testAcceptsSkipCompletionPortOnSuccess();
         testInvalidHandles();
         testObjectEventKeepsSignal();
         testObjectSemaphoreKeepsCount();

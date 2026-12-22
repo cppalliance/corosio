@@ -93,7 +93,7 @@ struct pipe_pair
 };
 
 inline pipe_pair
-make_pipe_pair(bool message_mode = false)
+make_pipe_pair(bool message_mode = false, DWORD buffer_size = 4096)
 {
     auto const name = L"\\\\.\\pipe\\corosio_test_" + unique_suffix();
     DWORD const type = message_mode
@@ -105,7 +105,7 @@ make_pipe_pair(bool message_mode = false)
         name.c_str(),
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED |
             FILE_FLAG_FIRST_PIPE_INSTANCE,
-        type | PIPE_WAIT, 1, 4096, 4096, 0, nullptr));
+        type | PIPE_WAIT, 1, buffer_size, buffer_size, 0, nullptr));
     // Opening the client connects the instance; no ConnectNamedPipe.
     p.client = unique_handle(::CreateFileW(
         name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,

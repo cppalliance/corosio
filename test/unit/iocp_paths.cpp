@@ -339,9 +339,9 @@ struct iocp_paths_test
     }
 
     // A socket in skip-on-success mode queues no packet for a
-    // synchronous success, so every adopting type must refuse it and
-    // leave it with the caller.
-    void testAssignRejectsSkipOnSuccessSockets()
+    // synchronous success; every adopting type takes it and delivers
+    // such results itself.
+    void testAssignAdoptsSkipOnSuccessSockets()
     {
         io_context ioc(iocp);
 
@@ -354,24 +354,22 @@ struct iocp_paths_test
                 FILE_SKIP_COMPLETION_PORT_ON_SUCCESS));
             return s;
         };
-        auto refused = [](auto& obj, SOCKET s) {
-            BOOST_TEST(
-                obj.assign(static_cast<native_handle_type>(s)) ==
-                std::errc::operation_not_supported);
-            BOOST_TEST(!obj.is_open());
-            BOOST_TEST(::closesocket(s) == 0);
+        auto adopted = [](auto& obj, SOCKET s) {
+            BOOST_TEST(!obj.assign(static_cast<native_handle_type>(s)));
+            BOOST_TEST(obj.is_open());
+            obj.close();
         };
 
         tcp_socket t(ioc);
-        refused(t, skipping(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        adopted(t, skipping(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         tcp_acceptor ta(ioc);
-        refused(ta, skipping(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        adopted(ta, skipping(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         udp_socket u(ioc);
-        refused(u, skipping(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+        adopted(u, skipping(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
         local_stream_socket l(ioc);
-        refused(l, skipping(AF_UNIX, SOCK_STREAM, 0));
+        adopted(l, skipping(AF_UNIX, SOCK_STREAM, 0));
         local_stream_acceptor la(ioc);
-        refused(la, skipping(AF_UNIX, SOCK_STREAM, 0));
+        adopted(la, skipping(AF_UNIX, SOCK_STREAM, 0));
     }
 
     // A stop that lands while a wait is being started must still end
@@ -2285,7 +2283,7 @@ struct iocp_paths_test
         testStopCancelsLocalStreamOps();
         testStopCancelsAcceptorWaits();
         testAssignValidation();
-        testAssignRejectsSkipOnSuccessSockets();
+        testAssignAdoptsSkipOnSuccessSockets();
         testStopRacingWaitRegistration();
         testShutdownReceiveVariants();
         testZeroLengthUdpReceive();

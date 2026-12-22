@@ -508,6 +508,8 @@ public:
         validation, and the flag stays set after `release()`. Nothing
         else is altered, and an fd that fails validation is left
         untouched. On Windows the socket must be overlapped-capable.
+        Its `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode is left as it
+        is, and a socket already in the mode is accepted.
 
         Adoption does not verify listen state; @ref accept reports the
         error if the socket is not listening.

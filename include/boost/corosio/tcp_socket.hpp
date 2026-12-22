@@ -488,6 +488,8 @@ public:
         and the flag stays set after `release()`. Nothing else is
         altered, and an fd that fails validation is left untouched. On
         Windows the socket must be overlapped-capable.
+        Its `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode is left as it
+        is, and a socket already in the mode is accepted.
 
         The object must be closed. To replace a held socket, `close()`
         or `release()` it first.
@@ -521,6 +523,12 @@ public:
         port for good. Windows refuses to unbind a handle with I/O
         outstanding, so no context, this one included, can assign it
         afterwards. Its cancelled operations still complete normally.
+
+        @note With the IOCP backend, detaching the socket from the
+        completion port also takes it out of
+        `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode. Before Windows 8.1
+        it cannot be detached and keeps the mode; see
+        @ref skip_on_success_mode.
 
         @return The error code and the native handle.
 

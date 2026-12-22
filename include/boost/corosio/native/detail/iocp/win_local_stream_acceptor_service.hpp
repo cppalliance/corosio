@@ -145,7 +145,12 @@ local_stream_accept_op::do_complete(
             op->accepted_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
             reinterpret_cast<char*>(&op->listen_socket), sizeof(SOCKET));
 
-        op->peer_wrapper->set_socket(op->accepted_socket);
+        // An accepted socket does not inherit the listener's mode.
+        op->peer_wrapper->set_socket(
+            op->accepted_socket,
+            try_skip_on_success(
+                op->acceptor.socket_service().scheduler().skip_on_success(),
+                op->accepted_socket, AF_UNIX, SOCK_STREAM));
 
         sockaddr_storage local_storage{};
         int local_len = sizeof(local_storage);
@@ -203,6 +208,7 @@ inline void
 win_local_stream_acceptor::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
+    BOOST_COROSIO_ASSERT(!skip_on_success_);
     BOOST_COROSIO_ASSERT(local_endpoint_ == corosio::local_endpoint{});
     BOOST_COROSIO_ASSERT(!acc_.stop_cb);
     BOOST_COROSIO_ASSERT(afd_state_.quiescent());
@@ -285,7 +291,8 @@ win_local_stream_acceptor::close_socket() noexcept
         ::closesocket(socket_);
         socket_ = INVALID_SOCKET;
     }
-    local_endpoint_ = corosio::local_endpoint{};
+    skip_on_success_ = false;
+    local_endpoint_  = corosio::local_endpoint{};
 }
 
 inline std::coroutine_handle<>
@@ -357,6 +364,12 @@ win_local_stream_acceptor::accept(
         socket_, accepted, op.addr_buf, 0, addr_size, addr_size,
         &bytes_received, &op);
 
+    if (ok && skip_on_success_)
+    {
+        svc_.on_completion(&op, 0, 0);
+        return std::noop_coroutine();
+    }
+
     if (!ok)
     {
         DWORD err = ::WSAGetLastError();
@@ -389,8 +402,9 @@ win_local_stream_acceptor::release_socket() noexcept
         cancel();
         svc_.scheduler().afd_poller().close(afd_state_);
         dissociate_from_iocp(s);
-        socket_         = INVALID_SOCKET;
-        local_endpoint_ = corosio::local_endpoint{};
+        socket_          = INVALID_SOCKET;
+        skip_on_success_ = false;
+        local_endpoint_  = corosio::local_endpoint{};
     }
     return static_cast<native_handle_type>(s);
 }
