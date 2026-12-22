@@ -142,7 +142,7 @@ public:
         @return `true` if this thread runs this scheduler and had
             budget left; `false` otherwise.
     */
-    inline bool try_consume_inline_budget() const noexcept;
+    inline bool try_consume_inline_budget(DWORD bytes) const noexcept;
 
     /** Complete an operation that succeeded without queuing a packet.
 
@@ -164,7 +164,7 @@ public:
     template<class Op>
     std::coroutine_handle<> complete_now(Op& op, DWORD bytes) noexcept
     {
-        if (!try_consume_inline_budget())
+        if (!try_consume_inline_budget(bytes))
         {
             on_completion(&op, 0, bytes);
             return std::noop_coroutine();
@@ -300,6 +300,9 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE scheduler_context
 
     /// Inline completions left to the handler this thread is running.
     int inline_budget = 0;
+
+    /// Bytes the handler this thread is running may still transfer inline.
+    unsigned long inline_bytes = 0;
 };
 
 BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local scheduler_context*
@@ -311,7 +314,7 @@ struct thread_context_guard
     running_scheduler_guard running_;
 
     explicit thread_context_guard(win_scheduler const* ctx) noexcept
-        : frame_{ctx, context_stack, 0}
+        : frame_{ctx, context_stack, 0, 0}
         , running_(ctx)
     {
         context_stack = &frame_;
@@ -468,7 +471,7 @@ win_scheduler::running_in_this_thread() const noexcept
 }
 
 inline bool
-win_scheduler::try_consume_inline_budget() const noexcept
+win_scheduler::try_consume_inline_budget(DWORD bytes) const noexcept
 {
     if (inline_budget_max_ == 0)
         return false;
@@ -476,9 +479,12 @@ win_scheduler::try_consume_inline_budget() const noexcept
     {
         if (c->key == this)
         {
-            if (c->inline_budget <= 0)
+            // Long runs of large transfers leave the caches; past the
+            // byte allowance the result goes through the port.
+            if (c->inline_budget <= 0 || bytes > c->inline_bytes)
                 return false;
             --c->inline_budget;
+            c->inline_bytes -= bytes;
             return true;
         }
     }
@@ -762,6 +768,7 @@ win_scheduler::do_one(unsigned long timeout_ms, iocp::scheduler_context& frame)
     // Each dispatched handler starts with a full budget, which bounds
     // how long one chain of inline completions holds this thread.
     frame.inline_budget = inline_budget_max_;
+    frame.inline_bytes  = 256 * 1024;
 
     bool took_wake = false;
     std::size_t n  = do_one_wait(timeout_ms, took_wake);
