@@ -584,6 +584,33 @@ struct io_context_test
         BOOST_TEST(!ioc2.stopped());
     }
 
+    // Every backend takes every choice; only IOCP acts on it.
+    void testConstructionWithSkipOnSuccess()
+    {
+        BOOST_TEST(
+            io_context_options{}.skip_on_success ==
+            skip_on_success_mode::automatic);
+
+        for (auto m :
+             {skip_on_success_mode::automatic, skip_on_success_mode::enabled,
+              skip_on_success_mode::disabled})
+        {
+            io_context_options opts;
+            opts.skip_on_success = m;
+            io_context ioc(Backend, opts, 1);
+            BOOST_TEST(!ioc.stopped());
+        }
+    }
+
+    // The budget is range-checked whatever the backend.
+    void testInlineBudgetOutOfRange()
+    {
+        io_context_options budget;
+        budget.inline_budget_max =
+            static_cast<unsigned>((std::numeric_limits<int>::max)()) + 1u;
+        BOOST_TEST_THROWS(io_context(Backend, budget), std::invalid_argument);
+    }
+
     void testConstructionWithThreadPoolSize()
     {
         io_context_options opts;
@@ -1934,10 +1961,6 @@ struct io_context_test
             io_context(Backend, events_epoll), std::invalid_argument);
 #endif
 
-        io_context_options budget;
-        budget.inline_budget_max =
-            static_cast<unsigned>((std::numeric_limits<int>::max)()) + 1u;
-        BOOST_TEST_THROWS(io_context(Backend, budget), std::invalid_argument);
     }
 #endif
 
@@ -1981,6 +2004,8 @@ struct io_context_test
         testRunRestoresFrameAllocator();
         testConstructionWithOptions();
         testConstructionWithThreadPoolSize();
+        testConstructionWithSkipOnSuccess();
+        testInlineBudgetOutOfRange();
         testConstructionSingleThreaded();
         testConstructionUnsafeIo();
         testUnsafeIoDestroyedOnAnotherThread();

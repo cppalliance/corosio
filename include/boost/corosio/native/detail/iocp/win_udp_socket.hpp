@@ -49,6 +49,9 @@ struct send_to_op : overlapped_op
         std::uint32_t error);
     static void do_cancel_impl(overlapped_op* op) noexcept;
 
+    /// Decode the result and return the coroutine to resume.
+    static std::coroutine_handle<> finish(send_to_op* op) noexcept;
+
     explicit send_to_op(win_udp_socket& internal_) noexcept;
 };
 
@@ -67,6 +70,9 @@ struct recv_from_op : overlapped_op
         std::uint32_t bytes,
         std::uint32_t error);
     static void do_cancel_impl(overlapped_op* op) noexcept;
+
+    /// Decode the result and return the coroutine to resume.
+    static std::coroutine_handle<> finish(recv_from_op* op) noexcept;
 
     explicit recv_from_op(win_udp_socket& internal_) noexcept;
 };
@@ -100,6 +106,9 @@ struct udp_send_op : overlapped_op
         std::uint32_t error);
     static void do_cancel_impl(overlapped_op* op) noexcept;
 
+    /// Decode the result and return the coroutine to resume.
+    static std::coroutine_handle<> finish(udp_send_op* op) noexcept;
+
     explicit udp_send_op(win_udp_socket& internal_) noexcept;
 };
 
@@ -115,6 +124,9 @@ struct udp_recv_op : overlapped_op
         std::uint32_t bytes,
         std::uint32_t error);
     static void do_cancel_impl(overlapped_op* op) noexcept;
+
+    /// Decode the result and return the coroutine to resume.
+    static std::coroutine_handle<> finish(udp_recv_op* op) noexcept;
 
     explicit udp_recv_op(win_udp_socket& internal_) noexcept;
 };
@@ -150,6 +162,8 @@ class win_udp_socket final
     mutable win_mutex socket_mutex_;
     std::atomic<SOCKET> socket_{INVALID_SOCKET};
     int family_    = AF_UNSPEC;
+    // The socket queues no packet for an operation that succeeds at once.
+    bool skip_on_success_ = false;
     endpoint local_endpoint_;
     endpoint remote_endpoint_;
 

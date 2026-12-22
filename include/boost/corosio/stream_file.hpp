@@ -42,8 +42,10 @@ namespace boost::corosio {
     the scheduler. On Windows, true overlapped I/O is used via IOCP.
 
     On Windows, while the file is open, its handle is bound to the
-    execution context's completion port. Every overlapped call on the
-    handle queues a packet to that port. Do not issue your own
+    execution context's completion port. An overlapped call on the
+    handle queues a packet to that port. One that succeeds at once on a
+    handle in `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode queues none;
+    see @ref skip_on_success_mode. Do not issue your own
     overlapped I/O on `native_handle()` (`DeviceIoControl`,
     `ReadFile`) unless the `OVERLAPPED`'s `hEvent` has its low-order
     bit set, which suppresses the packet.
@@ -311,15 +313,15 @@ public:
         @return An error code describing the outcome.
             `error::already_open` if this object is open.
             `errc::bad_file_descriptor` if @p handle is invalid.
-            `errc::operation_not_supported` if a file object cannot
-            use it. On Windows, the rejected handles are a pipe, a
-            socket, a console, a directory, a handle opened without
-            `FILE_FLAG_OVERLAPPED`, or one
-            already in skip-completion-port-on-success mode. On
-            Windows, `errc::invalid_argument` when @p handle is
-            bound to another completion port. Any other failure is
-            the code reported by the system. Otherwise, the code is
-            empty.
+            `errc::operation_not_supported` if a file object cannot use
+            it. On Windows, the rejected handles are a pipe, a socket, a
+            console, a directory, or a handle opened without
+            `FILE_FLAG_OVERLAPPED`. A handle already in
+            `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode is accepted and
+            keeps it. On Windows, `errc::invalid_argument` when
+            @p handle is bound to another completion port. Any other
+            failure is the code reported by the system. Otherwise, the
+            code is empty.
 
         @par Exception Safety
         Throws nothing. On failure the object is unchanged and the

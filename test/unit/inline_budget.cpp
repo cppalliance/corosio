@@ -11,7 +11,8 @@
 // awaiting coroutine inline, rationed by a per-run budget. Once the
 // budget is spent the completion must instead be deferred through the
 // scheduler's completed-op queue. These tests pin the deferred path:
-// suite A disables the reactor budget outright via io_context_options,
+// suite A disables the reactor and IOCP budget outright via
+// io_context_options,
 // suite B drains the io_uring budget with long chains of synchronously
 // completing ops so the tail of each chain is forced through deferral.
 
@@ -212,6 +213,7 @@ struct budget_disabled_test
 
 COROSIO_REACTOR_BACKEND_TESTS(
     budget_disabled_test, "boost.corosio.budget_disabled")
+COROSIO_TEST_IOCP_(budget_disabled_test, "boost.corosio.budget_disabled")
 
 #if BOOST_COROSIO_HAS_URING
 

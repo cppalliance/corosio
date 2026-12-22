@@ -22,6 +22,8 @@
 #include <unistd.h>
 #elif BOOST_COROSIO_HAS_IOCP
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
+#include <boost/corosio/native/detail/iocp/win_scheduler.hpp>
+#include <boost/corosio/native/detail/iocp/win_skip_on_success.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +33,7 @@
 #include <new>
 #include <random>
 #include <string>
+#include <tuple>
 #include <thread>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -400,6 +403,16 @@ make_pair_sockets(SOCKET& a_sock, SOCKET& b_sock) noexcept
     return {};
 }
 
+// The pair is opened here rather than adopted from the caller, so each
+// socket takes the mode its own context chose. assign() keeps it.
+void
+apply_skip_on_success(local_stream_socket& s, SOCKET sock) noexcept
+{
+    auto const* sched = s.context().find_service<detail::win_scheduler>();
+    std::ignore       = detail::try_skip_on_success(
+        sched && sched->skip_on_success(), sock, AF_UNIX, SOCK_STREAM);
+}
+
 std::error_code
 assign_pair(
     local_stream_socket& a,
@@ -407,6 +420,9 @@ assign_pair(
     SOCKET a_sock,
     SOCKET b_sock) noexcept
 {
+    apply_skip_on_success(a, a_sock);
+    apply_skip_on_success(b, b_sock);
+
     if (auto ec = a.assign(static_cast<native_handle_type>(a_sock)))
     {
         ::closesocket(a_sock);

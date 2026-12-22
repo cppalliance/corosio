@@ -119,8 +119,8 @@ query_object() noexcept
 /** Check whether a handle is in skip-completion-port-on-success mode.
 
     Such a handle queues no packet for an operation that succeeds
-    synchronously, so an operation issued through a completion port
-    would never complete. The mode cannot be cleared.
+    synchronously, so the adopter must deliver that result itself.
+    The mode stays set until the handle is detached from its port.
 
     @param h The handle to inspect. Never read, written or waited on.
 
@@ -147,9 +147,7 @@ has_skip_on_success(HANDLE h) noexcept
 
     @return `bad_file_descriptor` for a null, invalid or closed
         handle; `operation_not_supported` for a console, a socket, a
-        synchronous-mode handle, a handle already in
-        skip-completion-port-on-success mode, a directory, a disk
-        handle adopted
+        synchronous-mode handle, a directory, a disk handle adopted
         by `win_stream_handle`, or a pipe adopted by a file type;
         otherwise an empty code. A missing `ntdll` entry point fails
         closed with `operation_not_supported`.
@@ -183,9 +181,6 @@ validate_overlapped_handle(HANDLE h, handle_kind kind) noexcept
     if (mode &
         (win_nt::file_synchronous_io_alert |
          win_nt::file_synchronous_io_nonalert))
-        return not_supported;
-
-    if (has_skip_on_success(h))
         return not_supported;
 
     // A failed query (volumes, some devices) means "not a directory".

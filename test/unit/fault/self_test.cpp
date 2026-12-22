@@ -1270,6 +1270,14 @@ struct self_test
         expect(sys::CancelIoEx, "CancelIoEx", [&] {
             return ::CancelIoEx(port, nullptr) == FALSE && err_is(test_err);
         });
+        expect(
+            sys::SetFileCompletionNotificationModes,
+            "SetFileCompletionNotificationModes", [&] {
+                return ::SetFileCompletionNotificationModes(
+                           port, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) ==
+                    FALSE &&
+                    err_is(test_err);
+            });
         expect(sys::CreateFileW, "CreateFileW", [&] {
             return ::CreateFileW(
                        L"nul", GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0,

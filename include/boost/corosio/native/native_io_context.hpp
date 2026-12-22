@@ -97,7 +97,7 @@ public:
         @throws std::invalid_argument If `opts.thread_pool_size` is
             less than 1 (POSIX), `opts.max_events_per_poll` is outside
             the range its member documents, or `opts.inline_budget_max`
-            exceeds `INT_MAX` (platforms with a reactor backend).
+            exceeds `INT_MAX`.
 
         @throws std::system_error If the backend's infrastructure
             could not be created.

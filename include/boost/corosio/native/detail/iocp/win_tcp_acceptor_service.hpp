@@ -147,7 +147,12 @@ accept_op::do_complete(
             op->accepted_socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
             reinterpret_cast<char*>(&op->listen_socket), sizeof(SOCKET));
 
-        op->peer_wrapper->set_socket(op->accepted_socket, op->accepted_family);
+        // An accepted socket does not inherit the listener's mode.
+        op->peer_wrapper->set_socket(
+            op->accepted_socket, op->accepted_family,
+            try_skip_on_success(
+                op->acceptor.socket_service().scheduler().skip_on_success(),
+                op->accepted_socket, op->accepted_family, SOCK_STREAM));
 
         // Parse local and remote endpoints in user space from AcceptEx's
         // output buffer via GetAcceptExSockaddrs, avoiding two kernel
@@ -228,6 +233,7 @@ win_tcp_acceptor::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
     BOOST_COROSIO_ASSERT(family_ == AF_UNSPEC);
+    BOOST_COROSIO_ASSERT(!skip_on_success_);
     BOOST_COROSIO_ASSERT(local_endpoint_ == endpoint{});
     BOOST_COROSIO_ASSERT(!acc_.stop_cb);
     BOOST_COROSIO_ASSERT(afd_state_.quiescent());
@@ -343,6 +349,12 @@ win_tcp_acceptor::accept(
         socket_, accepted, op.addr_buf, 0, addr_size, addr_size,
         &bytes_received, &op);
 
+    if (ok && skip_on_success_)
+    {
+        svc_.on_completion(&op, 0, 0);
+        return std::noop_coroutine();
+    }
+
     if (!ok)
     {
         DWORD err = ::WSAGetLastError();
@@ -416,7 +428,8 @@ win_tcp_acceptor::close_socket() noexcept
         socket_ = INVALID_SOCKET;
     }
 
-    family_ = AF_UNSPEC;
+    family_          = AF_UNSPEC;
+    skip_on_success_ = false;
 
     // Clear cached endpoint
     local_endpoint_ = endpoint{};
@@ -433,6 +446,7 @@ win_tcp_acceptor::release_socket() noexcept
         dissociate_from_iocp(s);
         socket_          = INVALID_SOCKET;
         family_          = AF_UNSPEC;
+        skip_on_success_ = false;
         local_endpoint_  = endpoint{};
     }
     return static_cast<native_handle_type>(s);

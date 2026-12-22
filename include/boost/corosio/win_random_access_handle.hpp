@@ -39,16 +39,15 @@ namespace boost::corosio {
 
 /** Drives an already-open overlapped Windows handle with caller-chosen offsets.
 
-    Wraps an overlapped handle whose I/O is positional. Examples
-    are a volume such as `C:` or a physical drive such as
-    `PhysicalDrive0`, opened by device path with
-    `FILE_FLAG_OVERLAPPED`. Any other overlapped handle works too,
-    unless it is a console, a directory, a socket, a
-    synchronous-mode handle, or one already in
-    skip-completion-port-on-success mode. The handle must come
-    from the caller; this type never creates one.
-    For regular files prefer @ref random_access_file, which also
-    offers `size()`, `resize()` and the sync operations.
+    Wraps an overlapped handle whose I/O is positional. Examples are a
+    volume such as `C:` or a physical drive such as `PhysicalDrive0`,
+    opened by device path with `FILE_FLAG_OVERLAPPED`. Any other
+    overlapped handle works too, unless it is a console, a directory, a
+    socket, or a synchronous-mode handle. One already in
+    `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode keeps it. The handle
+    must come from the caller; this type never creates one. For regular
+    files prefer @ref random_access_file, which also offers `size()`,
+    `resize()` and the sync operations.
 
     Overlapped pipes are accepted too. The kernel ignores the offset
     for them, so each operation reads or writes the stream in order
@@ -60,12 +59,14 @@ namespace boost::corosio {
     hands it back. It fails and keeps the handle while an operation
     is still in flight, or if Windows refuses the detach.
 
-    While the handle is bound to a completion port, every overlapped
-    call on it queues a packet to that port. Do not issue your own
-    overlapped I/O on it, such as `ConnectNamedPipe`, `WaitCommEvent`,
-    or `DeviceIoControl`. The exception is a call whose `OVERLAPPED`
-    has the low-order bit of `hEvent` set, which suppresses the
-    packet. Connect a pipe server before `assign()`.
+    While the handle is bound to a completion port, an overlapped call
+    on it queues a packet to that port. One that succeeds at once on a
+    handle in `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode queues none.
+    Do not issue your own overlapped I/O on it, such as
+    `ConnectNamedPipe`, `WaitCommEvent`, or `DeviceIoControl`. The
+    exception is a call whose `OVERLAPPED` has the low-order bit of
+    `hEvent` set, which suppresses the packet. Connect a pipe server
+    before `assign()`.
 
     @par Concurrency
     Any number of `read_some_at()` and `write_some_at()` operations
@@ -302,9 +303,8 @@ public:
             `errc::invalid_argument` when @p h is bound to another
             completion port. `errc::bad_file_descriptor` when @p h is
             null, invalid, or closed. `errc::operation_not_supported`
-            when @p h is a console, a socket, a directory, a
-            synchronous-mode handle, or one already in
-            skip-completion-port-on-success mode. It is also returned
+            when @p h is a console, a socket, a directory, or a
+            synchronous-mode handle. It is also returned
             when the handle's I/O mode cannot be queried. Otherwise
             the error the system reported, or an empty code.
 

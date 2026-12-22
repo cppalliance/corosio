@@ -67,9 +67,10 @@ include::example$snippets/4c2_configuration.cpp[tag=options_native,indent=0]
 
 | cpp:io_context_options::inline_budget_max[inline_budget_max]
 | 16
-| epoll, kqueue, select
+| all
 | Hard ceiling on adaptive inline budget ramp-up.  The budget
-  doubles each cycle it is fully consumed, up to this limit.
+  doubles each cycle it is fully consumed, up to this limit.  On
+  io_uring and IOCP it is a fixed budget per handler.
 
 | cpp:io_context_options::unassisted_budget[unassisted_budget]
 | 4
@@ -91,6 +92,12 @@ include::example$snippets/4c2_configuration.cpp[tag=options_native,indent=0]
   `unsafe_io` (per-descriptor I/O locks off), or `unsafe` (all locks
   off).  Governs the thread-safety contract.  See
   <<single-threaded-mode>> for the tiers and their restrictions.
+
+| cpp:io_context_options::skip_on_success[skip_on_success]
+| cpp:skip_on_success_mode[skip_on_success_mode::automatic]
+| IOCP
+| Whether handles the context opens skip the completion port when an
+  operation succeeds at once.  See <<skip-on-success>>.
 
 | cpp:io_context_options::enable_sqpoll[enable_sqpoll]
 | false
@@ -120,13 +127,12 @@ Options that do not apply to the active backend are silently ignored,
 except for three that are validated.
 On POSIX, a cpp:io_context_options::thread_pool_size[thread_pool_size]
 less than `1` causes construction to throw `std::invalid_argument`.
-On platforms with an epoll, kqueue, or select I/O backend, the other two
-are checked even if another backend is active. Construction throws
-`std::invalid_argument` when
-cpp:io_context_options::max_events_per_poll[max_events_per_poll] is
-outside `[ 1, INT_MAX ]` or
+On every platform, construction throws `std::invalid_argument` when
 cpp:io_context_options::inline_budget_max[inline_budget_max] exceeds
-`INT_MAX`.
+`INT_MAX`. On platforms with an epoll, kqueue, or select I/O backend,
+it also throws when
+cpp:io_context_options::max_events_per_poll[max_events_per_poll] is
+outside `[ 1, INT_MAX ]`, even if another backend is active.
 Where epoll is available, `max_events_per_poll` must also not exceed
 `INT_MAX / sizeof(epoll_event)`, the most events one epoll wait accepts.
 
@@ -170,7 +176,48 @@ That disables the inline fast path. Multi-thread workloads benefit from
 cross-thread
 work-stealing, which "post-everything" mode enables.  Setting any
 budget field to a non-default value disables the override.
+The override applies to IOCP as well.
 ====
+
+[#skip-on-success]
+=== Skip-on-Success Mode (cpp:io_context_options::skip_on_success[skip_on_success])
+
+On IOCP, every overlapped operation normally queues a completion packet
+to the port, even one that succeeded as soon as it was issued. A handle
+in `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode queues no packet for
+such an operation, so the context delivers the result itself. Within
+the budget above it resumes the coroutine inline; once the budget is
+spent it queues the result to the port.
+
+The context puts its sockets, accepted connections, files, and both ends
+of cpp:connect_pair[] in the mode. Listeners never get it. A socket
+whose provider does not return IFS handles never gets it. A handle
+adopted with `assign()` keeps whatever mode it came with.
+
+[cols="1,3"]
+|===
+| Choice | Behavior
+
+| `automatic` (default)
+| Set the mode only while the inline budget is above zero. With no
+  budget a result that skipped the port would be queued to it anyway,
+  at the cost of an extra system call.
+
+| `enabled`
+| Set the mode on every socket, accepted connection, and file the
+  context opens, whatever the budget.
+
+| `disabled`
+| Never set the mode.
+|===
+
+The mode belongs to the socket or file, not to the handle. A duplicate
+made with `DuplicateHandle` or `WSADuplicateSocket` shares it while the
+context still holds the original. Code that waits for a packet after an
+operation that succeeds at once waits forever. `release()` takes the
+handle out of the mode as it detaches it from the port. Before Windows
+8.1 a socket cannot be detached and keeps the mode. Choose `disabled`
+when handles reach code that does not expect the mode.
 
 === Thread Pool Size (cpp:io_context_options::thread_pool_size[thread_pool_size])
 

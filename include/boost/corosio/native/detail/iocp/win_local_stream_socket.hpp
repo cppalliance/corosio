@@ -66,6 +66,9 @@ struct local_stream_read_op : overlapped_op
         std::uint32_t error);
     static void do_cancel_impl(overlapped_op* op) noexcept;
 
+    /// Decode the result and return the coroutine to resume.
+    static std::coroutine_handle<> finish(local_stream_read_op* op) noexcept;
+
     explicit local_stream_read_op(win_local_stream_socket& internal_) noexcept;
 };
 
@@ -81,6 +84,9 @@ struct local_stream_write_op : overlapped_op
         std::uint32_t bytes,
         std::uint32_t error);
     static void do_cancel_impl(overlapped_op* op) noexcept;
+
+    /// Decode the result and return the coroutine to resume.
+    static std::coroutine_handle<> finish(local_stream_write_op* op) noexcept;
 
     explicit local_stream_write_op(win_local_stream_socket& internal_) noexcept;
 };
@@ -111,6 +117,8 @@ class win_local_stream_socket final
     mutable win_mutex socket_mutex_;
     std::atomic<SOCKET> socket_{INVALID_SOCKET};
     bool bound_    = false;
+    // The socket queues no packet for an operation that succeeds at once.
+    bool skip_on_success_ = false;
     corosio::local_endpoint local_endpoint_;
     corosio::local_endpoint remote_endpoint_;
 
@@ -190,7 +198,7 @@ public:
 
     /// Used by the acceptor's `local_stream_accept_op` to finish
     /// setting up the peer.
-    void set_socket(SOCKET s) noexcept;
+    void set_socket(SOCKET s, bool skip_on_success = false) noexcept;
     void set_endpoints(
         corosio::local_endpoint local, corosio::local_endpoint remote) noexcept;
 

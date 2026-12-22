@@ -1456,10 +1456,13 @@ struct random_access_file_test
     void testFileReleaseWithPendingFailsAndKeeps()
     {
         // A read is in flight until the run loop dequeues its packet,
-        // even when the disk finished it at once. poll_one() starts the
-        // reader, which issues the read, and stops there.
+        // even when the disk finished it at once, unless the file skips
+        // the port on success: the mode is off here. poll_one() starts
+        // the reader, which issues the read, and stops there.
         temp_file tmp("raf_relbusy_", "hello");
-        io_context a(Backend);
+        io_context_options through_port;
+        through_port.skip_on_success = skip_on_success_mode::disabled;
+        io_context a(Backend, through_port);
         io_context b(Backend);
         random_access_file fa(a);
         random_access_file fb(b);

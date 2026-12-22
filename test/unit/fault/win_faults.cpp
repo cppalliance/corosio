@@ -550,7 +550,12 @@ struct win_common_faults
             BOOST_TEST(!a.is_open() && !b.is_open());
         });
         // Adoption of the first descriptor fails; both are the
-        // library's to close.
+        // library's to close. A pair formed first answers the
+        // provider query the mode needs, so the fault reaches adoption.
+        {
+            local_stream_socket a(ioc), b(ioc);
+            BOOST_TEST(!connect_pair(a, b));
+        }
         expect_no_handle_leak([&] {
             local_stream_socket a(ioc), b(ioc);
             fault_scope f(sys::getsockopt, WSAENOTSOCK);
