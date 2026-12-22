@@ -179,15 +179,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: linux
-            labels: '["self-hosted", "Linux", "X64"]'
-            backends: "epoll uring"
           - platform: windows
             labels: '["self-hosted", "Windows", "X64"]'
             backends: "iocp"
-          - platform: macos
-            labels: '["self-hosted", "macOS", "ARM64"]'
-            backends: "kqueue"
     name: bench-${{ matrix.platform }}
     runs-on: ${{ fromJSON(matrix.labels) }}
     timeout-minutes: 150
@@ -310,7 +304,7 @@ jobs:
       - name: Build head and base
         run: |
           set -e
-          for side in head base; do
+          for side in head; do
             cmake -S "ws/$side" -B "build-$side" \
               -DCMAKE_BUILD_TYPE=Release \
               -DBOOST_COROSIO_BUILD_BENCH=ON \
@@ -325,99 +319,35 @@ jobs:
         id: bins
         run: |
           set -e
-          for side in head base; do
+          for side in head; do
             bin=$(find "build-$side/bench" -type f \
                     \( -name corosio_bench -o -name corosio_bench.exe \) | head -1)
             test -n "$bin"
             echo "$side=$bin" >> "$GITHUB_OUTPUT"
           done
 
-      - name: Run interleaved benchmarks
+      - name: Run inline-completion sweep
+        env:
+          COROSIO_BIN: ${{ steps.bins.outputs.head }}
         run: |
           set -e
-          cat_flag=""
-          if [ -n "$BENCH_CATEGORY" ]; then
-            cat_flag="--category $BENCH_CATEGORY"
-          fi
+          variants="off:skip=0 pr: post:skip=1,budget=0 w16k:wmax=16384 r16k:rmax=16384 w16k_r64k:wmax=16384,rmax=65536 bytecap256k:bytecap=262144"
           for i in $(seq 1 "$BENCH_ITERATIONS"); do
-            # ABBA: odd iterations base first, even iterations head first
-            if [ $((i % 2)) -eq 1 ]; then order="base head"; else order="head base"; fi
-            for side in $order; do
-              if [ "$side" = base ]; then bin="${{ steps.bins.outputs.base }}";
-              else bin="${{ steps.bins.outputs.head }}"; fi
-              for b in ${{ matrix.backends }}; do
-                "$bin" --library corosio --backend "$b" \
-                  --duration "$BENCH_DURATION" $cat_flag \
-                  --output "results/$side-$b-$i.json"
+            list=$variants
+            # reverse the order on even iterations
+            if [ $((i % 2)) -eq 0 ]; then list=$(echo $variants | tr ' ' '\n' | tac | tr '\n' ' '); fi
+            for v in $list; do
+              name=${v%%:*}; cfg=${v#*:}
+              for cat in socket_throughput socket_latency http_server; do
+                COROSIO_IOCP_SWEEP="$cfg" "$COROSIO_BIN" --library corosio --backend iocp \
+                  --duration "$BENCH_DURATION" --category "$cat" \
+                  --output "results/$name-$cat-$i.json"
               done
             done
           done
-
-      - name: Summarize
-        run: |
-          python3 ws/tools/.github/bench/compare.py summarize \
-            --platform "${{ matrix.platform }}" \
-            --input-dir results \
-            --output results/summary.json \
-            --mode "${{ needs.gate.outputs.mode }}"
 
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ matrix.platform }}
           path: results/
-
-  report:
-    needs: [gate, bench]
-    # !cancelled(): still report when a bench job fails (partial results are
-    # useful), but never when the run is canceled — a superseded run must not
-    # overwrite the previous good comment with "no results".
-    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.gate.outputs.run == 'true' }}
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      pull-requests: write
-    steps:
-      - name: Checkout tools (for compare.py)
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.gate.outputs.tools_sha }}
-          persist-credentials: false
-
-      - name: Download summaries
-        uses: actions/download-artifact@v4
-        with:
-          pattern: bench-*
-          path: artifacts
-
-      - name: Build report
-        run: |
-          python3 .github/bench/compare.py report \
-            --summaries artifacts \
-            --expect linux,windows,macos \
-            --base-sha "${{ needs.gate.outputs.base_sha }}" \
-            --head-sha "${{ needs.gate.outputs.head_sha }}" \
-            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-            --output comment.md
-
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ needs.gate.outputs.pr }}
-        run: |
-          set -e
-          if [ -z "$PR" ]; then
-            cat comment.md >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          marker="<!-- corosio-bench-report -->"
-          cid=$(gh api "repos/${{ github.repository }}/issues/$PR/comments?per_page=100" \
-                  --jq "[.[] | select(.user.login == \"github-actions[bot]\")
-                             | select(.body | startswith(\"$marker\"))] | first | .id // empty")
-          if [ -n "$cid" ]; then
-            gh api -X PATCH "repos/${{ github.repository }}/issues/comments/$cid" \
-              -F body=@comment.md
-          else
-            gh api "repos/${{ github.repository }}/issues/$PR/comments" \
-              -F body=@comment.md
-          fi

@@ -36,6 +36,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <memory>
@@ -129,6 +131,39 @@ public:
     {
         inline_budget_max_ = static_cast<int>(budget_max);
         skip_on_success_   = skip_on_success;
+        apply_sweep_env();
+    }
+
+    // EXPERIMENT ONLY: COROSIO_IOCP_SWEEP="skip=0,budget=16,wmax=N,rmax=N,bytecap=N"
+    void apply_sweep_env() noexcept
+    {
+        char buf[256];
+        DWORD n = ::GetEnvironmentVariableA("COROSIO_IOCP_SWEEP", buf, sizeof(buf));
+        if (n == 0 || n >= sizeof(buf))
+            return;
+        char* p = buf;
+        while (*p)
+        {
+            char* key = p;
+            while (*p && *p != '=')
+                ++p;
+            if (!*p)
+                break;
+            *p++ = 0;
+            unsigned long v = std::strtoul(p, &p, 10);
+            if (*p == ',')
+                ++p;
+            if (!std::strcmp(key, "skip"))
+                skip_on_success_ = v != 0;
+            else if (!std::strcmp(key, "budget"))
+                inline_budget_max_ = static_cast<int>(v);
+            else if (!std::strcmp(key, "wmax"))
+                inline_write_max_ = v;
+            else if (!std::strcmp(key, "rmax"))
+                inline_read_max_ = v;
+            else if (!std::strcmp(key, "bytecap"))
+                inline_bytes_max_ = v;
+        }
     }
 
     /// Return true if services should set skip-on-success on handles they open.
@@ -142,7 +177,8 @@ public:
         @return `true` if this thread runs this scheduler and had
             budget left; `false` otherwise.
     */
-    inline bool try_consume_inline_budget() const noexcept;
+    inline bool
+    try_consume_inline_budget(DWORD bytes, bool is_read) const noexcept;
 
     /** Complete an operation that succeeded without queuing a packet.
 
@@ -164,7 +200,7 @@ public:
     template<class Op>
     std::coroutine_handle<> complete_now(Op& op, DWORD bytes) noexcept
     {
-        if (!try_consume_inline_budget())
+        if (!try_consume_inline_budget(bytes, op.is_read))
         {
             on_completion(&op, 0, bytes);
             return std::noop_coroutine();
@@ -229,6 +265,9 @@ private:
     // io_context_options, with the automatic mode they imply.
     bool skip_on_success_  = true;
     int inline_budget_max_ = 16;
+    unsigned long inline_write_max_ = 0xFFFFFFFFul;
+    unsigned long inline_read_max_  = 0xFFFFFFFFul;
+    unsigned long inline_bytes_max_ = 0xFFFFFFFFul;
 
     BOOST_COROSIO_MSVC_WARNING_PUSH
     BOOST_COROSIO_MSVC_WARNING_DISABLE(
@@ -300,6 +339,7 @@ struct BOOST_COROSIO_SYMBOL_VISIBLE scheduler_context
 
     /// Inline completions left to the handler this thread is running.
     int inline_budget = 0;
+    unsigned long inline_bytes = 0;
 };
 
 BOOST_COROSIO_SYMBOL_VISIBLE inline thread_local scheduler_context*
@@ -311,7 +351,7 @@ struct thread_context_guard
     running_scheduler_guard running_;
 
     explicit thread_context_guard(win_scheduler const* ctx) noexcept
-        : frame_{ctx, context_stack, 0}
+        : frame_{ctx, context_stack, 0, 0}
         , running_(ctx)
     {
         context_stack = &frame_;
@@ -468,17 +508,21 @@ win_scheduler::running_in_this_thread() const noexcept
 }
 
 inline bool
-win_scheduler::try_consume_inline_budget() const noexcept
+win_scheduler::try_consume_inline_budget(
+    DWORD bytes, bool is_read) const noexcept
 {
     if (inline_budget_max_ == 0)
+        return false;
+    if (bytes > (is_read ? inline_read_max_ : inline_write_max_))
         return false;
     for (auto* c = iocp::context_stack; c != nullptr; c = c->next)
     {
         if (c->key == this)
         {
-            if (c->inline_budget <= 0)
+            if (c->inline_budget <= 0 || bytes > c->inline_bytes)
                 return false;
             --c->inline_budget;
+            c->inline_bytes -= bytes;
             return true;
         }
     }
@@ -762,6 +806,7 @@ win_scheduler::do_one(unsigned long timeout_ms, iocp::scheduler_context& frame)
     // Each dispatched handler starts with a full budget, which bounds
     // how long one chain of inline completions holds this thread.
     frame.inline_budget = inline_budget_max_;
+    frame.inline_bytes  = inline_bytes_max_;
 
     bool took_wake = false;
     std::size_t n  = do_one_wait(timeout_ms, took_wake);
@@ -1048,6 +1093,7 @@ inline win_scheduler::win_scheduler(
     if (iocp_ == nullptr)
         detail::throw_system_error(make_err(::GetLastError()));
 
+    apply_sweep_env();
     try
     {
         afd_poller_ = std::make_unique<win_afd_poller>(*this);
