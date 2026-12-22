@@ -25,6 +25,9 @@ include::example$snippets/4j_resolver.cpp[tag=assume]
 
 == Overview
 
+A resolver turns a host name and a service name into a list of endpoints.
+This example resolves `www.example.com` for HTTPS and prints each endpoint:
+
 [source,cpp]
 ----
 include::example$snippets/4j_resolver.cpp[tag=overview,indent=0]
