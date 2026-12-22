@@ -25,6 +25,9 @@ include::example$snippets/4i_signals.cpp[tag=assume]
 
 == Overview
 
+A signal set holds the signals a program handles. Awaiting `wait()` suspends
+the coroutine until one of those signals arrives, then yields its number:
+
 [source,cpp]
 ----
 include::example$snippets/4i_signals.cpp[tag=overview,indent=0]
