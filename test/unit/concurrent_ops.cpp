@@ -169,7 +169,9 @@ struct concurrent_ops_test
         caller a, b;
         std::string received;
 
-        io_context ioc(Backend);
+        // On IOCP the first write's packet must still be queued for the
+        // second to overlap it, so the mode is off.
+        io_context ioc(Backend, test::through_port(), 1);
         auto ex       = ioc.get_executor();
         auto [s1, s2] = test::must(test::make_socket_pair(ioc));
 

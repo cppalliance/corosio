@@ -168,6 +168,8 @@ using proc_t = void (*)();
       (HANDLE port, DWORD bytes, ULONG_PTR key, LPOVERLAPPED ov),              \
       (port, bytes, key, ov))                                                  \
     X(CancelIoEx, BOOL, FALSE, WINAPI, (HANDLE h, LPOVERLAPPED ov), (h, ov))   \
+    X(SetFileCompletionNotificationModes, BOOL, FALSE, WINAPI,                 \
+      (HANDLE h, UCHAR flags), (h, flags))                                     \
     X(CloseHandle, BOOL, FALSE, WINAPI, (HANDLE h), (h))                       \
     X(CreateFileW, HANDLE, INVALID_HANDLE_VALUE, WINAPI,                       \
       (LPCWSTR name, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,      \

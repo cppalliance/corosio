@@ -416,24 +416,23 @@ win_file_service::open_file(
         }
     }
 
-    auto& internal   = *static_cast<win_stream_file&>(impl).get_internal();
-    internal.handle_ = h;
-    internal.offset_.store(0, std::memory_order_release);
-
     // Handle append: seek to end
+    std::uint64_t offset = 0;
     if (mode & file_base::append)
     {
         LARGE_INTEGER sz;
         if (!::GetFileSizeEx(h, &sz))
         {
-            DWORD err        = ::GetLastError();
-            internal.handle_ = INVALID_HANDLE_VALUE;
+            DWORD err = ::GetLastError();
             ::CloseHandle(h);
             return make_err(err);
         }
-        internal.offset_.store(
-            static_cast<std::uint64_t>(sz.QuadPart), std::memory_order_release);
+        offset = static_cast<std::uint64_t>(sz.QuadPart);
     }
+
+    auto& internal = *static_cast<win_stream_file&>(impl).get_internal();
+    internal.set_opened_handle(h);
+    internal.offset_.store(offset, std::memory_order_release);
 
     return {};
 }

@@ -1484,13 +1484,14 @@ struct local_stream_socket_test
     // Destroy the io_context with a write completion already queued.
     // Only the proactor backends reach that state: a POSIX write to a
     // socket with room finishes in the initiator, so there the scope
-    // ends with nothing outstanding and the test is a no-op.
+    // ends with nothing outstanding and the test is a no-op. IOCP gets
+    // there only with skip-on-success mode off.
     void testDestroyWithQueuedWrite()
     {
         int resumed        = 0;
         int before_destroy = 0;
         {
-            io_context ioc(Backend);
+            io_context ioc(Backend, test::through_port(), 1);
             auto ex = ioc.get_executor();
             local_stream_socket a1(ioc), b1(ioc), a2(ioc), b2(ioc);
             if (auto ec = connect_pair(a1, b1))

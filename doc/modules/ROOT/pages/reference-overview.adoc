@@ -47,7 +47,7 @@ See xref:4.guide/4c.io-context.adoc[I/O Context] and xref:4.guide/4c2.configurat
 | cpp:io_context[], cpp:io_context_options[], cpp:epoll_t[], cpp:kqueue_t[], cpp:iocp_t[], cpp:select_t[], cpp:uring_t[]
 
 | Enum Types
-| cpp:locking_mode[]
+| cpp:locking_mode[], cpp:skip_on_success_mode[]
 
 | Variables
 | cpp:epoll[], cpp:kqueue[], cpp:iocp[], cpp:select[], cpp:uring[]

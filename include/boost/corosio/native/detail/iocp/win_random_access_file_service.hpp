@@ -373,7 +373,7 @@ win_random_access_file_service::open_file(
     }
 
     auto& internal = *static_cast<win_random_access_file&>(impl).get_internal();
-    internal.handle_ = h;
+    internal.set_opened_handle(h);
 
     return {};
 }

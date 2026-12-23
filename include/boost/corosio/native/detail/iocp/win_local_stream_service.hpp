@@ -19,6 +19,7 @@
 #include <boost/corosio/detail/local_stream_service.hpp>
 
 #include <boost/corosio/native/detail/iocp/win_dissociate.hpp>
+#include <boost/corosio/native/detail/iocp/win_skip_on_success.hpp>
 #include <boost/corosio/native/detail/iocp/win_validate_handle.hpp>
 #include <boost/corosio/native/detail/iocp/win_local_stream_acceptor.hpp>
 #include <boost/corosio/native/detail/iocp/win_local_stream_socket.hpp>
@@ -257,7 +258,13 @@ local_stream_read_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    finish(op).resume();
+}
+
+inline std::coroutine_handle<>
+local_stream_read_op::finish(local_stream_read_op* op) noexcept
+{
+    return op->resume_handle();
 }
 
 // ============================================================
@@ -280,7 +287,13 @@ local_stream_write_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    finish(op).resume();
+}
+
+inline std::coroutine_handle<>
+local_stream_write_op::finish(local_stream_write_op* op) noexcept
+{
+    return op->resume_handle();
 }
 
 // ============================================================
@@ -303,6 +316,7 @@ win_local_stream_socket::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
     BOOST_COROSIO_ASSERT(!bound_);
+    BOOST_COROSIO_ASSERT(!skip_on_success_);
     // A connect completing on another thread while the socket closed
     // can still have written these.
     local_endpoint_  = corosio::local_endpoint{};
@@ -314,10 +328,11 @@ win_local_stream_socket::reuse() noexcept
 }
 
 inline void
-win_local_stream_socket::set_socket(SOCKET s) noexcept
+win_local_stream_socket::set_socket(SOCKET s, bool skip_on_success) noexcept
 {
-    socket_ = s;
-    bound_  = (s != INVALID_SOCKET);
+    socket_          = s;
+    bound_           = (s != INVALID_SOCKET);
+    skip_on_success_ = skip_on_success;
 }
 
 inline void
@@ -379,6 +394,13 @@ win_local_stream_socket::connect(
     BOOL result = connect_ex(
         socket_, reinterpret_cast<sockaddr*>(&storage),
         static_cast<int>(addrlen), nullptr, 0, nullptr, &op);
+
+    // Rare enough that the result goes through the port.
+    if (result && skip_on_success_)
+    {
+        svc_.on_completion(&op, 0, 0);
+        return std::noop_coroutine();
+    }
 
     if (!result)
     {
@@ -454,6 +476,9 @@ win_local_stream_socket::read_some(
     int result = ::WSARecv(
         socket_, wsabufs, wsabuf_count, nullptr, &flags, &op, nullptr);
 
+    if (result == 0 && skip_on_success_)
+        return svc_.scheduler().complete_now(op, op.sync_bytes());
+
     if (result == SOCKET_ERROR)
     {
         DWORD err = ::WSAGetLastError();
@@ -523,6 +548,9 @@ win_local_stream_socket::write_some(
 
     int result = ::WSASend(
         socket_, wsabufs, wsabuf_count, nullptr, 0, &op, nullptr);
+
+    if (result == 0 && skip_on_success_)
+        return svc_.scheduler().complete_now(op, op.sync_bytes());
 
     if (result == SOCKET_ERROR)
     {
@@ -600,6 +628,7 @@ win_local_stream_socket::close_socket() noexcept
     }
 
     bound_           = false;
+    skip_on_success_ = false;
     local_endpoint_  = corosio::local_endpoint{};
     remote_endpoint_ = corosio::local_endpoint{};
 }
@@ -659,6 +688,7 @@ win_local_stream_socket::release_socket() noexcept
             socket_.store(INVALID_SOCKET, std::memory_order_relaxed);
             afd_state_.clear_local();
             bound_           = false;
+            skip_on_success_ = false;
             local_endpoint_  = corosio::local_endpoint{};
             remote_endpoint_ = corosio::local_endpoint{};
         }
@@ -790,15 +820,14 @@ win_local_stream_service::assign_socket(
     if (proto_info.iSocketType != SOCK_STREAM)
         return make_err(WSAEPROTOTYPE);
 
-    if (has_skip_on_success(reinterpret_cast<HANDLE>(s)))
-        return std::make_error_code(std::errc::operation_not_supported);
-
     HANDLE result = ::CreateIoCompletionPort(
         reinterpret_cast<HANDLE>(s), static_cast<HANDLE>(iocp_), key_io, 0);
     if (result == nullptr)
         return make_err(::GetLastError());
 
     sock.socket_ = s;
+    // An adopted socket keeps the mode it came with.
+    sock.skip_on_success_ = has_skip_on_success(reinterpret_cast<HANDLE>(s));
 
     sockaddr_storage local{};
     int local_len = sizeof(local);
@@ -843,6 +872,8 @@ win_local_stream_service::open_socket_internal(
     }
 
     impl.socket_ = sock;
+    impl.skip_on_success_ =
+        try_skip_on_success(sched_.skip_on_success(), sock, family, type);
     return {};
 }
 
@@ -948,15 +979,14 @@ win_local_stream_service::assign_acceptor_socket(
     if (proto_info.iSocketType != SOCK_STREAM)
         return make_err(WSAEPROTOTYPE);
 
-    if (has_skip_on_success(reinterpret_cast<HANDLE>(sock)))
-        return std::make_error_code(std::errc::operation_not_supported);
-
     HANDLE result = ::CreateIoCompletionPort(
         reinterpret_cast<HANDLE>(sock), static_cast<HANDLE>(iocp_), key_io, 0);
     if (result == nullptr)
         return make_err(::GetLastError());
 
     impl.socket_ = sock;
+    // An adopted socket keeps the mode it came with.
+    impl.skip_on_success_ = has_skip_on_success(reinterpret_cast<HANDLE>(sock));
 
     sockaddr_storage local{};
     int local_len = sizeof(local);

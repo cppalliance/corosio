@@ -1902,13 +1902,14 @@ struct tcp_socket_test
 
     // Destroy the io_context with a write completion already queued.
     // The loop dispatches one handler, so any completion that arrived
-    // with it is left for the scheduler's shutdown to drain.
+    // with it is left for the scheduler's shutdown to drain. On IOCP the
+    // writes must queue their packets, so the mode is off.
     void testDestroyWithQueuedWrite()
     {
         int resumed        = 0;
         int before_destroy = 0;
         {
-            io_context ioc(Backend);
+            io_context ioc(Backend, test::through_port(), 1);
             auto ex = ioc.get_executor();
             auto [a1, b1] = test::must(
                 test::make_socket_pair<tcp_socket, tcp_acceptor, false>(ioc));

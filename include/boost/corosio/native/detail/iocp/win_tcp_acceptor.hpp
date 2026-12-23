@@ -82,6 +82,8 @@ class win_tcp_acceptor final
     win_afd_state afd_state_;
     SOCKET socket_ = INVALID_SOCKET;
     int family_    = AF_UNSPEC;
+    // Set only on an adopted listener that came in the mode.
+    bool skip_on_success_ = false;
     endpoint local_endpoint_;
 
 public:

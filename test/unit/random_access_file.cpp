@@ -1456,10 +1456,11 @@ struct random_access_file_test
     void testFileReleaseWithPendingFailsAndKeeps()
     {
         // A read is in flight until the run loop dequeues its packet,
-        // even when the disk finished it at once. poll_one() starts the
-        // reader, which issues the read, and stops there.
+        // even when the disk finished it at once, unless the file skips
+        // the port on success: the mode is off here. poll_one() starts
+        // the reader, which issues the read, and stops there.
         temp_file tmp("raf_relbusy_", "hello");
-        io_context a(Backend);
+        io_context a(Backend, test::through_port());
         io_context b(Backend);
         random_access_file fa(a);
         random_access_file fb(b);
@@ -1914,14 +1915,15 @@ struct random_access_file_test
     // A stop that races the completion must never discard a transfer:
     // canceled implies nothing moved — the caller's buffer and the file
     // stay untouched — and a completed op is reported verbatim. The
-    // loop samples both sides of the race.
+    // loop samples both sides of the race. On IOCP the race needs the
+    // op's packet queued, so the mode is off.
     void testStopRaceReportsTransfer()
     {
         int bad_reads  = 0;
         int bad_writes = 0;
         for (int i = 0; i < 25; ++i)
         {
-            io_context ioc(Backend);
+            io_context ioc(Backend, test::through_port(), 1);
             auto ex = ioc.get_executor();
 
             // Read-at race: canceled ⟹ the caller's buffer is untouched.

@@ -77,6 +77,8 @@ class win_local_stream_acceptor final
     local_stream_accept_op acc_;
     win_afd_state afd_state_;
     SOCKET socket_ = INVALID_SOCKET;
+    // Set only on an adopted listener that came in the mode.
+    bool skip_on_success_ = false;
     corosio::local_endpoint local_endpoint_;
 
 public:

@@ -114,4 +114,23 @@
 #define COROSIO_TEST_HAS_ASAN 0
 #endif
 
+namespace boost::corosio::test {
+
+/** Return options that keep IOCP results on the completion port.
+
+    In skip-on-success mode an operation that succeeds when issued
+    completes inline, so a test that needs its packet still queued,
+    or a fault on that packet, runs with the mode off. Other backends
+    ignore the option.
+*/
+inline io_context_options
+through_port() noexcept
+{
+    io_context_options opts;
+    opts.skip_on_success = skip_on_success_mode::disabled;
+    return opts;
+}
+
+} // namespace boost::corosio::test
+
 #endif
