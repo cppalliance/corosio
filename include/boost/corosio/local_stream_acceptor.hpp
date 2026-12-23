@@ -79,11 +79,12 @@ enum class bind_option
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. One accept, through any overload, and one
-    wait of each direction may be in flight at once. Another of the same
-    kind, started before the first's caller resumed, completes
-    immediately with `std::errc::operation_in_progress` and leaves the
-    first undisturbed.
+    Shared objects: Unsafe. Any number of accepts may be in flight at
+    once; each takes its own connection. One wait of each direction may
+    be in flight at once. Another wait of a direction already pending,
+    started before the first's caller resumed, completes immediately
+    with `std::errc::operation_in_progress` and leaves the first
+    undisturbed.
 
     @par Example
     @par !example bind_listen_accept
@@ -129,11 +130,6 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         local_stream_acceptor& acc_;
         mutable handle peer_h_;
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return acc_.busy_flag(detail::op_read);
-        }
-
         explicit move_accept_awaitable(local_stream_acceptor& acc) noexcept
             : acc_(acc)
         {
@@ -166,11 +162,6 @@ class BOOST_COROSIO_DECL local_stream_acceptor : public io_object
         local_stream_acceptor& acc_;
         local_stream_socket& peer_;
         mutable handle peer_h_;
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return acc_.busy_flag(detail::op_read);
-        }
 
         accept_awaitable(
             local_stream_acceptor& acc, local_stream_socket& peer) noexcept
@@ -364,9 +355,9 @@ public:
     /** Initiate an asynchronous accept into an existing socket.
 
         Completes when a new connection is available. On success
-        @p peer is reset to the accepted connection. Only one
-        accept may be in flight at a time; another completes
-        immediately with `std::errc::operation_in_progress`.
+        @p peer is reset to the accepted connection. Other accepts
+        may be in flight at the same time; each takes its own
+        connection.
 
         @throws std::bad_alloc If the accepted socket cannot be
             allocated; nothing is accepted.
@@ -429,9 +420,9 @@ public:
 
     /** Initiate an asynchronous accept, returning the socket.
 
-        Completes when a new connection is available. Only one
-        accept may be in flight at a time; another completes
-        immediately with `std::errc::operation_in_progress`.
+        Completes when a new connection is available. Other accepts
+        may be in flight at the same time; each takes its own
+        connection.
 
         @par Cancellation
         Supports cancellation via stop_token or cancel().

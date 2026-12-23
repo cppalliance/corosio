@@ -249,14 +249,15 @@ NOTE: After a move, the destination uses the source's execution context.
 | Safe from different threads
 
 | Same tcp_acceptor
-| NOT safe for concurrent operations
+| NOT safe from different threads
 |===
 
-One `accept()`, through either overload, and one `wait()` of each
-direction may be in flight on the same tcp_acceptor. Another of the same
-kind, started before the first one's caller resumed, completes
-immediately with `std::errc::operation_in_progress` and leaves the first
-undisturbed.
+Any number of `accept()` operations, through either overload, may be in
+flight on the same tcp_acceptor, and each takes its own connection.
+Keeping several pending can raise the rate at which a busy listener
+accepts. One `wait()` of each direction may be in flight. Another wait
+of a direction already pending completes immediately with
+`std::errc::operation_in_progress` and leaves the first undisturbed.
 
 == Example: Accept Loop
 

@@ -509,8 +509,8 @@ void test_single_session_echo()
 }
 
 // Step 2: Fixed-slot concurrent pure-sender TCP echo server.
-// Uses one accept loop (respecting tcp_acceptor's single-accept rule) and
-// pre-allocated echo_slot objects with zero steady-state allocations.
+// Uses one accept loop and pre-allocated echo_slot objects with zero
+// steady-state allocations.
 struct echo_server_core
 {
     struct slot_t;

@@ -52,11 +52,12 @@ namespace boost::corosio {
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. One accept, through either overload, and one
-    wait of each direction may be in flight at once. Another of the same
-    kind, started before the first's caller resumed, completes
-    immediately with `std::errc::operation_in_progress` and leaves the
-    first undisturbed.
+    Shared objects: Unsafe. Any number of accepts may be in flight at
+    once; each takes its own connection. One wait of each direction may
+    be in flight at once. Another wait of a direction already pending,
+    started before the first's caller resumed, completes immediately
+    with `std::errc::operation_in_progress` and leaves the first
+    undisturbed.
 
     @par Semantics
     Wraps the platform TCP listener. Operations dispatch to
@@ -110,11 +111,6 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
         tcp_socket& peer_;
         mutable handle peer_h_;
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return acc_.busy_flag(detail::op_read);
-        }
-
         accept_awaitable(tcp_acceptor& acc, tcp_socket& peer) noexcept
             : acc_(acc)
             , peer_(peer)
@@ -148,11 +144,6 @@ class BOOST_COROSIO_DECL tcp_acceptor : public io_object
 
         tcp_acceptor& acc_;
         mutable handle peer_h_;
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return acc_.busy_flag(detail::op_read);
-        }
 
         explicit accept_value_awaitable(tcp_acceptor& acc) noexcept : acc_(acc)
         {

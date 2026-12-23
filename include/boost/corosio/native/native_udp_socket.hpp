@@ -98,11 +98,6 @@ class native_udp_socket : public udp_socket
         {
         }
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return self_.busy_flag(detail::op_write);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -134,11 +129,6 @@ class native_udp_socket : public udp_socket
             , source_(source)
             , flags_(flags)
         {
-        }
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return self_.busy_flag(detail::op_read);
         }
 
         std::coroutine_handle<> dispatch(
@@ -223,11 +213,6 @@ class native_udp_socket : public udp_socket
         {
         }
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return self_.busy_flag(detail::op_write);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -255,11 +240,6 @@ class native_udp_socket : public udp_socket
             , buffers_(std::move(buffers))
             , flags_(flags)
         {
-        }
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return self_.busy_flag(detail::op_read);
         }
 
         std::coroutine_handle<> dispatch(

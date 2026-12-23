@@ -21,13 +21,15 @@ namespace boost::corosio::detail {
     An object allows one operation of each kind in flight. Public
     operations that share a backend operation record on any backend
     share a kind, so every backend refuses the same combinations.
+    Accepts and datagram sends and receives have no kind: any number
+    of them may be in flight.
 */
 enum op_kind : unsigned char
 {
-    /// Reads, receives, accepts and forward resolves.
+    /// Reads and forward resolves.
     op_read,
 
-    /// Writes, sends and reverse resolves.
+    /// Writes and reverse resolves.
     op_write,
 
     /// Connects.

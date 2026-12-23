@@ -119,11 +119,6 @@ class native_tcp_acceptor : public tcp_acceptor
             return {this->ec_};
         }
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return acc_.busy_flag(detail::op_read);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -150,11 +145,6 @@ class native_tcp_acceptor : public tcp_acceptor
         {
             this->busy_.release();
             return take_peer(this->ec_, peer_h_);
-        }
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return acc_.busy_flag(detail::op_read);
         }
 
         std::coroutine_handle<> dispatch(
