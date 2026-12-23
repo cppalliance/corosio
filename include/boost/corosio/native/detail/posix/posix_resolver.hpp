@@ -25,6 +25,7 @@
 #include <boost/corosio/detail/scheduler_op.hpp>
 #include <boost/corosio/detail/thread_pool.hpp>
 #include <boost/corosio/native/detail/coro_op.hpp>
+#include <boost/corosio/native/detail/op_cache.hpp>
 
 #include <boost/corosio/detail/scheduler.hpp>
 #include <boost/capy/ex/executor_ref.hpp>
@@ -37,6 +38,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -62,7 +64,8 @@
         - Owns all posix_resolver instances via a recycling object_pool
         - Stores scheduler* for posting completions
     - posix_resolver (one per resolver object)
-        - Contains embedded resolve_op and reverse_resolve_op for reuse
+        - Caches resolve_op and reverse_resolve_op records for reuse,
+          one per lookup in flight
         - Each op holds an object_ref keepalive while its pool work is
           in flight, preventing premature destruction
     - resolve_op (forward resolution state)
@@ -73,20 +76,18 @@
     Completion Flow
     ---------------
     Forward resolution:
-    1. resolve() sets up op_, posts work to the thread pool
+    1. resolve() takes a record, hands it to the awaiter, and posts
+       its work to the thread pool
     2. Pool thread runs getaddrinfo() (blocking)
-    3. Pool thread keeps the addrinfo list in op_.results
-    4. Pool thread calls svc_.post(&op_) to queue completion
-    5. Scheduler invokes op_() which resumes the coroutine
-    6. The resumed coroutine converts the list via take_results()
+    3. Pool thread keeps the addrinfo list in the record
+    4. Pool thread posts the record to queue completion
+    5. Scheduler invokes the record, which resumes the coroutine
+    6. The resumed coroutine converts the list via take_results(),
+       which returns the record to its cache
 
     Reverse resolution follows the same pattern using getnameinfo().
 
-    Single-Inflight Constraint
-    --------------------------
-    Each resolver has ONE embedded op_ for forward and ONE reverse_op_ for
-    reverse resolution. Concurrent operations of the same type on the same
-    resolver would corrupt state. Users must serialize operations per-resolver.
+    Any number of lookups may be in flight; each has its own record.
 
     Shutdown
     --------
@@ -122,42 +123,13 @@ class posix_resolver_service;
 
 /** Resolver implementation for POSIX backends.
 
-    Each resolver instance contains a single embedded operation object (op_)
-    that is reused for each resolve() call. This design avoids per-operation
-    heap allocation but imposes a critical constraint:
-
-    @par Single-Inflight Contract
-
-    Only ONE resolve operation may be in progress at a time per resolver
-    instance. Calling resolve() while a previous resolve() is still pending
-    results in undefined behavior:
-
-    - The new call overwrites op_ fields (host, service, coroutine handle)
-    - The worker thread from the first call reads corrupted state
-    - The wrong coroutine may be resumed, or resumed multiple times
-    - Data races occur on non-atomic op_ members
-
-    @par Safe Usage Patterns
-
-    @code
-    // CORRECT: Sequential resolves
-    auto [ec1, r1] = co_await resolver.resolve("host1", "80");
-    auto [ec2, r2] = co_await resolver.resolve("host2", "80");
-
-    // CORRECT: Parallel resolves with separate resolver instances
-    resolver r1(ctx), r2(ctx);
-    auto [ec1, res1] = co_await r1.resolve("host1", "80");  // in one coroutine
-    auto [ec2, res2] = co_await r2.resolve("host2", "80");  // in another
-
-    // WRONG: Concurrent resolves on same resolver
-    // These may run concurrently if launched in parallel - UNDEFINED BEHAVIOR
-    auto f1 = resolver.resolve("host1", "80");
-    auto f2 = resolver.resolve("host2", "80");  // BAD: overlaps with f1
-    @endcode
+    Each lookup in flight has its own operation record, taken from a
+    cache that grows to the most lookups the resolver has had in
+    flight at once, so a resolver that is reused allocates nothing.
 
     @par Thread Safety
     Distinct objects: Safe.
-    Shared objects: Unsafe. See single-inflight contract above.
+    Shared objects: Unsafe.
 */
 class posix_resolver final
     : public resolver::implementation
@@ -166,12 +138,22 @@ class posix_resolver final
     friend class posix_resolver_service;
 
 public:
+    /// Thread-pool hook embedded in an op, pointing back to it.
+    template<class Op>
+    struct pool_op : pool_work_item
+    {
+        Op* op = nullptr;
+    };
+
     // resolve_op - operation state for a single DNS resolution
 
     struct resolve_op : coro_op
     {
         /// The service whose context counts this op as work.
         posix_resolver_service* svc = nullptr;
+
+        /// Runs the lookup on the thread pool.
+        pool_op<resolve_op> work;
 
         // Input parameters (owned copies for thread safety)
         std::string host;
@@ -209,6 +191,9 @@ public:
         /// The service whose context counts this op as work.
         posix_resolver_service* svc = nullptr;
 
+        /// Runs the lookup on the thread pool.
+        pool_op<reverse_resolve_op> work;
+
         // Input parameters
         endpoint ep;
         reverse_flags flags = reverse_flags::none;
@@ -227,16 +212,6 @@ public:
         void destroy() override;
     };
 
-    /// Embedded pool work item for thread pool dispatch.
-    struct pool_op : pool_work_item
-    {
-        /// Resolver that owns this work item.
-        posix_resolver* resolver_ = nullptr;
-
-        /// Prevent impl destruction while work is in flight.
-        detail::object_ref ref_;
-    };
-
     explicit posix_resolver(posix_resolver_service& svc) noexcept;
 
     /// Recycle into the owning service's pool. Defined out-of-line
@@ -245,21 +220,29 @@ public:
 
     /** Reset for recycling.
 
-        Both ops' own `reset()` already clears their inputs and results
+        Each op's own `reset()` already clears its inputs and results
         (keeping the input strings' capacity, the whole point of
-        recycling), run at the
-        top of the next `resolve()`/`reverse_resolve()`. refs_ cannot
-        reach zero while a resolve is in flight (the pool op's
-        `object_ref` holds a reference for the duration), so asserting
-        `stop_cb` disengaged on both ops is a precondition check, not
-        a defensive one.
+        recycling), run when the record is next taken. refs_ cannot
+        reach zero while a resolve is in flight (the op's `object_ref`
+        holds a reference for the duration), so asserting `stop_cb`
+        disengaged on every op is a precondition check, not a
+        defensive one.
 
         @pre refs_ == 0, no resolve in flight.
     */
     void reuse() noexcept
     {
-        BOOST_COROSIO_ASSERT(!op_.stop_cb);
-        BOOST_COROSIO_ASSERT(!reverse_op_.stop_cb);
+        resolves_.for_each([](resolve_op& op) {
+            BOOST_COROSIO_ASSERT(!op.stop_cb);
+            op.free_results();
+        });
+        reverses_.for_each([]([[maybe_unused]] reverse_resolve_op& op) {
+            BOOST_COROSIO_ASSERT(!op.stop_cb);
+        });
+        // A caller destroyed after its lookup finished, but before it
+        // took the result, never gave its record back.
+        resolves_.release_all();
+        reverses_.release_all();
     }
 
     std::coroutine_handle<> resolve(
@@ -269,9 +252,12 @@ public:
         std::string_view service,
         resolve_flags flags,
         std::stop_token,
-        std::error_code*) override;
+        std::error_code*,
+        void**) override;
 
-    std::vector<endpoint> take_results() override;
+    std::vector<endpoint> take_results(void* op) override;
+
+    void drop_results(void* op) noexcept override;
 
     std::coroutine_handle<> reverse_resolve(
         capy::coro_chain&&,
@@ -279,20 +265,20 @@ public:
         endpoint const& ep,
         reverse_flags flags,
         std::stop_token,
-        std::error_code*) override;
+        std::error_code*,
+        void**) override;
 
-    endpoint_name take_name() override;
+    endpoint_name take_name(void* op) override;
+
+    void drop_name(void* op) noexcept override;
 
     void cancel() noexcept override;
 
-    resolve_op op_;
-    reverse_resolve_op reverse_op_;
+    /// Records for forward resolutions (guarded by `cache_mutex_`).
+    op_cache<resolve_op> resolves_;
 
-    /// Pool work item for forward resolution.
-    pool_op resolve_pool_op_;
-
-    /// Pool work item for reverse resolution.
-    pool_op reverse_pool_op_;
+    /// Records for reverse resolutions (guarded by `cache_mutex_`).
+    op_cache<reverse_resolve_op> reverses_;
 
     /// Execute blocking `getaddrinfo()` on a pool thread.
     static void do_resolve_work(pool_work_item*) noexcept;
@@ -307,6 +293,23 @@ public:
     static void destroy_reverse_resolve_work(pool_work_item*) noexcept;
 
 private:
+    /// Take a record from @p c.
+    template<class Op>
+    Op& acquire_op(op_cache<Op>& c) noexcept
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        return c.acquire();
+    }
+
+    /// Return a record to @p c.
+    template<class Op>
+    void release_op(op_cache<Op>& c, Op& op) noexcept
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex_);
+        c.release(op);
+    }
+
+    std::mutex cache_mutex_;
     posix_resolver_service& svc_;
 };
 

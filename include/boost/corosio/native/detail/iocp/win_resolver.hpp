@@ -38,6 +38,9 @@
 #include <boost/corosio/native/detail/iocp/win_wsa_init.hpp>
 
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
+#include <boost/corosio/native/detail/op_cache.hpp>
+
+#include <mutex>
 #include <boost/corosio/native/detail/make_err.hpp>
 #include <boost/corosio/detail/dispatch_coro.hpp>
 
@@ -102,12 +105,11 @@ extern "C"
     Reverse resolution checks an atomic cancelled flag after GetNameInfoW
     returns. The cancel() method sets flags and calls the Windows cancel API.
 
-    Single-Inflight Constraint
-    --------------------------
-    Each resolver has ONE embedded op_ for forward resolution and ONE
-    reverse_op_ for reverse resolution. Concurrent operations of the same
-    type on the same resolver would corrupt state. Users must serialize
-    operations per-resolver.
+    Concurrent Lookups
+    ------------------
+    Any number of lookups may be in flight; each has its own record,
+    taken from a cache that grows to the most the resolver has had in
+    flight at once.
 */
 
 /*
@@ -123,8 +125,8 @@ extern "C"
     3. If it returns WSA_IO_PENDING, completion comes later via callback
     4. If it returns immediately (0 or error), we post completion manually
     5. completion() callback stores error, posts op
-    6. op_() resumes the coroutine, which converts the results via
-       take_results()
+    6. The op resumes the coroutine, which converts the results via
+       take_results() and so returns the op to its cache
 
     Reverse Resolution (GetNameInfoW)
     ---------------------------------
@@ -133,8 +135,8 @@ extern "C"
     1. reverse_resolve() posts work to the thread pool
     2. Pool thread calls GetNameInfoW() (blocking) into the op's buffers
     3. Pool thread posts completion to scheduler
-    4. op_() resumes the coroutine, which converts the wide results to
-       UTF-8 via take_name()
+    4. The op resumes the coroutine, which converts the wide results to
+       UTF-8 via take_name() and so returns the op to its cache
 
     String Conversion
     -----------------
@@ -152,6 +154,13 @@ namespace boost::corosio::detail {
 
 class win_resolver_service;
 class win_resolver;
+struct reverse_resolve_op;
+
+/// Thread-pool hook embedded in a reverse resolve, pointing back to it.
+struct reverse_pool_op : pool_work_item
+{
+    reverse_resolve_op* op = nullptr;
+};
 
 /** Resolve operation state. */
 struct resolve_op : overlapped_op
@@ -208,6 +217,9 @@ struct reverse_resolve_op : overlapped_op
     int gai_error      = 0;
     win_resolver* impl = nullptr;
 
+    /// Runs GetNameInfoW on the thread pool.
+    reverse_pool_op work;
+
     static void do_complete(
         void* owner,
         scheduler_op* base,
@@ -219,42 +231,13 @@ struct reverse_resolve_op : overlapped_op
 
 /** Resolver implementation for IOCP-based async DNS.
 
-    Each resolver instance contains a single embedded operation object (op_)
-    that is reused for each resolve() call. This design avoids per-operation
-    heap allocation but imposes a critical constraint:
-
-    @par Single-Inflight Contract
-
-    Only ONE resolve operation may be in progress at a time per resolver
-    instance. Calling resolve() while a previous resolve() is still pending
-    results in undefined behavior:
-
-    - The new call overwrites op_ fields (host, service, coroutine handle)
-    - The pending GetAddrInfoExW callback reads corrupted state
-    - The wrong coroutine may be resumed, or resumed multiple times
-    - Data races occur on non-atomic op_ members
-
-    @par Safe Usage Patterns
-
-    @code
-    // CORRECT: Sequential resolves
-    auto [ec1, r1] = co_await resolver.resolve("host1", "80");
-    auto [ec2, r2] = co_await resolver.resolve("host2", "80");
-
-    // CORRECT: Parallel resolves with separate resolver instances
-    resolver r1(ctx), r2(ctx);
-    auto [ec1, res1] = co_await r1.resolve("host1", "80");  // in one coroutine
-    auto [ec2, res2] = co_await r2.resolve("host2", "80");  // in another
-
-    // WRONG: Concurrent resolves on same resolver
-    // These may run concurrently if launched in parallel - UNDEFINED BEHAVIOR
-    auto f1 = resolver.resolve("host1", "80");
-    auto f2 = resolver.resolve("host2", "80");  // BAD: overlaps with f1
-    @endcode
+    Each lookup in flight has its own operation record, taken from a
+    cache that grows to the most lookups the resolver has had in
+    flight at once, so a resolver that is reused allocates nothing.
 
     @par Thread Safety
     Distinct objects: Safe.
-    Shared objects: Unsafe. See single-inflight contract above.
+    Shared objects: Unsafe.
 
     @note Internal implementation detail. Users interact with resolver class.
 */
@@ -267,16 +250,6 @@ class win_resolver final
     friend struct reverse_resolve_op;
 
 public:
-    /// Embedded pool work item for thread pool dispatch.
-    struct pool_op : pool_work_item
-    {
-        /// Resolver that owns this work item.
-        win_resolver* resolver_ = nullptr;
-
-        /// Prevent impl destruction while work is in flight.
-        detail::object_ref ref_;
-    };
-
     explicit win_resolver(win_resolver_service& svc) noexcept;
 
     /// Recycle into the owning service's pool. Defined out-of-line
@@ -285,9 +258,9 @@ public:
 
     /** Reset recycled state for reuse.
 
-        Frees a lookup list no awaiter took. Does not clear the input
+        Frees lookup lists no awaiter took. Does not clear the input
         strings -- the next `resolve()`/`reverse_resolve()` overwrites
-        them, preserving allocated capacity. The op's own `reset()`
+        them, preserving allocated capacity. Each op's own `reset()`
         re-seeds its `OVERLAPPED` fields, so they are not zeroed here.
 
         @pre refs_ == 0, no wait in flight.
@@ -301,9 +274,12 @@ public:
         std::string_view service,
         resolve_flags flags,
         std::stop_token,
-        std::error_code*) override;
+        std::error_code*,
+        void**) override;
 
-    std::vector<endpoint> take_results() override;
+    std::vector<endpoint> take_results(void* record) override;
+
+    void drop_results(void* record) noexcept override;
 
     std::coroutine_handle<> reverse_resolve(
         capy::coro_chain&&,
@@ -311,17 +287,20 @@ public:
         endpoint const& ep,
         reverse_flags flags,
         std::stop_token,
-        std::error_code*) override;
+        std::error_code*,
+        void**) override;
 
-    endpoint_name take_name() override;
+    endpoint_name take_name(void* record) override;
+
+    void drop_name(void* record) noexcept override;
 
     void cancel() noexcept override;
 
-    resolve_op op_;
-    reverse_resolve_op reverse_op_;
+    /// Records for forward resolutions (guarded by `mutex_`).
+    op_cache<resolve_op> resolves_;
 
-    /// Pool work item for reverse resolution.
-    pool_op reverse_pool_op_;
+    /// Records for reverse resolutions (guarded by `mutex_`).
+    op_cache<reverse_resolve_op> reverses_;
 
     /// Execute blocking `GetNameInfoW()` on a pool thread.
     static void do_reverse_resolve_work(pool_work_item*) noexcept;
@@ -330,13 +309,30 @@ public:
     static void destroy_reverse_resolve_work(pool_work_item*) noexcept;
 
 private:
-    /// Cancel the in-flight forward lookup, if any.
-    void cancel_lookup() noexcept;
+    /// Cancel @p op's forward lookup if it is in flight.
+    void cancel_lookup(resolve_op& op) noexcept;
 
-    // The cancel handle dies when the completion callback is entered, so
-    // cancel() and that callback must not both claim it. Held across the
-    // claim only: GetAddrInfoExCancel can wait on the callback.
-    win_mutex cancel_mutex_;
+    /// Take a record from @p c.
+    template<class Op>
+    Op& acquire_op(op_cache<Op>& c) noexcept
+    {
+        std::lock_guard<win_mutex> lock(mutex_);
+        return c.acquire();
+    }
+
+    /// Return a record to @p c.
+    template<class Op>
+    void release_op(op_cache<Op>& c, Op& op) noexcept
+    {
+        std::lock_guard<win_mutex> lock(mutex_);
+        c.release(op);
+    }
+
+    // Guards the caches and each record's cancel handle: the handle dies
+    // when the completion callback is entered, so cancel() and that
+    // callback must not both claim it. Held across the claim only:
+    // GetAddrInfoExCancel can wait on the callback.
+    win_mutex mutex_;
 
     win_resolver_service& svc_;
 };
@@ -344,10 +340,18 @@ private:
 inline void
 win_resolver::reuse() noexcept
 {
-    BOOST_COROSIO_ASSERT(!op_.stop_cb);
-    BOOST_COROSIO_ASSERT(!reverse_op_.stop_cb);
-    BOOST_COROSIO_ASSERT(op_.cancel_handle == nullptr);
-    op_.free_results();
+    resolves_.for_each([](resolve_op& op) {
+        BOOST_COROSIO_ASSERT(!op.stop_cb);
+        BOOST_COROSIO_ASSERT(op.cancel_handle == nullptr);
+        op.free_results();
+    });
+    reverses_.for_each([]([[maybe_unused]] reverse_resolve_op& op) {
+        BOOST_COROSIO_ASSERT(!op.stop_cb);
+    });
+    // A caller destroyed after its lookup finished, but before it took
+    // the result, never gave its record back.
+    resolves_.release_all();
+    reverses_.release_all();
 }
 
 } // namespace boost::corosio::detail

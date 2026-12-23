@@ -54,6 +54,7 @@ using namespace std::chrono_literals;
 #include <boost/capy/error.hpp>
 #include <boost/capy/ex/run_async.hpp>
 #include <boost/capy/task.hpp>
+#include <boost/capy/when_all.hpp>
 
 #include <iostream>
 #include <stdexcept>
@@ -207,37 +208,15 @@ match_canceled(std::error_code ec)
 }
 
 [[maybe_unused]] capy::task<>
-sequential_resolves(corosio::resolver& resolver)
-{
-    // tag::single_inflight[]
-    // CORRECT: Sequential resolves on same resolver
-    auto [ec1, r1] = co_await resolver.resolve("host1", "80");
-    auto [ec2, r2] = co_await resolver.resolve("host2", "80");
-
-    // end::single_inflight[]
-}
-
-[[maybe_unused]] capy::task<>
-parallel_resolves(corosio::io_context& ioc)
-{
-    // tag::single_inflight[]
-    // CORRECT: Parallel resolves with separate resolver instances
-    corosio::resolver r1(ioc), r2(ioc);
-    // In separate coroutines:
-    auto [ec1, res1] = co_await r1.resolve("host1", "80");
-    auto [ec2, res2] = co_await r2.resolve("host2", "80");
-
-    // end::single_inflight[]
-}
-
-[[maybe_unused]] void
 concurrent_resolves(corosio::resolver& resolver)
 {
-    // tag::single_inflight[]
-    // WRONG: Concurrent resolves on same resolver - UNDEFINED BEHAVIOR
-    auto f1 = resolver.resolve("host1", "80");
-    auto f2 = resolver.resolve("host2", "80"); // BAD: overlaps with f1
-    // end::single_inflight[]
+    // tag::concurrent_lookups[]
+    // One resolver serves several lookups at once; each gets its own
+    // results.
+    auto [ec, web, mail] = co_await capy::when_all(
+        resolver.resolve("www.example.com", "443"),
+        resolver.resolve("mail.example.com", "25"));
+    // end::concurrent_lookups[]
 }
 
 // tag::http_get[]

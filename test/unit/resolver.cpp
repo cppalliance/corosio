@@ -1298,8 +1298,8 @@ struct resolver_test
     // The bug is observable only under ASan; without a
     // sanitizer the freed read is silent.
     //
-    // Contrast the reverse path, which holds the keepalive on
-    // reverse_op_.object_ref_ across the queued completion
+    // Contrast the reverse path, which holds the keepalive on the
+    // reverse op's object_ref_ across the queued completion
     // (win_resolver_service.hpp do_reverse_resolve_work / do_complete),
     // and so survives teardown intact.
     void testDestroyWithForwardResolveQueued()

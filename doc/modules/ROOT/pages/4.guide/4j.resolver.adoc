@@ -217,23 +217,19 @@ NOTE: After a move, the destination uses the source's execution context.
 | Safe from different threads
 
 | Same resolver
-| NOT safe for concurrent operations
+| NOT safe from different threads
 |===
 
-=== Single-Inflight Constraint
+=== Concurrent Lookups
 
-Each resolver can have one forward resolve and one reverse resolve in progress
-at a time. Another of the same kind, started while the first is still
-pending, completes immediately with `std::errc::operation_in_progress` and leaves the first
-undisturbed. Resolve sequentially, or use one resolver per concurrent lookup.
+One resolver can have any number of forward and reverse resolves in
+progress at once, and each completes with its own results. There is no
+need for a resolver per lookup:
 
 [source,cpp]
 ----
-include::example$snippets/4j_resolver.cpp[tag=single_inflight,indent=0]
+include::example$snippets/4j_resolver.cpp[tag=concurrent_lookups,indent=0]
 ----
-
-If you need to resolve multiple hostnames concurrently, create a separate
-resolver instance for each.
 
 == Example: HTTP Client with Resolution
 

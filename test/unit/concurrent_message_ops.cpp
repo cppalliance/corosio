@@ -7,12 +7,14 @@
 // Official repository: https://github.com/cppalliance/corosio
 //
 
-// Objects whose operations each produce a whole unit -- a connection or
-// a datagram -- allow any number of those operations in flight. A
-// datagram socket's sends and receives of one direction are carried out
-// in the order they started, and each accept takes its own connection.
+// Objects whose operations each produce a whole unit -- a connection, a
+// datagram, a lookup -- allow any number of those operations in flight.
+// A datagram socket's sends and receives of one direction are carried
+// out in the order they started; each accept takes its own connection,
+// and each resolve gets its own result.
 
 #include <boost/corosio/io_context.hpp>
+#include <boost/corosio/resolver.hpp>
 #include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
@@ -572,6 +574,160 @@ struct concurrent_message_ops_test
     }
 #endif
 
+    // Lookups started together on one resolver each complete with
+    // their own results.
+    void testResolvesKeepTheirResults()
+    {
+        constexpr int count = 8;
+
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+        resolver r(ioc);
+
+        // A second round reuses the records the first left cached.
+        for (int round = 0; round < 2; ++round)
+        {
+            std::array<std::vector<endpoint>, count> found;
+            std::array<std::error_code, count> ecs;
+            std::array<int, count> resumed{};
+            for (int i = 0; i < count; ++i)
+                capy::run_async(ex)(
+                    [](resolver& r_, int port, std::vector<endpoint>& out,
+                       std::error_code& ec_, int& done) -> capy::task<> {
+                        auto [ec, eps] = co_await r_.resolve(
+                            "127.0.0.1", std::to_string(port),
+                            resolve_flags::numeric_host |
+                                resolve_flags::numeric_service);
+                        ec_ = ec;
+                        out = std::move(eps);
+                        ++done;
+                    }(r, 1000 + i, found[i], ecs[i], resumed[i]));
+            ioc.run_for(safety);
+
+            for (int i = 0; i < count; ++i)
+            {
+                BOOST_TEST_EQ(resumed[i], 1);
+                BOOST_TEST(!ecs[i]);
+                BOOST_TEST(!found[i].empty());
+                for (auto const& ep : found[i])
+                    BOOST_TEST_EQ(ep.port(), 1000 + i);
+            }
+
+            ioc.restart();
+        }
+    }
+
+    // Reverse lookups started together each name their own endpoint,
+    // alongside a forward lookup.
+    void testReverseResolvesKeepTheirNames()
+    {
+        constexpr int count = 4;
+
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+        resolver r(ioc);
+
+        // A second round reuses the records the first left cached.
+        for (int round = 0; round < 2; ++round)
+        {
+            std::array<endpoint_name, count> names;
+            std::array<std::error_code, count> ecs;
+            std::array<int, count> resumed{};
+            std::vector<endpoint> forward;
+            std::error_code forward_ec;
+            for (int i = 0; i < count; ++i)
+                capy::run_async(ex)(
+                    [](resolver& r_, int port, endpoint_name& out,
+                       std::error_code& ec_, int& done) -> capy::task<> {
+                        auto [ec, n] = co_await r_.resolve(
+                            endpoint(
+                                ipv4_address::loopback(),
+                                static_cast<std::uint16_t>(port)),
+                            reverse_flags::numeric_host |
+                                reverse_flags::numeric_service);
+                        ec_ = ec;
+                        out = std::move(n);
+                        ++done;
+                    }(r, 2000 + i, names[i], ecs[i], resumed[i]));
+            capy::run_async(ex)(
+                [](resolver& r_, std::vector<endpoint>& out,
+                   std::error_code& ec_) -> capy::task<> {
+                    auto [ec, eps] = co_await r_.resolve(
+                        "127.0.0.1", "3000",
+                        resolve_flags::numeric_host |
+                            resolve_flags::numeric_service);
+                    ec_ = ec;
+                    out = std::move(eps);
+                }(r, forward, forward_ec));
+            ioc.run_for(safety);
+
+            for (int i = 0; i < count; ++i)
+            {
+                BOOST_TEST_EQ(resumed[i], 1);
+                BOOST_TEST(!ecs[i]);
+                BOOST_TEST_EQ(names[i].service_name, std::to_string(2000 + i));
+            }
+            BOOST_TEST(!forward_ec);
+            BOOST_TEST(!forward.empty());
+
+            ioc.restart();
+        }
+    }
+
+    // cancel() reaches every pending lookup, and the resolver keeps
+    // working afterwards.
+    void testCancelReachesAllResolves()
+    {
+        constexpr int count = 4;
+        std::array<int, count> resumed{};
+        std::array<std::error_code, count> ecs;
+        std::vector<endpoint> after;
+        std::error_code after_ec;
+
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+        resolver r(ioc);
+
+        for (int i = 0; i < count; ++i)
+            capy::run_async(ex)(
+                [](resolver& r_, std::error_code& ec_,
+                   int& done) -> capy::task<> {
+                    auto [ec, eps] = co_await r_.resolve(
+                        "127.0.0.1", "80",
+                        resolve_flags::numeric_host |
+                            resolve_flags::numeric_service);
+                    ec_ = ec;
+                    ++done;
+                }(r, ecs[i], resumed[i]));
+        capy::run_async(ex)([](resolver& r_) -> capy::task<> {
+            r_.cancel();
+            co_return;
+        }(r));
+        ioc.run_for(safety);
+        ioc.restart();
+        capy::run_async(ex)(
+            [](resolver& r_, std::vector<endpoint>& out,
+               std::error_code& ec_) -> capy::task<> {
+                auto [ec, eps] = co_await r_.resolve(
+                    "127.0.0.1", "80",
+                    resolve_flags::numeric_host |
+                        resolve_flags::numeric_service);
+                ec_ = ec;
+                out = std::move(eps);
+            }(r, after, after_ec));
+        ioc.run_for(safety);
+
+        // A lookup the cancel reached in time ends canceled; one that
+        // finished first keeps its result.
+        for (int i = 0; i < count; ++i)
+        {
+            BOOST_TEST_EQ(resumed[i], 1);
+            BOOST_TEST(!ecs[i] || ecs[i] == capy::cond::canceled);
+        }
+        BOOST_TEST(!after_ec);
+        BOOST_TEST(!after.empty());
+    }
+
     struct listener
     {
         tcp_acceptor acc;
@@ -887,6 +1043,34 @@ struct concurrent_message_ops_test
 
         for (int round = 0; round < 2; ++round)
         {
+            resolver r(ioc);
+            std::array<int, 4> done{};
+            for (int i = 0; i < 2; ++i)
+            {
+                capy::run_async(ex)([](resolver& r_, int& d) -> capy::task<> {
+                    std::ignore = co_await r_.resolve(
+                        "127.0.0.1", "80",
+                        resolve_flags::numeric_host |
+                            resolve_flags::numeric_service);
+                    ++d;
+                }(r, done[i]));
+                capy::run_async(ex)([](resolver& r_, int& d) -> capy::task<> {
+                    std::ignore = co_await r_.resolve(
+                        endpoint(ipv4_address::loopback(), 80),
+                        reverse_flags::numeric_host |
+                            reverse_flags::numeric_service);
+                    ++d;
+                }(r, done[2 + i]));
+            }
+            ioc.run_for(safety);
+            ioc.restart();
+            r.cancel();
+            for (int d : done)
+                BOOST_TEST_EQ(d, 1);
+        }
+
+        for (int round = 0; round < 2; ++round)
+        {
             pair p(ioc);
             std::array<result, 3> rs;
             for (auto& x : rs)
@@ -997,6 +1181,9 @@ struct concurrent_message_ops_test
         testParkedSendsKeepOrder();
         testLocalParkedSendsStopAndClose();
 #endif
+        testResolvesKeepTheirResults();
+        testReverseResolvesKeepTheirNames();
+        testCancelReachesAllResolves();
         testAcceptsEachTakeOne();
         testStopOneAccept();
         testCloseCompletesAllAccepts();

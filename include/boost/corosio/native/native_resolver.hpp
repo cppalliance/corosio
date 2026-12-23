@@ -66,6 +66,7 @@ class native_resolver : public resolver
         std::string host_;
         std::string service_;
         resolve_flags flags_;
+        mutable void* record_ = nullptr;
 
         native_resolve_awaitable(
             native_resolver& self,
@@ -79,28 +80,21 @@ class native_resolver : public resolver
         {
         }
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return self_.busy_flag(detail::op_read);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
             std::stop_token const& token) const
         {
             return self_.get_impl().resolve(
-                std::move(cont), ex, host_, service_, flags_, token,
-                &this->ec_);
+                std::move(cont), ex, host_, service_, flags_, token, &this->ec_,
+                &record_);
         }
 
         // The lookup's results are converted here, where running out of
         // memory reaches the awaiter.
         [[nodiscard]] capy::results<std::vector<endpoint>> await_resume() const
         {
-            detail::op_busy_guard const release{this->busy_};
-            if (!this->ec_)
-                this->value_ = self_.get_impl().take_results();
+            finish(self_.get_impl(), record_, this->ec_, this->value_);
             return {this->ec_, std::move(this->value_)};
         }
     };
@@ -113,6 +107,7 @@ class native_resolver : public resolver
         native_resolver& self_;
         std::string host_;
         resolve_flags flags_;
+        mutable void* record_ = nullptr;
 
         native_resolve_host_awaitable(
             native_resolver& self,
@@ -124,26 +119,20 @@ class native_resolver : public resolver
         {
         }
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return self_.busy_flag(detail::op_read);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
             std::stop_token const& token) const
         {
             return self_.get_impl().resolve(
-                std::move(cont), ex, host_, {}, flags_, token, &this->ec_);
+                std::move(cont), ex, host_, {}, flags_, token, &this->ec_,
+                &record_);
         }
 
         [[nodiscard]] capy::results<std::vector<ip_address>>
         await_resume() const
         {
-            detail::op_busy_guard const release{this->busy_};
-            if (!this->ec_)
-                this->value_ = self_.get_impl().take_results();
+            finish(self_.get_impl(), record_, this->ec_, this->value_);
             std::vector<ip_address> addrs;
             addrs.reserve(this->value_.size());
             for (auto const& entry : this->value_)
@@ -171,6 +160,7 @@ class native_resolver : public resolver
         native_resolver& self_;
         endpoint ep_;
         reverse_flags flags_;
+        mutable void* record_ = nullptr;
 
         native_reverse_awaitable(
             native_resolver& self,
@@ -182,25 +172,18 @@ class native_resolver : public resolver
         {
         }
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return self_.busy_flag(detail::op_write);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
             std::stop_token const& token) const
         {
             return self_.get_impl().reverse_resolve(
-                std::move(cont), ex, ep_, flags_, token, &this->ec_);
+                std::move(cont), ex, ep_, flags_, token, &this->ec_, &record_);
         }
 
         [[nodiscard]] capy::results<endpoint_name> await_resume() const
         {
-            detail::op_busy_guard const release{this->busy_};
-            if (!this->ec_)
-                this->value_ = self_.get_impl().take_name();
+            finish(self_.get_impl(), record_, this->ec_, this->value_);
             return {this->ec_, std::move(this->value_)};
         }
     };

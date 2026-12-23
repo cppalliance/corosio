@@ -10,14 +10,13 @@
 // An object allows one awaited operation of each kind in flight. A
 // second of the same kind, started before the first caller resumed,
 // completes at once with operation_in_progress and leaves the first
-// undisturbed, identically on every backend. Accepts and datagram sends
-// and receives are exempt; see concurrent_message_ops.cpp.
+// undisturbed, identically on every backend. Accepts, datagram sends
+// and receives, and resolves are exempt; see concurrent_message_ops.cpp.
 
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/native/native_io_context.hpp>
 #include <boost/corosio/native/native_tcp_acceptor.hpp>
 #include <boost/corosio/native/native_tcp_socket.hpp>
-#include <boost/corosio/resolver.hpp>
 #include <boost/corosio/signal_set.hpp>
 #include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
@@ -458,27 +457,6 @@ struct concurrent_ops_test
         concurrent_ops_detail::check_second(b);
     }
 
-    void testTwoResolves()
-    {
-        caller a, b;
-
-        io_context ioc(Backend);
-        auto ex = ioc.get_executor();
-        resolver r(ioc);
-
-        auto resolve = [&r] {
-            return r.resolve(
-                "127.0.0.1", "80",
-                resolve_flags::numeric_host | resolve_flags::numeric_service);
-        };
-        capy::run_async(ex)(track(a, nullptr, resolve));
-        capy::run_async(ex)(track(b, &a, resolve));
-        ioc.run_for(safety);
-
-        concurrent_ops_detail::check_first(a);
-        concurrent_ops_detail::check_second(b);
-    }
-
     void testTwoSignalWaits()
     {
         caller a, b;
@@ -514,7 +492,6 @@ struct concurrent_ops_test
         testNativeReads();
         testCancelReleases();
         testTwoAcceptorWaits();
-        testTwoResolves();
         testTwoSignalWaits();
     }
 };

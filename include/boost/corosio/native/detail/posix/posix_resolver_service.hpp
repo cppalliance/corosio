@@ -366,7 +366,8 @@ posix_resolver::resolve(
     std::string_view service,
     resolve_flags flags,
     std::stop_token token,
-    std::error_code* ec)
+    std::error_code* ec,
+    void** record)
 {
     if (svc_.resolver_unavailable())
     {
@@ -374,7 +375,7 @@ posix_resolver::resolve(
         return dispatch_coro(ex, std::move(cont));
     }
 
-    auto& op = op_;
+    auto& op = acquire_op(resolves_);
     op.reset();
     op.cont    = std::move(cont);
     op.ex      = ex;
@@ -389,21 +390,26 @@ posix_resolver::resolve(
     svc_.work_started();
 
     // Prevent impl destruction while work is in flight
-    resolve_pool_op_.resolver_ = this;
-    resolve_pool_op_.ref_      = detail::object_ref(this);
-    resolve_pool_op_.func_     = &posix_resolver::do_resolve_work;
-    resolve_pool_op_.destroy_  = &posix_resolver::destroy_resolve_work;
-    if (auto pec = svc_.pool().post(&resolve_pool_op_))
+    op.object_ref_   = detail::object_ref(this);
+    op.work.op       = &op;
+    op.work.func_    = &posix_resolver::do_resolve_work;
+    op.work.destroy_ = &posix_resolver::destroy_resolve_work;
+    // Before the post: the lookup may complete on a pool thread at once.
+    *record = &op;
+    if (auto pec = svc_.pool().post(&op.work))
     {
         // The pool is shutting down, or the system refused it a thread.
         // Nothing of this resolve went cross-thread, so it answers here
         // like the no-resolver exit above rather than through a
         // completion the scheduler has to carry back.
-        resolve_pool_op_.ref_.reset();
+        *record = nullptr;
+        op.object_ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec = pec;
-        return dispatch_coro(ex, std::move(op.cont));
+        *ec    = pec;
+        auto c = std::move(op.cont);
+        release_op(resolves_, op);
+        return dispatch_coro(ex, std::move(c));
     }
     return std::noop_coroutine();
 }
@@ -415,7 +421,8 @@ posix_resolver::reverse_resolve(
     endpoint const& ep,
     reverse_flags flags,
     std::stop_token token,
-    std::error_code* ec)
+    std::error_code* ec,
+    void** record)
 {
     if (svc_.resolver_unavailable())
     {
@@ -423,7 +430,7 @@ posix_resolver::reverse_resolve(
         return dispatch_coro(ex, std::move(cont));
     }
 
-    auto& op = reverse_op_;
+    auto& op = acquire_op(reverses_);
     op.reset();
     op.cont   = std::move(cont);
     op.ex     = ex;
@@ -437,119 +444,155 @@ posix_resolver::reverse_resolve(
     svc_.work_started();
 
     // Prevent impl destruction while work is in flight
-    reverse_pool_op_.resolver_ = this;
-    reverse_pool_op_.ref_      = detail::object_ref(this);
-    reverse_pool_op_.func_     = &posix_resolver::do_reverse_resolve_work;
-    reverse_pool_op_.destroy_  = &posix_resolver::destroy_reverse_resolve_work;
-    if (auto pec = svc_.pool().post(&reverse_pool_op_))
+    op.object_ref_   = detail::object_ref(this);
+    op.work.op       = &op;
+    op.work.func_    = &posix_resolver::do_reverse_resolve_work;
+    op.work.destroy_ = &posix_resolver::destroy_reverse_resolve_work;
+    // Before the post: the lookup may complete on a pool thread at once.
+    *record = &op;
+    if (auto pec = svc_.pool().post(&op.work))
     {
         // The pool is shutting down, or the system refused it a thread.
         // Nothing of this resolve went cross-thread, so it answers here
         // like the no-resolver exit above rather than through a
         // completion the scheduler has to carry back.
-        reverse_pool_op_.ref_.reset();
+        *record = nullptr;
+        op.object_ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec = pec;
-        return dispatch_coro(ex, std::move(op.cont));
+        *ec    = pec;
+        auto c = std::move(op.cont);
+        release_op(reverses_, op);
+        return dispatch_coro(ex, std::move(c));
     }
     return std::noop_coroutine();
 }
 
 inline std::vector<endpoint>
-posix_resolver::take_results()
+posix_resolver::take_results(void* record)
 {
-    // Freed whether or not the conversion throws.
+    auto& op = *static_cast<resolve_op*>(record);
+    // The record goes back whether or not the conversion throws, after
+    // the list is freed.
+    struct releaser
+    {
+        posix_resolver& self;
+        resolve_op& op;
+        ~releaser()
+        {
+            self.release_op(self.resolves_, op);
+        }
+    } const release{*this, op};
     std::unique_ptr<addrinfo, void (*)(addrinfo*)> ai(
-        std::exchange(op_.results, nullptr), &::freeaddrinfo);
+        std::exchange(op.results, nullptr), &::freeaddrinfo);
     if (!ai)
         return {};
     return posix_resolver_detail::convert_results(ai.get());
 }
 
-inline endpoint_name
-posix_resolver::take_name()
+inline void
+posix_resolver::drop_results(void* record) noexcept
 {
-    return endpoint_name{reverse_op_.host, reverse_op_.service};
+    auto& op = *static_cast<resolve_op*>(record);
+    op.free_results();
+    release_op(resolves_, op);
+}
+
+inline endpoint_name
+posix_resolver::take_name(void* record)
+{
+    auto& op = *static_cast<reverse_resolve_op*>(record);
+    struct releaser
+    {
+        posix_resolver& self;
+        reverse_resolve_op& op;
+        ~releaser()
+        {
+            self.release_op(self.reverses_, op);
+        }
+    } const release{*this, op};
+    return endpoint_name{op.host, op.service};
+}
+
+inline void
+posix_resolver::drop_name(void* record) noexcept
+{
+    release_op(reverses_, *static_cast<reverse_resolve_op*>(record));
 }
 
 inline void
 posix_resolver::cancel() noexcept
 {
-    op_.request_cancel();
-    reverse_op_.request_cancel();
+    std::lock_guard<std::mutex> lock(cache_mutex_);
+    resolves_.for_each([](auto& op) { op.request_cancel(); });
+    reverses_.for_each([](auto& op) { op.request_cancel(); });
 }
 
 inline void
 posix_resolver::do_resolve_work(pool_work_item* w) noexcept
 {
-    auto* pw   = static_cast<pool_op*>(w);
-    auto* self = pw->resolver_;
+    auto& op = *static_cast<pool_op<resolve_op>*>(w)->op;
 
     struct addrinfo hints{};
     hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
-    hints.ai_flags    = posix_resolver_detail::flags_to_hints(self->op_.flags);
+    hints.ai_flags    = posix_resolver_detail::flags_to_hints(op.flags);
 
     // A lookup cancelled while it waited in the queue never blocks the
     // pool on the lookup itself.
     struct addrinfo* ai = nullptr;
     int result          = EAI_AGAIN;
-    if (!self->op_.cancelled.load(std::memory_order_acquire))
+    if (!op.cancelled.load(std::memory_order_acquire))
         result = ::getaddrinfo(
-            self->op_.host.empty() ? nullptr : self->op_.host.c_str(),
-            self->op_.service.empty() ? nullptr : self->op_.service.c_str(),
-            &hints, &ai);
+            op.host.empty() ? nullptr : op.host.c_str(),
+            op.service.empty() ? nullptr : op.service.c_str(), &hints, &ai);
     int saved_err = (result == EAI_SYSTEM) ? errno : 0;
 
-    if (!self->op_.cancelled.load(std::memory_order_acquire))
+    if (!op.cancelled.load(std::memory_order_acquire))
     {
         if (result == 0 && ai)
         {
-            self->op_.results   = std::exchange(ai, nullptr);
-            self->op_.gai_error = 0;
-            self->op_.sys_errno = 0;
+            op.results   = std::exchange(ai, nullptr);
+            op.gai_error = 0;
+            op.sys_errno = 0;
         }
         else
         {
-            self->op_.gai_error = result;
-            self->op_.sys_errno = saved_err;
+            op.gai_error = result;
+            op.sys_errno = saved_err;
         }
     }
 
     if (ai)
         ::freeaddrinfo(ai);
 
-    // Hand the keepalive to the op: the completion waits in the
-    // scheduler's queue, and the implementation embedding it must
-    // outlive that wait. Nothing may touch *self after the post.
-    self->op_.object_ref_ = std::move(pw->ref_);
-    self->svc_.post(&self->op_);
+    // The op's keepalive holds the implementation it lives in while the
+    // completion waits in the scheduler's queue. Nothing may touch the
+    // op after the post.
+    op.svc->post(&op);
 }
 
 inline void
 posix_resolver::do_reverse_resolve_work(pool_work_item* w) noexcept
 {
-    auto* pw   = static_cast<pool_op*>(w);
-    auto* self = pw->resolver_;
+    auto& op = *static_cast<pool_op<reverse_resolve_op>*>(w)->op;
 
     sockaddr_storage ss{};
     socklen_t ss_len;
 
-    if (self->reverse_op_.ep.is_v4())
+    if (op.ep.is_v4())
     {
-        auto sa = to_sockaddr_in(self->reverse_op_.ep);
+        auto sa = to_sockaddr_in(op.ep);
         std::memcpy(&ss, &sa, sizeof(sa));
         ss_len = sizeof(sockaddr_in);
     }
     else
     {
-        auto sa = to_sockaddr_in6(self->reverse_op_.ep);
+        auto sa = to_sockaddr_in6(op.ep);
         std::memcpy(&ss, &sa, sizeof(sa));
         ss_len = sizeof(sockaddr_in6);
     }
 
-    auto& op   = self->reverse_op_;
     int result = EAI_AGAIN;
     if (!op.cancelled.load(std::memory_order_acquire))
         result = ::getnameinfo(
@@ -558,43 +601,36 @@ posix_resolver::do_reverse_resolve_work(pool_work_item* w) noexcept
             posix_resolver_detail::flags_to_ni_flags(op.flags));
     int saved_err = (result == EAI_SYSTEM) ? errno : 0;
 
-    if (!self->reverse_op_.cancelled.load(std::memory_order_acquire))
+    if (!op.cancelled.load(std::memory_order_acquire))
     {
         if (result == 0)
         {
-            self->reverse_op_.gai_error = 0;
-            self->reverse_op_.sys_errno = 0;
+            op.gai_error = 0;
+            op.sys_errno = 0;
         }
         else
         {
-            self->reverse_op_.gai_error = result;
-            self->reverse_op_.sys_errno = saved_err;
+            op.gai_error = result;
+            op.sys_errno = saved_err;
         }
     }
 
-    // Hand the keepalive to the op: the completion waits in the
-    // scheduler's queue, and the implementation embedding it must
-    // outlive that wait. Nothing may touch *self after the post.
-    self->reverse_op_.object_ref_ = std::move(pw->ref_);
-    self->svc_.post(&self->reverse_op_);
+    // The op's keepalive holds the implementation it lives in while the
+    // completion waits in the scheduler's queue. Nothing may touch the
+    // op after the post.
+    op.svc->post(&op);
 }
 
 inline void
 posix_resolver::destroy_resolve_work(pool_work_item* w) noexcept
 {
-    auto* pw              = static_cast<pool_op*>(w);
-    auto* self            = pw->resolver_;
-    self->op_.object_ref_ = std::move(pw->ref_);
-    self->op_.destroy();
+    static_cast<pool_op<resolve_op>*>(w)->op->destroy();
 }
 
 inline void
 posix_resolver::destroy_reverse_resolve_work(pool_work_item* w) noexcept
 {
-    auto* pw                      = static_cast<pool_op*>(w);
-    auto* self                    = pw->resolver_;
-    self->reverse_op_.object_ref_ = std::move(pw->ref_);
-    self->reverse_op_.destroy();
+    static_cast<pool_op<reverse_resolve_op>*>(w)->op->destroy();
 }
 
 // posix_resolver_service implementation
