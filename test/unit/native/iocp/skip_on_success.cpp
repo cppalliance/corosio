@@ -778,17 +778,13 @@ struct skip_on_success_test
         BOOST_TEST_EQ(unbudgeted_handlers, queued_handlers);
     }
 
-    // Only small transfers complete inline; a larger one is queued so
-    // it cannot hold the thread while other connections wait.
-    void testLargeTransfersAreQueued()
+    // The budget alone decides; transfer size does not.
+    void testLargeTransfersCompleteInline()
     {
-        constexpr std::size_t limit = detail::win_scheduler::inline_bytes_max;
+        constexpr std::size_t chunk = 64 * 1024;
         BOOST_TEST_LT(
-            pipe_chunk_read_handlers(true, limit),
-            pipe_chunk_read_handlers(false, limit));
-        BOOST_TEST_EQ(
-            pipe_chunk_read_handlers(true, limit + 1),
-            pipe_chunk_read_handlers(false, limit + 1));
+            pipe_chunk_read_handlers(true, chunk),
+            pipe_chunk_read_handlers(false, chunk));
     }
 
     // A partial read of a message-mode pipe is a warning, not a
@@ -840,7 +836,7 @@ struct skip_on_success_test
         testAdoptedListenerInModeAccepts();
         testOperationsStartedElsewhereAreQueued();
         testInlineCompletionSkipsHandlers();
-        testLargeTransfersAreQueued();
+        testLargeTransfersCompleteInline();
         testPartialMessageInMode();
     }
 };

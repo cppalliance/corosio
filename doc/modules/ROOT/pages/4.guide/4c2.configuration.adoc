@@ -188,11 +188,8 @@ On IOCP, every overlapped operation normally queues a completion packet
 to the port, even one that succeeded as soon as it was issued. A handle
 in `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` mode queues no packet for
 such an operation, so the context delivers the result itself. Within
-the budget above it resumes the coroutine inline when the operation
-moved at most 16 KiB. A larger transfer, or one past the budget, is
-queued to the port. Completing inline saves one trip through the
-port, which matters only for small transfers. A large one would hold
-the thread while other connections wait.
+the budget above it resumes the coroutine inline, saving one trip
+through the port. Past the budget the result is queued to the port.
 
 The context puts its sockets, accepted connections, files, and both ends
 of cpp:connect_pair[] in the mode. Listeners never get it. A socket

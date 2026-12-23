@@ -75,9 +75,8 @@ enum class locking_mode
     In the mode, an operation that succeeds as soon as it is issued
     queues no completion packet. Its result reaches the caller without
     a trip through the completion port. Within the inline
-    completion budget, a transfer of at most 16 KiB resumes the
-    awaiting coroutine at once; a larger one, or one past the budget,
-    is queued to the context instead.
+    completion budget it resumes the awaiting coroutine at once;
+    past the budget it is queued to the context instead.
 
     The mode belongs to the socket or file, so a duplicate of the
     handle shares it while the context holds the original. Code that

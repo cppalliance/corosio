@@ -137,15 +137,6 @@ public:
         return skip_on_success_;
     }
 
-    /** Largest transfer completed inline.
-
-        Completing inline saves one trip through the port, a fixed
-        cost, and keeps the connection's next step on this thread.
-        Past a few pages of copying that trip no longer matters, and
-        holding the thread starves other connections' small requests.
-    */
-    static constexpr DWORD inline_bytes_max = 16384;
-
     /** Consume one unit of the calling thread's inline budget.
 
         @return `true` if this thread runs this scheduler and had
@@ -157,9 +148,8 @@ public:
 
         The handle is in skip-on-success mode, so nothing else will
         deliver the result. Within the calling thread's inline budget
-        a transfer of at most `inline_bytes_max` bytes returns the
-        awaiting coroutine for symmetric transfer; any other result is
-        queued to the port.
+        it returns the awaiting coroutine for symmetric transfer;
+        past the budget the result is queued to the port.
 
         @par Preconditions
         The caller started work for the operation and set its
@@ -174,7 +164,7 @@ public:
     template<class Op>
     std::coroutine_handle<> complete_now(Op& op, DWORD bytes) noexcept
     {
-        if (bytes > inline_bytes_max || !try_consume_inline_budget())
+        if (!try_consume_inline_budget())
         {
             on_completion(&op, 0, bytes);
             return std::noop_coroutine();
