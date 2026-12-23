@@ -331,14 +331,14 @@ jobs:
           COROSIO_BIN: ${{ steps.bins.outputs.head }}
         run: |
           set -e
-          variants="off:skip=0 a16k:wmax=16384,rmax=16384 a16k_b8:wmax=16384,rmax=16384,budget=8 a16k_b4:wmax=16384,rmax=16384,budget=4"
+          variants="off:skip=0 pr:wmax=16384,rmax=16384 post:skip=1,budget=0,wmax=16384,rmax=16384 wonly:wmax=16384,rmax=0 ronly:wmax=0,rmax=16384"
           for i in $(seq 1 "$BENCH_ITERATIONS"); do
             list=$variants
             # reverse the order on even iterations
             if [ $((i % 2)) -eq 0 ]; then list=$(echo $variants | tr ' ' '\n' | tac | tr '\n' ' '); fi
             for v in $list; do
               name=${v%%:*}; cfg=${v#*:}
-              for cat in socket_throughput socket_latency http_server mixed_server; do
+              for cat in accept_churn; do
                 COROSIO_IOCP_SWEEP="$cfg" "$COROSIO_BIN" --library corosio --backend iocp \
                   --duration "$BENCH_DURATION" --category "$cat" \
                   --output "results/$name-$cat-$i.json"
