@@ -26,7 +26,6 @@ namespace boost::corosio::detail {
 template<class Traits, class Socket, class DummyAcc, class Endpoint>
 struct reactor_dgram_base_op : reactor_op<Socket, DummyAcc>
 {
-    void operator()() override;
     void cancel() noexcept override;
 };
 
@@ -43,7 +42,9 @@ template<class Traits, class Socket, class DummyAcc, class Endpoint>
 struct reactor_dgram_send_to_op final
     : reactor_send_to_op<
           reactor_dgram_base_op<Traits, Socket, DummyAcc, Endpoint>>
-{};
+{
+    void operator()() override;
+};
 
 template<class Traits, class Socket, class DummyAcc, class Endpoint>
 struct reactor_dgram_recv_from_op final
@@ -65,13 +66,6 @@ struct reactor_dgram_wait_op final
 
 template<class Traits, class Socket, class DummyAcc, class Endpoint>
 void
-reactor_dgram_base_op<Traits, Socket, DummyAcc, Endpoint>::operator()()
-{
-    complete_io_op(*this);
-}
-
-template<class Traits, class Socket, class DummyAcc, class Endpoint>
-void
 reactor_dgram_base_op<Traits, Socket, DummyAcc, Endpoint>::cancel() noexcept
 {
     if (this->socket_impl_)
@@ -89,9 +83,19 @@ reactor_dgram_connect_op<Traits, Socket, DummyAcc, Endpoint>::operator()()
 
 template<class Traits, class Socket, class DummyAcc, class Endpoint>
 void
+reactor_dgram_send_to_op<Traits, Socket, DummyAcc, Endpoint>::operator()()
+{
+    auto* impl = this->socket_impl_;
+    complete_io_op(*this, [impl, this] { impl->release_op(*this); });
+}
+
+template<class Traits, class Socket, class DummyAcc, class Endpoint>
+void
 reactor_dgram_recv_from_op<Traits, Socket, DummyAcc, Endpoint>::operator()()
 {
-    complete_datagram_op(*this, this->source_out);
+    auto* impl = this->socket_impl_;
+    complete_datagram_op(
+        *this, this->source_out, [impl, this] { impl->release_op(*this); });
 }
 
 template<class Traits, class Socket, class DummyAcc, class Endpoint>

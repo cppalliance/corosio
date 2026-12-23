@@ -10,18 +10,17 @@
 // An object allows one awaited operation of each kind in flight. A
 // second of the same kind, started before the first caller resumed,
 // completes at once with operation_in_progress and leaves the first
-// undisturbed, identically on every backend.
+// undisturbed, identically on every backend. Accepts, datagram sends
+// and receives, and resolves are exempt; see concurrent_message_ops.cpp.
 
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/native/native_io_context.hpp>
 #include <boost/corosio/native/native_tcp_acceptor.hpp>
 #include <boost/corosio/native/native_tcp_socket.hpp>
-#include <boost/corosio/resolver.hpp>
 #include <boost/corosio/signal_set.hpp>
 #include <boost/corosio/socket_option.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
 #include <boost/corosio/tcp_socket.hpp>
-#include <boost/corosio/udp_socket.hpp>
 #include <boost/corosio/wait_type.hpp>
 
 #include <boost/corosio/test/socket_pair.hpp>
@@ -425,40 +424,6 @@ struct concurrent_ops_test
         BOOST_TEST_EQ(buf[0], 'y');
     }
 
-    // Both accept overloads share one kind.
-    void testTwoAccepts()
-    {
-        caller a, b;
-
-        io_context ioc(Backend);
-        auto ex = ioc.get_executor();
-
-        tcp_acceptor acc(ioc);
-        BOOST_TEST(!acc.open());
-        BOOST_TEST(!acc.set_option(socket_option::reuse_address(true)));
-        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
-        BOOST_TEST(!acc.listen());
-        auto ep =
-            endpoint(ipv4_address::loopback(), acc.local_endpoint().port());
-
-        tcp_socket peer(ioc), client(ioc);
-        BOOST_TEST(!client.open());
-
-        capy::run_async(ex)(
-            track(a, nullptr, [&] { return acc.accept(peer); }));
-        capy::run_async(ex)(track(b, &a, [&] { return acc.accept(); }));
-        auto connect = [&]() -> capy::task<> {
-            auto [ec] = co_await client.connect(ep);
-            BOOST_TEST(!ec);
-        };
-        capy::run_async(ex)(connect());
-        ioc.run_for(safety);
-
-        concurrent_ops_detail::check_first(a);
-        BOOST_TEST(peer.is_open());
-        concurrent_ops_detail::check_second(b);
-    }
-
     void testTwoAcceptorWaits()
     {
         caller a, b;
@@ -486,63 +451,6 @@ struct concurrent_ops_test
             BOOST_TEST(!ec);
         };
         capy::run_async(ex)(connect());
-        ioc.run_for(safety);
-
-        concurrent_ops_detail::check_first(a);
-        concurrent_ops_detail::check_second(b);
-    }
-
-    // recv and recv_from share one kind: some backends keep a single
-    // record for them.
-    void testUdpReceivesShareOneKind()
-    {
-        caller a, b;
-        char buf_a[1] = {};
-        char buf_b[1] = {};
-        endpoint source;
-
-        io_context ioc(Backend);
-        auto ex = ioc.get_executor();
-
-        udp_socket rx(ioc), tx(ioc);
-        BOOST_TEST(!rx.open());
-        BOOST_TEST(!rx.bind(endpoint(ipv4_address::loopback(), 0)));
-        BOOST_TEST(!tx.open());
-        auto ep =
-            endpoint(ipv4_address::loopback(), rx.local_endpoint().port());
-
-        // The awaitables refer to their buffers, so these outlive them.
-        capy::mutable_buffer mb_a(buf_a, 1);
-        capy::mutable_buffer mb_b(buf_b, 1);
-        capy::run_async(ex)(
-            track(a, nullptr, [&] { return rx.recv_from(mb_a, source); }));
-        capy::run_async(ex)(track(b, &a, [&] { return rx.recv(mb_b); }));
-        auto send_datagram = [&]() -> capy::task<> {
-            (void)co_await tx.send_to(capy::const_buffer("d", 1), ep);
-        };
-        capy::run_async(ex)(send_datagram());
-        ioc.run_for(safety);
-
-        concurrent_ops_detail::check_first(a);
-        BOOST_TEST_EQ(buf_a[0], 'd');
-        concurrent_ops_detail::check_second(b);
-    }
-
-    void testTwoResolves()
-    {
-        caller a, b;
-
-        io_context ioc(Backend);
-        auto ex = ioc.get_executor();
-        resolver r(ioc);
-
-        auto resolve = [&r] {
-            return r.resolve(
-                "127.0.0.1", "80",
-                resolve_flags::numeric_host | resolve_flags::numeric_service);
-        };
-        capy::run_async(ex)(track(a, nullptr, resolve));
-        capy::run_async(ex)(track(b, &a, resolve));
         ioc.run_for(safety);
 
         concurrent_ops_detail::check_first(a);
@@ -583,10 +491,7 @@ struct concurrent_ops_test
         testUnnamedWaitKindIsErrorWait();
         testNativeReads();
         testCancelReleases();
-        testTwoAccepts();
         testTwoAcceptorWaits();
-        testUdpReceivesShareOneKind();
-        testTwoResolves();
         testTwoSignalWaits();
     }
 };

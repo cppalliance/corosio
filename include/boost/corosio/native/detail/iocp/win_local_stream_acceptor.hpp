@@ -21,11 +21,14 @@
 #include <boost/corosio/detail/object_ref.hpp>
 #include <boost/corosio/detail/intrusive.hpp>
 #include <boost/corosio/native/detail/iocp/win_afd.hpp>
+#include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
+#include <boost/corosio/native/detail/op_cache.hpp>
 
 #include <coroutine>
+#include <mutex>
 
 #include <ws2tcpip.h>
 #include <mswsock.h>
@@ -74,7 +77,10 @@ class win_local_stream_acceptor final
     friend struct local_stream_accept_op;
 
     win_local_stream_service& svc_;
-    local_stream_accept_op acc_;
+    // Any number of accepts may be in flight; each has its own record
+    // from this (guarded by cache_mutex_).
+    op_cache<local_stream_accept_op> accepts_;
+    mutable win_mutex cache_mutex_;
     win_afd_state afd_state_;
     SOCKET socket_ = INVALID_SOCKET;
     corosio::local_endpoint local_endpoint_;
@@ -137,6 +143,12 @@ public:
 
     void set_local_endpoint(corosio::local_endpoint ep) noexcept;
     void close_socket() noexcept;
+
+    /// Take a record.
+    local_stream_accept_op& acquire_op() noexcept;
+
+    /// Return a completed accept's record to its cache.
+    void release_op(local_stream_accept_op& op) noexcept;
 };
 
 } // namespace boost::corosio::detail

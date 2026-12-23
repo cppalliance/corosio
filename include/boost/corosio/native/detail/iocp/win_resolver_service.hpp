@@ -250,7 +250,7 @@ resolve_op::completion(DWORD dwError, DWORD /*bytes*/, OVERLAPPED* ov)
         // The handle dies with this callback's entry; a racing cancel()
         // must not reach one Windows has already reclaimed.
         {
-            std::lock_guard<win_mutex> lock(op->impl->cancel_mutex_);
+            std::lock_guard<win_mutex> lock(op->impl->mutex_);
             op->cancel_handle = nullptr;
         }
 
@@ -272,7 +272,8 @@ inline resolve_op::resolve_op() noexcept : overlapped_op(&do_complete)
 inline void
 resolve_op::do_cancel_impl(overlapped_op* base) noexcept
 {
-    static_cast<resolve_op*>(base)->impl->cancel_lookup();
+    auto* op = static_cast<resolve_op*>(base);
+    op->impl->cancel_lookup(*op);
 }
 
 inline void
@@ -391,9 +392,10 @@ win_resolver::resolve(
     std::string_view service,
     resolve_flags flags,
     std::stop_token token,
-    std::error_code* ec)
+    std::error_code* ec,
+    void** record)
 {
-    auto& op = op_;
+    auto& op = acquire_op(resolves_);
     op.reset();
     // GetAddrInfoExW writes a new list over the pointer.
     op.free_results();
@@ -417,17 +419,20 @@ win_resolver::resolve(
     svc.work_started();
 
     // Prevent impl destruction while the async resolve is in flight and
-    // its completion waits in the scheduler queue: the op is embedded in
-    // this win_resolver, which teardown may otherwise free before the
-    // queued completion drains. Mirrors the reverse path's keepalive.
+    // its completion waits in the scheduler queue: the op lives in this
+    // win_resolver, which teardown may otherwise free before the queued
+    // completion drains. Mirrors the reverse path's keepalive.
     op.object_ref_ = detail::object_ref(this);
+
+    // Before the lookup starts: its callback may complete it at once.
+    *record = &op;
 
     // Under the lock: the handle written here and the callback that
     // retires it must not interleave.
     int result;
     HANDLE late_cancel = nullptr;
     {
-        std::lock_guard<win_mutex> lock(cancel_mutex_);
+        std::lock_guard<win_mutex> lock(mutex_);
         op.cancel_handle = nullptr;
 
         svc.callbacks_pending_.fetch_add(1, std::memory_order_relaxed);
@@ -486,9 +491,10 @@ win_resolver::reverse_resolve(
     endpoint const& ep,
     reverse_flags flags,
     std::stop_token token,
-    std::error_code* ec)
+    std::error_code* ec,
+    void** record)
 {
-    auto& op = reverse_op_;
+    auto& op = acquire_op(reverses_);
     op.reset();
     op.cont   = std::move(cont);
     op.ex     = d;
@@ -502,21 +508,26 @@ win_resolver::reverse_resolve(
     svc_.work_started();
 
     // Prevent impl destruction while work is in flight
-    reverse_pool_op_.resolver_ = this;
-    reverse_pool_op_.ref_      = detail::object_ref(this);
-    reverse_pool_op_.func_     = &win_resolver::do_reverse_resolve_work;
-    reverse_pool_op_.destroy_  = &win_resolver::destroy_reverse_resolve_work;
-    if (auto pec = svc_.pool().post(&reverse_pool_op_))
+    op.object_ref_   = detail::object_ref(this);
+    op.work.op       = &op;
+    op.work.func_    = &win_resolver::do_reverse_resolve_work;
+    op.work.destroy_ = &win_resolver::destroy_reverse_resolve_work;
+    // Before the post: the lookup may complete on a pool thread at once.
+    *record = &op;
+    if (auto pec = svc_.pool().post(&op.work))
     {
         // The pool is shutting down, or the system refused it a thread.
         // Nothing of this resolve went cross-thread, so it answers here
         // rather than through a completion the scheduler has to carry
         // back.
-        reverse_pool_op_.ref_.reset();
+        *record = nullptr;
+        op.object_ref_.reset();
         op.stop_cb.reset();
         svc_.work_finished();
-        *ec = pec;
-        return dispatch_coro(d, std::move(op.cont));
+        *ec    = pec;
+        auto c = std::move(op.cont);
+        release_op(reverses_, op);
+        return dispatch_coro(d, std::move(c));
     }
     // The work the pool took completes on its own thread and is always
     // posted to the scheduler queue, never inline.
@@ -526,22 +537,24 @@ win_resolver::reverse_resolve(
 inline void
 win_resolver::cancel() noexcept
 {
-    op_.request_cancel();
-    reverse_op_.request_cancel();
-    cancel_lookup();
+    resolves_.for_each([this](resolve_op& op) {
+        op.request_cancel();
+        cancel_lookup(op);
+    });
+    reverses_.for_each([](reverse_resolve_op& op) { op.request_cancel(); });
 }
 
 inline void
-win_resolver::cancel_lookup() noexcept
+win_resolver::cancel_lookup(resolve_op& op) noexcept
 {
     // Whoever claims the handle owns it: the callback retires it on
     // entry, and a claim consumes it, so neither a racing callback nor a
     // second cancel() reaches one Windows has reclaimed.
     HANDLE h = nullptr;
     {
-        std::lock_guard<win_mutex> lock(cancel_mutex_);
-        h                 = op_.cancel_handle;
-        op_.cancel_handle = nullptr;
+        std::lock_guard<win_mutex> lock(mutex_);
+        h                = op.cancel_handle;
+        op.cancel_handle = nullptr;
     }
 
     // Outside the lock: GetAddrInfoExCancel can wait on the completion
@@ -551,78 +564,98 @@ win_resolver::cancel_lookup() noexcept
 }
 
 inline std::vector<endpoint>
-win_resolver::take_results()
+win_resolver::take_results(void* record)
 {
-    // Freed whether or not the conversion throws.
+    auto& op = *static_cast<resolve_op*>(record);
+    // The record goes back whether or not the conversion throws, after
+    // the list is freed.
+    struct releaser
+    {
+        win_resolver& self;
+        resolve_op& op;
+        ~releaser()
+        {
+            self.release_op(self.resolves_, op);
+        }
+    } const release{*this, op};
     std::unique_ptr<ADDRINFOEXW, decltype(&::FreeAddrInfoExW)> ai(
-        std::exchange(op_.results, nullptr), &::FreeAddrInfoExW);
+        std::exchange(op.results, nullptr), &::FreeAddrInfoExW);
     if (!ai)
         return {};
     return resolver_detail::convert_results(ai.get());
 }
 
-inline endpoint_name
-win_resolver::take_name()
+inline void
+win_resolver::drop_results(void* record) noexcept
 {
+    auto& op = *static_cast<resolve_op*>(record);
+    op.free_results();
+    release_op(resolves_, op);
+}
+
+inline endpoint_name
+win_resolver::take_name(void* record)
+{
+    auto& op = *static_cast<reverse_resolve_op*>(record);
+    struct releaser
+    {
+        win_resolver& self;
+        reverse_resolve_op& op;
+        ~releaser()
+        {
+            self.release_op(self.reverses_, op);
+        }
+    } const release{*this, op};
     return endpoint_name{
-        resolver_detail::from_wide(reverse_op_.host),
-        resolver_detail::from_wide(reverse_op_.service)};
+        resolver_detail::from_wide(op.host),
+        resolver_detail::from_wide(op.service)};
+}
+
+inline void
+win_resolver::drop_name(void* record) noexcept
+{
+    release_op(reverses_, *static_cast<reverse_resolve_op*>(record));
 }
 
 inline void
 win_resolver::do_reverse_resolve_work(pool_work_item* w) noexcept
 {
-    auto* pw   = static_cast<pool_op*>(w);
-    auto* self = pw->resolver_;
+    auto& op = *static_cast<reverse_pool_op*>(w)->op;
 
     sockaddr_storage ss{};
     int ss_len;
 
-    if (self->reverse_op_.ep.is_v4())
+    if (op.ep.is_v4())
     {
-        auto sa = to_sockaddr_in(self->reverse_op_.ep);
+        auto sa = to_sockaddr_in(op.ep);
         std::memcpy(&ss, &sa, sizeof(sa));
         ss_len = sizeof(sockaddr_in);
     }
     else
     {
-        auto sa = to_sockaddr_in6(self->reverse_op_.ep);
+        auto sa = to_sockaddr_in6(op.ep);
         std::memcpy(&ss, &sa, sizeof(sa));
         ss_len = sizeof(sockaddr_in6);
     }
 
-    auto& op   = self->reverse_op_;
     int result = ::GetNameInfoW(
         reinterpret_cast<sockaddr*>(&ss), ss_len, op.host, NI_MAXHOST,
         op.service, NI_MAXSERV, resolver_detail::flags_to_ni_flags(op.flags));
 
-    if (!self->reverse_op_.cancelled.load(std::memory_order_acquire))
-    {
-        if (result == 0)
-            self->reverse_op_.gai_error = 0;
-        else
-        {
-            self->reverse_op_.gai_error = result;
-        }
-    }
+    if (!op.cancelled.load(std::memory_order_acquire))
+        op.gai_error = result;
 
-    // Hand the keepalive to the op: the completion waits in the
-    // scheduler's queue, and the implementation embedding it must
-    // outlive that wait. Nothing may touch *self after the post.
-    self->reverse_op_.object_ref_ = std::move(pw->ref_);
-
-    // Post only; the initiation credit is released where the op is
-    // consumed.
-    self->svc_.post(&self->reverse_op_);
+    // The op's keepalive holds the implementation it lives in while the
+    // completion waits in the scheduler's queue. Nothing may touch the
+    // op after the post; the initiation credit is released where the
+    // op is consumed.
+    op.impl->svc_.post(&op);
 }
 
 inline void
 win_resolver::destroy_reverse_resolve_work(pool_work_item* w) noexcept
 {
-    auto* pw                      = static_cast<pool_op*>(w);
-    auto* self                    = pw->resolver_;
-    self->reverse_op_.object_ref_ = std::move(pw->ref_);
-    self->reverse_op_.destroy();
+    static_cast<reverse_pool_op*>(w)->op->destroy();
 }
 
 // win_resolver_service

@@ -248,15 +248,12 @@ xref:4.guide/4m.error-handling.adoc[Error Handling].
 
 == Concurrent Operations
 
-A cpp:udp_socket[] permits one outstanding send (`send` or `send_to`) and one
-outstanding receive (`recv` or `recv_from`) at a time. A second
-cpp:udp_socket::recv_from[recv_from] started while one is pending completes immediately with `std::errc::operation_in_progress`
-and leaves the first undisturbed. This is enough for the common pattern of a single coroutine that
-alternates send and receive. It also suits a pair of coroutines where one
-drives outbound traffic and the other drains the receive queue.
-
-For higher concurrency, use multiple sockets — UDP has no per-connection
-cost in the kernel, so a server can run several receivers in parallel.
+A cpp:udp_socket[] allows any number of sends (`send` or `send_to`) and
+receives (`recv` or `recv_from`) in flight at once. Each takes one whole
+datagram, and those of one direction are carried out in the order they
+started. Every handler of a server can reply through the socket bound to
+its port, with no queue of its own for the replies. Several receivers
+can also take datagrams from one socket.
 
 == Comparison with TCP
 

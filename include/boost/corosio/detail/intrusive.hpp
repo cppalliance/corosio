@@ -268,6 +268,58 @@ public:
         w->next_ = nullptr;
         return w;
     }
+
+    /// Peek at the head element without removing it.
+    T* front() const noexcept
+    {
+        return head_;
+    }
+
+    /// Forget every element without touching them.
+    void clear() noexcept
+    {
+        head_ = nullptr;
+        tail_ = nullptr;
+    }
+
+    /** Check whether @p w is linked in this queue.
+
+        @par Complexity
+        Linear in the number of elements.
+    */
+    bool contains(T const* w) const noexcept
+    {
+        for (T const* p = head_; p; p = p->next_)
+            if (p == w)
+                return true;
+        return false;
+    }
+
+    /** Unlink @p w if it is a member of this queue.
+
+        @par Complexity
+        Linear in the number of elements before @p w.
+
+        @return True if @p w was found and removed.
+    */
+    bool remove(T* w) noexcept
+    {
+        T* prev = nullptr;
+        for (T* p = head_; p; prev = p, p = p->next_)
+        {
+            if (p != w)
+                continue;
+            if (prev)
+                prev->next_ = p->next_;
+            else
+                head_ = p->next_;
+            if (tail_ == p)
+                tail_ = prev;
+            p->next_ = nullptr;
+            return true;
+        }
+        return false;
+    }
 };
 
 } // namespace boost::corosio::detail

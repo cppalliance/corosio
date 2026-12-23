@@ -27,7 +27,7 @@
     Bridges the global POSIX signal self-pipe (see posix_signal_service.hpp)
     to the reactor backends (epoll/kqueue/select). The concrete scheduler owns
     one of these for its lifetime and, in register_signal_reader(), parks the
-    drain op as the descriptor's read_op then calls register_descriptor().
+    drain op in the descriptor's read_ops then calls register_descriptor().
 
     On each read-readiness edge the drain op completes without touching the
     pipe, and invoke_deferred_io runs it once the descriptor lock is
@@ -61,7 +61,7 @@ struct reactor_signal_pipe_reader
                 // An edge seen while unparked set read_ready instead.
                 if (!desc.read_ready)
                 {
-                    desc.read_op = this;
+                    desc.read_ops.push(this);
                     break;
                 }
                 desc.read_ready = false;
@@ -84,8 +84,11 @@ struct reactor_signal_pipe_reader
     // scheduler::register_descriptor(read_fd, ...).
     reactor_descriptor_state* arm() noexcept
     {
-        op.reader    = this;
-        desc.read_op = &op;
+        op.reader = this;
+        // A registration that failed left the op parked; the retry
+        // parks it once.
+        desc.read_ops.clear();
+        desc.read_ops.push(&op);
         return &desc;
     }
 };

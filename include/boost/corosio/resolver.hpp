@@ -34,6 +34,7 @@
 #include <string_view>
 #include <vector>
 #include <type_traits>
+#include <utility>
 
 namespace boost::corosio {
 
@@ -188,12 +189,8 @@ struct endpoint_name
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. One forward resolve, through either
-    overload, and one reverse resolve may be in flight at once.
-    Another of the same kind, started before the first's caller
-    resumed, completes immediately with
-    `std::errc::operation_in_progress` and leaves the first
-    undisturbed.
+    Shared objects: Unsafe. Any number of forward and reverse
+    resolves may be in flight at once, each with its own result.
 
     @par Semantics
     Wraps platform DNS resolution (`getaddrinfo`/`getnameinfo`).
@@ -246,11 +243,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         std::string host_;
         std::string service_;
         resolve_flags flags_;
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return r_.busy_flag(detail::op_read);
-        }
+        mutable void* record_ = nullptr;
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
@@ -258,7 +251,8 @@ class BOOST_COROSIO_DECL resolver : public io_object
             std::stop_token const& token) const
         {
             return r_.get().resolve(
-                std::move(cont), ex, host_, service_, flags_, token, &ec_);
+                std::move(cont), ex, host_, service_, flags_, token, &ec_,
+                &record_);
         }
 
     public:
@@ -266,9 +260,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         // memory reaches the awaiter.
         [[nodiscard]] capy::results<std::vector<endpoint>> await_resume() const
         {
-            detail::op_busy_guard const release{this->busy_};
-            if (!this->ec_)
-                this->value_ = r_.get().take_results();
+            r_.take_results(record_, this->ec_, this->value_);
             return {this->ec_, std::move(this->value_)};
         }
     };
@@ -292,11 +284,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         resolver& r_;
         std::string host_;
         resolve_flags flags_;
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return r_.busy_flag(detail::op_read);
-        }
+        mutable void* record_ = nullptr;
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
@@ -306,7 +294,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
             // An empty service reaches the system resolver as null,
             // which is the host-only query
             return r_.get().resolve(
-                std::move(cont), ex, host_, {}, flags_, token, &ec_);
+                std::move(cont), ex, host_, {}, flags_, token, &ec_, &record_);
         }
 
     public:
@@ -315,9 +303,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         [[nodiscard]] capy::results<std::vector<ip_address>>
         await_resume() const
         {
-            detail::op_busy_guard const release{this->busy_};
-            if (!ec_)
-                value_ = r_.get().take_results();
+            r_.take_results(record_, ec_, value_);
             std::vector<ip_address> addrs;
             addrs.reserve(value_.size());
             for (auto const& entry : value_)
@@ -361,11 +347,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         resolver& r_;
         endpoint ep_;
         reverse_flags flags_;
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return r_.busy_flag(detail::op_write);
-        }
+        mutable void* record_ = nullptr;
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
@@ -373,7 +355,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
             std::stop_token const& token) const
         {
             return r_.get().reverse_resolve(
-                std::move(cont), ex, ep_, flags_, token, &ec_);
+                std::move(cont), ex, ep_, flags_, token, &ec_, &record_);
         }
 
     public:
@@ -381,9 +363,7 @@ class BOOST_COROSIO_DECL resolver : public io_object
         // memory reaches the awaiter.
         [[nodiscard]] capy::results<endpoint_name> await_resume() const
         {
-            detail::op_busy_guard const release{this->busy_};
-            if (!this->ec_)
-                this->value_ = r_.get().take_name();
+            r_.take_name(record_, this->ec_, this->value_);
             return {this->ec_, std::move(this->value_)};
         }
     };
@@ -604,6 +584,9 @@ public:
             @param flags Flags controlling the lookup.
             @param token Stop token for cancellation.
             @param ec Output error code.
+            @param record Set, before the lookup can complete, to the
+                lookup's record when one was started; the resumed
+                caller hands it to `take_results` or `drop_results`.
 
             @return Coroutine handle to resume immediately.
         */
@@ -614,17 +597,27 @@ public:
             std::string_view service,
             resolve_flags flags,
             std::stop_token token,
-            std::error_code* ec) = 0;
+            std::error_code* ec,
+            void** record) = 0;
 
-        /** Return the endpoints of the resolve that just succeeded.
+        /** Return the endpoints a successful resolve found.
 
             Called once, from the resumed coroutine. The lookup keeps
             its native results until then, so nothing is allocated
-            where a failure could not reach the caller.
+            where a failure could not reach the caller. The record is
+            released even if this throws.
+
+            @param record The record `resolve` set.
 
             @throws std::bad_alloc If memory is exhausted.
         */
-        virtual std::vector<endpoint> take_results() = 0;
+        virtual std::vector<endpoint> take_results(void* record) = 0;
+
+        /** Release the record of a resolve that failed.
+
+            @param record The record `resolve` set.
+        */
+        virtual void drop_results(void* record) noexcept = 0;
 
         /** Initiate an asynchronous reverse DNS resolution.
 
@@ -634,6 +627,9 @@ public:
             @param flags Flags controlling the lookup.
             @param token Stop token for cancellation.
             @param ec Output error code.
+            @param record Set, before the lookup can complete, to the
+                lookup's record when one was started; the resumed
+                caller hands it to `take_name` or `drop_name`.
 
             @return Coroutine handle to resume immediately.
         */
@@ -643,15 +639,25 @@ public:
             endpoint const& ep,
             reverse_flags flags,
             std::stop_token token,
-            std::error_code* ec) = 0;
+            std::error_code* ec,
+            void** record) = 0;
 
-        /** Return the name found by the reverse resolve that just succeeded.
+        /** Return the name a successful reverse resolve found.
 
-            Called once, from the resumed coroutine.
+            Called once, from the resumed coroutine. The record is
+            released even if this throws.
+
+            @param record The record `reverse_resolve` set.
 
             @throws std::bad_alloc If memory is exhausted.
         */
-        virtual endpoint_name take_name() = 0;
+        virtual endpoint_name take_name(void* record) = 0;
+
+        /** Release the record of a reverse resolve that failed.
+
+            @param record The record `reverse_resolve` set.
+        */
+        virtual void drop_name(void* record) noexcept = 0;
 
         /// Cancel pending resolve operations.
         virtual void cancel() noexcept = 0;
@@ -664,10 +670,52 @@ protected:
     */
     explicit resolver(handle h) noexcept : io_object(std::move(h)) {}
 
+    /* Hand a finished resolve's record back, keeping its results only
+       when it succeeded. */
+    template<class Impl>
+    static void finish(
+        Impl& impl,
+        void*& record,
+        std::error_code ec,
+        std::vector<endpoint>& out)
+    {
+        auto* r = std::exchange(record, nullptr);
+        if (!r)
+            return;
+        if (ec)
+            impl.drop_results(r);
+        else
+            out = impl.take_results(r);
+    }
+
+    template<class Impl>
+    static void
+    finish(Impl& impl, void*& record, std::error_code ec, endpoint_name& out)
+    {
+        auto* r = std::exchange(record, nullptr);
+        if (!r)
+            return;
+        if (ec)
+            impl.drop_name(r);
+        else
+            out = impl.take_name(r);
+    }
+
 private:
     inline implementation& get() const noexcept
     {
         return *static_cast<implementation*>(h_.get());
+    }
+
+    void take_results(
+        void*& record, std::error_code ec, std::vector<endpoint>& out) const
+    {
+        finish(get(), record, ec, out);
+    }
+
+    void take_name(void*& record, std::error_code ec, endpoint_name& out) const
+    {
+        finish(get(), record, ec, out);
     }
 };
 

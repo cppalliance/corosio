@@ -26,6 +26,12 @@
 
 namespace boost::corosio::detail {
 
+/// Release nothing: the op's record is a fixed field of its object.
+struct no_release
+{
+    void operator()() const noexcept {}
+};
+
 /** Complete a base read/write operation.
 
     Translates the recorded errno and cancellation state into
@@ -34,10 +40,11 @@ namespace boost::corosio::detail {
 
     @tparam Op The concrete operation type.
     @param op The operation to complete.
+    @param release Returns the op's record to its cache.
 */
-template<typename Op>
+template<typename Op, class Release = no_release>
 void
-complete_io_op(Op& op)
+complete_io_op(Op& op, Release release = {})
 {
     op.stop_cb.reset();
     // scheduler_ is null until the descriptor is registered; an op
@@ -55,7 +62,7 @@ complete_io_op(Op& op)
         op.errn != 0 ? make_err(op.errn) : std::error_code{},
         op.is_read_operation(), op.bytes_transferred, /*empty_buffer=*/false);
 
-    coro_resume(&op);
+    coro_resume(&op, release);
 }
 
 /** Complete a wait operation.
@@ -174,8 +181,8 @@ setup_accepted_socket(
     impl.desc_state_.fd = accepted_fd;
     {
         conditionally_enabled_mutex::scoped_lock lock(impl.desc_state_.mutex);
-        impl.desc_state_.read_op    = nullptr;
-        impl.desc_state_.write_op   = nullptr;
+        impl.desc_state_.read_ops.clear();
+        impl.desc_state_.write_ops.clear();
         impl.desc_state_.connect_op = nullptr;
     }
     if (auto ec = socket_svc->scheduler().register_descriptor(
@@ -206,10 +213,11 @@ setup_accepted_socket(
     @tparam SocketImpl The concrete socket implementation type.
     @tparam Op The concrete accept operation type.
     @param op The operation to complete.
+    @param release Returns the op's record to its cache.
 */
-template<typename SocketImpl, typename Op>
+template<typename SocketImpl, typename Op, class Release = no_release>
 void
-complete_accept_op(Op& op)
+complete_accept_op(Op& op, Release release = {})
 {
     op.stop_cb.reset();
     if (auto* sched = op.acceptor_impl_->desc_state_.scheduler_)
@@ -241,7 +249,7 @@ complete_accept_op(Op& op)
         }
     }
 
-    coro_resume(&op);
+    coro_resume(&op, release);
 }
 
 /** Complete a datagram operation with optional source endpoint capture.
@@ -254,10 +262,11 @@ complete_accept_op(Op& op)
     @param op The operation to complete.
     @param source_out Optional pointer to store source endpoint
         (non-null for recv_from, null for send_to).
+    @param release Returns the op's record to its cache.
 */
-template<typename Op, typename Endpoint>
+template<typename Op, typename Endpoint, class Release = no_release>
 void
-complete_datagram_op(Op& op, Endpoint* source_out)
+complete_datagram_op(Op& op, Endpoint* source_out, Release release = {})
 {
     op.stop_cb.reset();
     if (op.socket_impl_)
@@ -278,7 +287,7 @@ complete_datagram_op(Op& op, Endpoint* source_out)
         *source_out =
             from_sockaddr_as(op.source_storage, op.source_addrlen, Endpoint{});
 
-    coro_resume(&op);
+    coro_resume(&op, release);
 }
 
 } // namespace boost::corosio::detail

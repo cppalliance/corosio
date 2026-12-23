@@ -200,6 +200,82 @@ struct intrusive_test
         }
     }
 
+    void testQueueFront()
+    {
+        intrusive_queue<queue_item> q;
+        BOOST_TEST(q.front() == nullptr);
+
+        queue_item a{1}, b{2};
+        q.push(&a);
+        q.push(&b);
+        BOOST_TEST(q.front() == &a);
+        BOOST_TEST(q.pop() == &a);
+        BOOST_TEST(q.front() == &b);
+    }
+
+    void testQueueRemove()
+    {
+        queue_item a{1}, b{2}, c{3}, d{4};
+
+        // Head, middle and tail each unlink, and the tail moves back.
+        {
+            intrusive_queue<queue_item> q;
+            q.push(&a);
+            q.push(&b);
+            q.push(&c);
+            BOOST_TEST(q.remove(&b));
+            BOOST_TEST(q.remove(&c));
+            q.push(&d);
+            BOOST_TEST(q.remove(&a));
+            BOOST_TEST(q.pop() == &d);
+            BOOST_TEST(q.empty());
+        }
+
+        // A non-member is left alone.
+        {
+            intrusive_queue<queue_item> q;
+            q.push(&a);
+            BOOST_TEST(!q.remove(&b));
+            BOOST_TEST(q.pop() == &a);
+        }
+
+        // Clearing forgets the elements without unlinking them.
+        {
+            intrusive_queue<queue_item> q;
+            q.push(&a);
+            q.push(&b);
+            q.clear();
+            BOOST_TEST(q.empty());
+            BOOST_TEST(q.front() == nullptr);
+            q.push(&c);
+            BOOST_TEST(q.pop() == &c);
+        }
+
+        // Removing the only element empties the queue.
+        {
+            intrusive_queue<queue_item> q;
+            q.push(&a);
+            BOOST_TEST(q.remove(&a));
+            BOOST_TEST(q.empty());
+            q.push(&b);
+            BOOST_TEST(q.pop() == &b);
+        }
+    }
+
+    void testQueueContains()
+    {
+        queue_item a{1}, b{2}, c{3};
+        intrusive_queue<queue_item> q;
+        BOOST_TEST(!q.contains(&a));
+        q.push(&a);
+        q.push(&b);
+        BOOST_TEST(q.contains(&a));
+        BOOST_TEST(q.contains(&b));
+        BOOST_TEST(!q.contains(&c));
+        BOOST_TEST(q.pop() == &a);
+        BOOST_TEST(!q.contains(&a));
+    }
+
     void testQueueMove()
     {
         intrusive_queue<queue_item> src;
@@ -220,6 +296,9 @@ struct intrusive_test
         testListMove();
         testQueuePushPop();
         testQueueSplice();
+        testQueueFront();
+        testQueueRemove();
+        testQueueContains();
         testQueueMove();
     }
 };

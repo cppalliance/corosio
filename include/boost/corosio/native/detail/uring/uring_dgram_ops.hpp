@@ -19,6 +19,7 @@
 
 #include <boost/corosio/detail/dispatch_coro.hpp>
 #include <boost/corosio/native/detail/uring/uring_op.hpp>
+#include <boost/corosio/native/detail/uring/uring_op_lane.hpp>
 #include <boost/corosio/native/detail/coro_op_complete.hpp>
 #include <boost/corosio/native/detail/speculative_state.hpp>
 #include <boost/corosio/native/detail/uring/uring_socket_ops.hpp>
@@ -33,6 +34,57 @@
 #include <sys/uio.h>
 
 namespace boost::corosio::detail {
+
+/* Hand the lane on from a completed owner, and submit the op that
+   takes it. Submitted before the owner's caller resumes, so the
+   kernel is not left idle while that caller runs. A cancelled op is
+   submitted too: linking it queues its cancel. */
+template<class Op>
+void
+uring_lane_advance(Op& done) noexcept
+{
+    if (!done.lane_owner)
+        return;
+    done.lane->finish(
+        [](Op& next) noexcept { uring_submit_op(*next.sched_, &next); });
+}
+
+/* Submit `op`, or queue it behind the op of its kind the kernel
+   holds. Work for it is already counted. A queued op may complete
+   and be freed on another thread at once, so it is not touched
+   after being queued. */
+template<class Op>
+void
+uring_lane_submit(Op& op) noexcept
+{
+    using claim = typename uring_op_lane<Op>::claim;
+    switch (op.lane->claim_or_wait(op))
+    {
+    case claim::submit:
+        uring_submit_op(*op.sched_, &op);
+        break;
+    // LCOV_EXCL_START: only a stop on another thread lands between
+    // arming the op and queuing it.
+    case claim::cancelled:
+        op.sched_->post_deferred(&op);
+        break;
+    // LCOV_EXCL_STOP
+    case claim::queued:
+        break;
+    }
+}
+
+/* Complete a waiting op cancelled by its stop token at once: the op
+   ahead of it may never complete. */
+template<class Op>
+bool
+uring_lane_withdraw(Op& op) noexcept
+{
+    if (!op.lane || !op.lane->withdraw(op))
+        return false;
+    op.sched_->post_deferred(&op);
+    return true;
+}
 
 /** Datagram send op — connected and unconnected.
 
@@ -54,8 +106,23 @@ struct uring_dgram_send_op : uring_op
     int msg_flags                         = 0;
     detail::speculative_state* spec_state = nullptr;
 
+    /// The lane whose cache holds this record.
+    uring_op_lane<uring_dgram_send_op>* lane = nullptr;
+
+    /// True while this op holds its lane.
+    bool lane_owner = false;
+
     uring_dgram_send_op() noexcept : uring_op(uring_handler_tag<&do_handler>{})
     {
+    }
+
+    void on_cancel() noexcept override
+    {
+        // Set before trying the queue: an initiator about to queue this
+        // op checks the flag under the lane lock and refuses to queue it.
+        cancelled.store(true, std::memory_order_seq_cst);
+        if (!uring_lane_withdraw(*this))
+            uring_op::on_cancel();
     }
 
     /** Reset and initialize with pre-built `iovec` entries. */
@@ -139,7 +206,9 @@ struct uring_dgram_send_op : uring_op
             self->spec_state->on_async_write_ready();
         }
 
-        coro_resume(self);
+        uring_lane_advance(*self);
+        auto* lane = self->lane;
+        coro_resume(self, [lane, self] { lane->release(*self); });
     }
 };
 
@@ -171,8 +240,23 @@ struct uring_dgram_recv_op : uring_op
     void (*source_writer)(void*, sockaddr_storage const&, socklen_t) noexcept =
         nullptr;
 
+    /// The lane whose cache holds this record.
+    uring_op_lane<uring_dgram_recv_op>* lane = nullptr;
+
+    /// True while this op holds its lane.
+    bool lane_owner = false;
+
     uring_dgram_recv_op() noexcept : uring_op(uring_handler_tag<&do_handler>{})
     {
+    }
+
+    void on_cancel() noexcept override
+    {
+        // Set before trying the queue: an initiator about to queue this
+        // op checks the flag under the lane lock and refuses to queue it.
+        cancelled.store(true, std::memory_order_seq_cst);
+        if (!uring_lane_withdraw(*this))
+            uring_op::on_cancel();
     }
 
     /** Reset and initialize with pre-built `iovec` entries. */
@@ -266,7 +350,9 @@ struct uring_dgram_recv_op : uring_op
                 self->source_writer_ctx, self->source_storage,
                 self->msg.msg_namelen);
 
-        coro_resume(self);
+        uring_lane_advance(*self);
+        auto* lane = self->lane;
+        coro_resume(self, [lane, self] { lane->release(*self); });
     }
 };
 

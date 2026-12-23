@@ -374,21 +374,8 @@ private:
         fn(wait_er_);
     }
 
-    /// Apply @a fn to each op and the descriptor_state slot it parks in.
-    template<class Fn>
-    void for_each_desc_entry(Fn fn) noexcept
-    {
-        fn(rd_, desc_state_.read_op);
-        fn(wr_, desc_state_.write_op);
-        fn(wait_rd_, desc_state_.wait_read_op);
-        fn(wait_wr_, desc_state_.wait_write_op);
-        fn(wait_er_, desc_state_.wait_error_op);
-    }
-
     /// Sweep every op slot, then drop the reactor registration.
     void quiesce() noexcept;
-
-    reactor_op_base** op_to_desc_slot(base_op& op) noexcept;
 
     int fd_           = -1;
     std::atomic<bool> nonblocking_{false};
@@ -451,28 +438,6 @@ reactor_descriptor<Derived, Traits, Service, Acceptor>::
     native_handle_type released = fd_;
     fd_                         = -1;
     return released;
-}
-
-// ============================================================
-// Op slot lookup
-// ============================================================
-
-template<class Derived, class Traits, class Service, class Acceptor>
-reactor_op_base**
-reactor_descriptor<Derived, Traits, Service, Acceptor>::op_to_desc_slot(
-    base_op& op) noexcept
-{
-    if (&op == static_cast<void*>(&rd_))
-        return &desc_state_.read_op;
-    if (&op == static_cast<void*>(&wr_))
-        return &desc_state_.write_op;
-    if (&op == static_cast<void*>(&wait_rd_))
-        return &desc_state_.wait_read_op;
-    if (&op == static_cast<void*>(&wait_wr_))
-        return &desc_state_.wait_write_op;
-    if (&op == static_cast<void*>(&wait_er_))
-        return &desc_state_.wait_error_op;
-    return nullptr;
 }
 
 // ============================================================
@@ -589,7 +554,7 @@ reactor_descriptor<Derived, Traits, Service, Acceptor>::do_read_some(
         op.start(token, static_cast<Derived*>(this));
         op.object_ref_ = detail::object_ref(this);
 
-        this->register_op(op, desc_state_.read_op, desc_state_.read_ready);
+        this->register_op(op, desc_state_.read_ops, desc_state_.read_ready);
         return std::noop_coroutine();
     }
 
@@ -679,7 +644,7 @@ reactor_descriptor<Derived, Traits, Service, Acceptor>::do_read_some(
     op.start(token, static_cast<Derived*>(this));
     op.object_ref_ = detail::object_ref(this);
 
-    this->register_op(op, desc_state_.read_op, desc_state_.read_ready);
+    this->register_op(op, desc_state_.read_ops, desc_state_.read_ready);
     return std::noop_coroutine();
 }
 
@@ -782,7 +747,7 @@ reactor_descriptor<Derived, Traits, Service, Acceptor>::do_write_some(
         op.object_ref_ = detail::object_ref(this);
 
         this->register_op(
-            op, desc_state_.write_op, desc_state_.write_ready, true);
+            op, desc_state_.write_ops, desc_state_.write_ready, true);
         return std::noop_coroutine();
     }
 
@@ -856,7 +821,7 @@ reactor_descriptor<Derived, Traits, Service, Acceptor>::do_write_some(
     op.start(token, static_cast<Derived*>(this));
     op.object_ref_ = detail::object_ref(this);
 
-    this->register_op(op, desc_state_.write_op, desc_state_.write_ready, true);
+    this->register_op(op, desc_state_.write_ops, desc_state_.write_ready, true);
     return std::noop_coroutine();
 }
 

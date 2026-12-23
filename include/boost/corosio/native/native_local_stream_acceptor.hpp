@@ -127,11 +127,6 @@ class native_local_stream_acceptor : public local_stream_acceptor
             return {this->ec_};
         }
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return acc_.busy_flag(detail::op_read);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -163,11 +158,6 @@ class native_local_stream_acceptor : public local_stream_acceptor
             return {
                 this->ec_,
                 native_local_stream_socket<Backend>(std::move(peer_h_))};
-        }
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return acc_.busy_flag(detail::op_read);
         }
 
         std::coroutine_handle<> dispatch(

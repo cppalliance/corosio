@@ -27,6 +27,7 @@
 #include <boost/corosio/io_context.hpp>
 #include <boost/corosio/tcp_socket.hpp>
 #include <boost/corosio/tcp_acceptor.hpp>
+#include <boost/corosio/udp_socket.hpp>
 #include <boost/corosio/random_access_file.hpp>
 #include <boost/corosio/tcp_server.hpp>
 #include <boost/corosio/socket_option.hpp>
@@ -460,6 +461,60 @@ struct zero_alloc_test
         BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
     }
 
+    // Several receives parked on one datagram socket each hold a record
+    // from the socket's cache, which grows to the most ever in flight
+    // and then stops allocating.
+    void testConcurrentDatagramsAreZeroAlloc()
+    {
+        constexpr int depth = 4;
+
+        io_context ioc(Backend);
+        auto ex = ioc.get_executor();
+
+        udp_socket rx(ioc), tx(ioc);
+        BOOST_TEST(!rx.open());
+        BOOST_TEST(!rx.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!tx.open());
+        endpoint to_rx(ipv4_address::loopback(), rx.local_endpoint().port());
+
+        char in[depth]        = {};
+        char const out[depth] = {'a', 'b', 'c', 'd'};
+        auto cycle            = [&] {
+            int received = 0;
+            for (int i = 0; i < depth; ++i)
+                capy::run_async(
+                    ex)([](udp_socket& s, char* b, int& got) -> capy::task<> {
+                    auto [ec, n] = co_await s.recv(capy::mutable_buffer(b, 1));
+                    if (!ec && n == 1)
+                        ++got;
+                }(rx, &in[i], received));
+            for (int i = 0; i < depth; ++i)
+                capy::run_async(ex)(
+                    [](udp_socket& s, char const* b,
+                       endpoint to) -> capy::task<> {
+                        std::ignore =
+                            co_await s.send_to(capy::const_buffer(b, 1), to);
+                    }(tx, &out[i], to_rx));
+            // Bounded: a lost datagram must fail the test, not hang it.
+            while (ioc.run_one_for(std::chrono::seconds(5)) != 0)
+            {
+            }
+            ioc.restart();
+            BOOST_TEST_EQ(received, depth);
+        };
+
+        for (int i = 0; i < warmup_cycles; ++i)
+            cycle();
+
+        alloc_count.store(0, std::memory_order_relaxed);
+        alloc_armed.store(true, std::memory_order_relaxed);
+        for (int i = 0; i < measured_cycles; ++i)
+            cycle();
+        alloc_armed.store(false, std::memory_order_relaxed);
+
+        BOOST_TEST_EQ(alloc_count.load(std::memory_order_relaxed), 0LL);
+    }
+
     // tcp_server connection churn: launching a worker used to cost a
     // fresh stop_source state, a globally allocated launch_wrapper
     // frame, and a heap wrapper op for the bare-handle post. All
@@ -558,6 +613,7 @@ struct zero_alloc_test
         if (!alloc_counter_is_live("boost.corosio.zero_alloc"))
             return;
         testAcceptEchoCloseIsZeroAlloc();
+        testConcurrentDatagramsAreZeroAlloc();
         testWaitIsZeroAlloc();
         testReuseIdentityIsZeroAlloc();
 #if BOOST_COROSIO_POSIX

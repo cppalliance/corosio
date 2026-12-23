@@ -243,6 +243,67 @@ struct uring_faults
         ::close(c2);
     }
 
+    /* An accept still parked when an error ends the arming renews it.
+       A renewal that cannot get an SQE completes that accept with the
+       error rather than leaving it parked on an arming that never
+       reached the kernel.
+    */
+    void testRenewalSqFull()
+    {
+        io_context ioc(uring);
+        tcp_acceptor acc(ioc, uring_loopback());
+        auto [a, b] = must(test::make_socket_pair(ioc));
+
+        // A read in flight on `a`; closing it from the first accept's
+        // completion flushes the ring, which applies the fill before
+        // the arming's end is handled.
+        char buf[1];
+        capy::run_async(ioc.get_executor())(
+            [](tcp_socket& s, char* p) -> capy::task<> {
+                std::ignore = co_await s.read_some(capy::mutable_buffer(p, 1));
+            }(a, buf));
+
+        std::optional<fault_scope> fill;
+        tcp_socket p1(ioc), p2(ioc);
+        std::error_code e1, e2;
+        bool d1 = false, d2 = false;
+        auto first = [&]() -> capy::task<> {
+            auto [ec] = co_await acc.accept(p1);
+            e1        = ec;
+            d1        = true;
+            fill.emplace(sys::uring_sq_fill, 0);
+            a.close();
+        };
+        auto second = [&]() -> capy::task<> {
+            auto [ec] = co_await acc.accept(p2);
+            e2        = ec;
+            d2        = true;
+        };
+        {
+            // The kernel itself refuses the arming's descriptor.
+            sqe_fault_scope q(IORING_OP_ACCEPT, 0, -1);
+            capy::run_async(ioc.get_executor())(first());
+            capy::run_async(ioc.get_executor())(second());
+            for (int i = 0; i < 1000 && !d2; ++i)
+                std::ignore = ioc.run_one_for(std::chrono::milliseconds(10));
+            BOOST_TEST(q.fired());
+        }
+        bool const filled = fill.has_value() && fill->fired();
+        fill.reset();
+
+        BOOST_TEST(d1);
+        BOOST_TEST(e1 == std::errc::bad_file_descriptor);
+        BOOST_TEST(filled);
+        BOOST_TEST(d2);
+        BOOST_TEST(e2 == std::errc::resource_unavailable_try_again);
+        BOOST_TEST(!p2.is_open());
+
+        acc.close();
+        b.close();
+        ioc.restart();
+        std::ignore = ioc.run_for(std::chrono::seconds(2));
+    }
+
     /* A full submission queue does not hold a close.
 
        A ring clamped to one SQE spends it on the wakeup poll, and the
@@ -1300,6 +1361,73 @@ struct uring_faults
         BOOST_TEST(!peer.is_open());
     }
 
+    // An arming the kernel ends with an error goes to the first parked
+    // accept; one still parked behind it renews the arming, so it still
+    // gets the next connection.
+    void testMultishotRearmKeepsAccepting()
+    {
+        io_context ioc(uring);
+        auto ex = ioc.get_executor();
+
+        tcp_acceptor acc(ioc);
+        BOOST_TEST(!acc.open(family::v4));
+        BOOST_TEST(!acc.bind(endpoint(ipv4_address::loopback(), 0)));
+        BOOST_TEST(!acc.listen());
+        cqe_fault_scope q(-1, IORING_OP_ACCEPT, -EAGAIN, IORING_CQE_F_MORE);
+
+        sockaddr_in sa{};
+        sa.sin_family      = AF_INET;
+        sa.sin_port        = htons(acc.local_endpoint().port());
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        auto connect_raw   = [&] {
+            int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            BOOST_TEST_EQ(
+                ::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0);
+            return fd;
+        };
+
+        tcp_socket p1(ioc), p2(ioc);
+        std::error_code e1, e2;
+        bool d1 = false, d2 = false;
+        auto accepter = [](tcp_acceptor& a, tcp_socket& p,
+                           std::error_code& ec_out,
+                           bool& done) -> capy::task<> {
+            auto [ec] = co_await a.accept(p);
+            ec_out    = ec;
+            done      = true;
+        };
+        capy::run_async(ex)(accepter(acc, p1, e1, d1));
+        capy::run_async(ex)(accepter(acc, p2, e2, d2));
+        ioc.poll();
+
+        // The first connection provokes the rewritten terminal CQE.
+        int c1 = connect_raw();
+        for (int i = 0; i < 10000 && !d1; ++i)
+        {
+            ioc.restart();
+            ioc.poll();
+        }
+        BOOST_TEST(q.fired());
+        BOOST_TEST(d1);
+        BOOST_TEST(e1 == std::errc::resource_unavailable_try_again);
+        BOOST_TEST(!d2);
+
+        int c2 = connect_raw();
+        ioc.restart();
+        std::ignore = ioc.run_for(std::chrono::seconds(2));
+        if (!d2)
+        {
+            acc.close();
+            ioc.restart();
+            ioc.run();
+        }
+        BOOST_TEST(d2);
+        BOOST_TEST(!e2);
+
+        ::close(c1);
+        ::close(c2);
+    }
+
     /* The cancel that stops an arming at its queue bound is issued
        while completions are being reaped. A full submission queue
        whose flush the kernel answers with EBUSY must not reap again
@@ -1885,8 +2013,10 @@ struct uring_faults
         testArmedAcceptSkipsDirectAccept();
         testCancelSqFullBestEffort();
         testMultishotArmFailure();
+        testMultishotRearmKeepsAccepting();
         testCapCancelDuringReap();
         testCapCancelDeferredDuringRetry();
+        testRenewalSqFull();
         testWakeupPollRearm();
         testSignalPipePollRearm();
         if (skip_under_valgrind())

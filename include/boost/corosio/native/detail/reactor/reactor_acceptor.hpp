@@ -21,6 +21,7 @@
 #include <boost/corosio/native/detail/reactor/reactor_descriptor_state.hpp>
 #include <boost/corosio/native/detail/make_err.hpp>
 #include <boost/corosio/native/detail/endpoint_convert.hpp>
+#include <boost/corosio/native/detail/op_cache.hpp>
 
 #include <cstring>
 #include <utility>
@@ -80,8 +81,9 @@ protected:
     Endpoint local_endpoint_;
 
 public:
-    /// Pending accept operation slot.
-    AcceptOp acc_;
+    /// Records for accepts; any number may be in flight (guarded by
+    /// the descriptor mutex).
+    op_cache<AcceptOp> accepts_;
 
     /// Pending wait-for-read operation slot.
     WaitOp wait_rd_;
@@ -95,6 +97,13 @@ public:
     using core_type::desc_state_;
 
     ~reactor_acceptor() override = default;
+
+    /// Return a completed accept's record to its cache.
+    void release_op(AcceptOp& op) noexcept
+    {
+        conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
+        accepts_.release(op);
+    }
 
     /// Return the underlying file descriptor.
     native_handle_type native_handle() const noexcept override
@@ -180,7 +189,7 @@ public:
         desc_state_.fd = fd;
         {
             conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
-            desc_state_.read_op       = nullptr;
+            desc_state_.read_ops.clear();
             desc_state_.wait_read_op  = nullptr;
             desc_state_.wait_write_op = nullptr;
             desc_state_.wait_error_op = nullptr;
@@ -309,7 +318,10 @@ public:
         family_         = AF_UNSPEC;
         local_endpoint_ = Endpoint{};
         this->reset_desc_state();
-        BOOST_COROSIO_ASSERT(!acc_.stop_cb);
+        accepts_.for_each([]([[maybe_unused]] auto& op) {
+            BOOST_COROSIO_ASSERT(!op.stop_cb);
+        });
+        BOOST_COROSIO_ASSERT(accepts_.idle());
         BOOST_COROSIO_ASSERT(!wait_rd_.stop_cb);
         BOOST_COROSIO_ASSERT(!wait_wr_.stop_cb);
         BOOST_COROSIO_ASSERT(!wait_er_.stop_cb);
@@ -356,39 +368,24 @@ public:
     */
     std::error_code do_listen(int backlog);
 
+protected:
+    /// Take a record.
+    AcceptOp& acquire_accept() noexcept
+    {
+        conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
+        return accepts_.acquire();
+    }
+
 private:
     // CRTP callbacks for reactor_io_core cancel/close
-
-    template<class AnyOp>
-    reactor_op_base** op_to_desc_slot(AnyOp& op) noexcept
-    {
-        if (&op == static_cast<void*>(&acc_))
-            return &desc_state_.read_op;
-        if (&op == static_cast<void*>(&wait_rd_))
-            return &desc_state_.wait_read_op;
-        if (&op == static_cast<void*>(&wait_wr_))
-            return &desc_state_.wait_write_op;
-        if (&op == static_cast<void*>(&wait_er_))
-            return &desc_state_.wait_error_op;
-        return nullptr;
-    }
 
     template<class Fn>
     void for_each_op(Fn fn) noexcept
     {
-        fn(acc_);
+        accepts_.for_each(fn);
         fn(wait_rd_);
         fn(wait_wr_);
         fn(wait_er_);
-    }
-
-    template<class Fn>
-    void for_each_desc_entry(Fn fn) noexcept
-    {
-        fn(acc_, desc_state_.read_op);
-        fn(wait_rd_, desc_state_.wait_read_op);
-        fn(wait_wr_, desc_state_.wait_write_op);
-        fn(wait_er_, desc_state_.wait_error_op);
     }
 };
 

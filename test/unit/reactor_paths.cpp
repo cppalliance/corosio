@@ -305,7 +305,7 @@ struct reactor_paths_test
 
     // Write a large payload into a socket with a tiny send buffer to
     // force the EAGAIN path inside do_write_some, which parks the op in
-    // desc_state.write_op and re-arms via EPOLLOUT.
+    // desc_state.write_ops and re-arms via EPOLLOUT.
     void testWriteEAGAIN()
     {
         io_context ioc(Backend);
@@ -867,8 +867,8 @@ struct reactor_paths_test
     }
 
     // Stop-token cancel of a parked wait(read). Exercises cancel_single_op
-    // via the per-op canceller (not socket.cancel()), which dispatches
-    // through op_to_desc_slot for the wait_rd_ slot.
+    // via the per-op canceller (not socket.cancel()), which finds the
+    // op in the wait_read_op slot.
     void testStopTokenWaitRead()
     {
         io_context ioc(Backend);

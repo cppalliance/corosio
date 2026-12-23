@@ -488,6 +488,12 @@ public:
         sq_thread_cpu_     = cpu;
     }
 
+    /// Return true when per-object I/O state needs locking.
+    bool io_locking_enabled() const noexcept
+    {
+        return reactor_io_locking_;
+    }
+
     /// Return true when scheduler locking is disabled (fully-lockless tier).
     bool scheduler_locking_disabled() const noexcept override
     {

@@ -333,36 +333,36 @@ struct posix_resolver_gai_error_test
         {
             auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
             std::error_code ec;
-            raw->op_.reset();
-            raw->op_.ec_out      = &ec;
-            raw->op_.svc         = &svc;
-            raw->op_.ex          = ex;
-            raw->op_.cont        = capy::coro_chain{};
-            raw->op_.gai_error   = EAI_SYSTEM;
-            raw->op_.sys_errno   = ENOMEM;
-            raw->op_.object_ref_ = detail::object_ref(raw);
+            raw->resolves_.first().reset();
+            raw->resolves_.first().ec_out      = &ec;
+            raw->resolves_.first().svc         = &svc;
+            raw->resolves_.first().ex          = ex;
+            raw->resolves_.first().cont        = capy::coro_chain{};
+            raw->resolves_.first().gai_error   = EAI_SYSTEM;
+            raw->resolves_.first().sys_errno   = ENOMEM;
+            raw->resolves_.first().object_ref_ = detail::object_ref(raw);
             svc.work_started();
 
             errno = EAGAIN;
-            raw->op_();
+            raw->resolves_.first()();
             svc.destroy(raw);
             BOOST_TEST(ec == std::errc::not_enough_memory);
         }
         {
             auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
             std::error_code ec;
-            raw->op_.reset();
-            raw->op_.ec_out      = &ec;
-            raw->op_.svc         = &svc;
-            raw->op_.ex          = ex;
-            raw->op_.cont        = capy::coro_chain{};
-            raw->op_.gai_error   = EAI_SYSTEM;
-            raw->op_.sys_errno   = 0;
-            raw->op_.object_ref_ = detail::object_ref(raw);
+            raw->resolves_.first().reset();
+            raw->resolves_.first().ec_out      = &ec;
+            raw->resolves_.first().svc         = &svc;
+            raw->resolves_.first().ex          = ex;
+            raw->resolves_.first().cont        = capy::coro_chain{};
+            raw->resolves_.first().gai_error   = EAI_SYSTEM;
+            raw->resolves_.first().sys_errno   = 0;
+            raw->resolves_.first().object_ref_ = detail::object_ref(raw);
             svc.work_started();
 
             errno = 0;
-            raw->op_();
+            raw->resolves_.first()();
             svc.destroy(raw);
             BOOST_TEST(ec == std::errc::io_error);
         }
@@ -372,36 +372,36 @@ struct posix_resolver_gai_error_test
         {
             auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
             std::error_code ec;
-            raw->reverse_op_.reset();
-            raw->reverse_op_.ec_out      = &ec;
-            raw->reverse_op_.svc         = &svc;
-            raw->reverse_op_.ex          = ex;
-            raw->reverse_op_.cont        = capy::coro_chain{};
-            raw->reverse_op_.gai_error   = EAI_SYSTEM;
-            raw->reverse_op_.sys_errno   = ENOMEM;
-            raw->reverse_op_.object_ref_ = detail::object_ref(raw);
+            raw->reverses_.first().reset();
+            raw->reverses_.first().ec_out      = &ec;
+            raw->reverses_.first().svc         = &svc;
+            raw->reverses_.first().ex          = ex;
+            raw->reverses_.first().cont        = capy::coro_chain{};
+            raw->reverses_.first().gai_error   = EAI_SYSTEM;
+            raw->reverses_.first().sys_errno   = ENOMEM;
+            raw->reverses_.first().object_ref_ = detail::object_ref(raw);
             svc.work_started();
 
             errno = EAGAIN;
-            raw->reverse_op_();
+            raw->reverses_.first()();
             svc.destroy(raw);
             BOOST_TEST(ec == std::errc::not_enough_memory);
         }
         {
             auto* raw = static_cast<detail::posix_resolver*>(svc.construct());
             std::error_code ec;
-            raw->reverse_op_.reset();
-            raw->reverse_op_.ec_out      = &ec;
-            raw->reverse_op_.svc         = &svc;
-            raw->reverse_op_.ex          = ex;
-            raw->reverse_op_.cont        = capy::coro_chain{};
-            raw->reverse_op_.gai_error   = EAI_SYSTEM;
-            raw->reverse_op_.sys_errno   = 0;
-            raw->reverse_op_.object_ref_ = detail::object_ref(raw);
+            raw->reverses_.first().reset();
+            raw->reverses_.first().ec_out      = &ec;
+            raw->reverses_.first().svc         = &svc;
+            raw->reverses_.first().ex          = ex;
+            raw->reverses_.first().cont        = capy::coro_chain{};
+            raw->reverses_.first().gai_error   = EAI_SYSTEM;
+            raw->reverses_.first().sys_errno   = 0;
+            raw->reverses_.first().object_ref_ = detail::object_ref(raw);
             svc.work_started();
 
             errno = 0;
-            raw->reverse_op_();
+            raw->reverses_.first()();
             svc.destroy(raw);
             BOOST_TEST(ec == std::errc::io_error);
         }

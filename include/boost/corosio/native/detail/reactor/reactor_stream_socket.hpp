@@ -343,24 +343,6 @@ public:
 private:
     // CRTP callbacks for reactor_io_core cancel/close
 
-    template<class Op>
-    reactor_op_base** op_to_desc_slot(Op& op) noexcept
-    {
-        if (&op == static_cast<void*>(&conn_))
-            return &this->desc_state_.connect_op;
-        if (&op == static_cast<void*>(&rd_))
-            return &this->desc_state_.read_op;
-        if (&op == static_cast<void*>(&wr_))
-            return &this->desc_state_.write_op;
-        if (&op == static_cast<void*>(&wait_rd_))
-            return &this->desc_state_.wait_read_op;
-        if (&op == static_cast<void*>(&wait_wr_))
-            return &this->desc_state_.wait_write_op;
-        if (&op == static_cast<void*>(&wait_er_))
-            return &this->desc_state_.wait_error_op;
-        return nullptr;
-    }
-
     template<class Fn>
     void for_each_op(Fn fn) noexcept
     {
@@ -370,17 +352,6 @@ private:
         fn(wait_rd_);
         fn(wait_wr_);
         fn(wait_er_);
-    }
-
-    template<class Fn>
-    void for_each_desc_entry(Fn fn) noexcept
-    {
-        fn(conn_, this->desc_state_.connect_op);
-        fn(rd_, this->desc_state_.read_op);
-        fn(wr_, this->desc_state_.write_op);
-        fn(wait_rd_, this->desc_state_.wait_read_op);
-        fn(wait_wr_, this->desc_state_.wait_write_op);
-        fn(wait_er_, this->desc_state_.wait_error_op);
     }
 };
 
@@ -573,7 +544,7 @@ reactor_stream_socket<
         op.object_ref_ = detail::object_ref(this);
 
         this->register_op(
-            op, this->desc_state_.read_op, this->desc_state_.read_ready);
+            op, this->desc_state_.read_ops, this->desc_state_.read_ready);
         return std::noop_coroutine();
     }
 
@@ -660,7 +631,7 @@ reactor_stream_socket<
     op.object_ref_ = detail::object_ref(this);
 
     this->register_op(
-        op, this->desc_state_.read_op, this->desc_state_.read_ready);
+        op, this->desc_state_.read_ops, this->desc_state_.read_ready);
     return std::noop_coroutine();
 }
 
@@ -769,7 +740,7 @@ reactor_stream_socket<
         op.object_ref_ = detail::object_ref(this);
 
         this->register_op(
-            op, this->desc_state_.write_op, this->desc_state_.write_ready,
+            op, this->desc_state_.write_ops, this->desc_state_.write_ready,
             true);
         return std::noop_coroutine();
     }
@@ -846,7 +817,7 @@ reactor_stream_socket<
     op.object_ref_ = detail::object_ref(this);
 
     this->register_op(
-        op, this->desc_state_.write_op, this->desc_state_.write_ready, true);
+        op, this->desc_state_.write_ops, this->desc_state_.write_ready, true);
     return std::noop_coroutine();
 }
 

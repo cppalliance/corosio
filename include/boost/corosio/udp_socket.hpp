@@ -63,12 +63,14 @@ namespace boost::corosio {
 
     @par Thread Safety
     Distinct objects: Safe.@n
-    Shared objects: Unsafe. One receive (`recv` or `recv_from`), one
-    send (`send` or `send_to`), one connect and one wait of each
-    direction may be in flight at once. Another of the same kind,
-    started before the first's caller resumed, completes immediately
-    with `std::errc::operation_in_progress` and leaves the first
-    undisturbed.
+    Shared objects: Unsafe. Any number of sends (`send` or
+    `send_to`) and receives (`recv` or `recv_from`) may be in flight
+    at once. Each takes one whole datagram, and those of one direction
+    are carried out in the order they started. One connect and one
+    wait of each direction may be in flight at once. Another of
+    either, started before the first's caller resumed, completes
+    immediately with `std::errc::operation_in_progress` and leaves
+    the first undisturbed.
 
     @par Example
     @par !example udp_socket
@@ -323,11 +325,6 @@ public:
         endpoint dest_;
         int flags_;
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return s_.busy_flag(detail::op_write);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -366,11 +363,6 @@ public:
         detail::buffer_param buf_;
         endpoint& source_;
         int flags_;
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return s_.busy_flag(detail::op_read);
-        }
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
@@ -462,11 +454,6 @@ public:
         detail::buffer_param buf_;
         int flags_;
 
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return s_.busy_flag(detail::op_write);
-        }
-
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,
             capy::executor_ref ex,
@@ -496,11 +483,6 @@ public:
         udp_socket& s_;
         detail::buffer_param buf_;
         int flags_;
-
-        detail::op_slot* busy_flag() const noexcept
-        {
-            return s_.busy_flag(detail::op_read);
-        }
 
         std::coroutine_handle<> dispatch(
             capy::coro_chain&& cont,

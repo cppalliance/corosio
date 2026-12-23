@@ -51,11 +51,11 @@ struct reactor_descriptor_state
     /// Becomes a no-op in single-threaded mode.
     conditionally_enabled_mutex mutex{true};
 
-    /// Pending read operation (guarded by `mutex`).
-    reactor_op_base* read_op = nullptr;
+    /// Pending read operations, oldest first (guarded by `mutex`).
+    reactor_op_queue read_ops;
 
-    /// Pending write operation (guarded by `mutex`).
-    reactor_op_base* write_op = nullptr;
+    /// Pending write operations, oldest first (guarded by `mutex`).
+    reactor_op_queue write_ops;
 
     /// Pending connect operation (guarded by `mutex`).
     reactor_op_base* connect_op = nullptr;
@@ -144,6 +144,18 @@ struct reactor_descriptor_state
         object_ref_.reset();
     }
 
+    /// Invoke @p fn on every operation slot (call under `mutex`).
+    template<class Fn>
+    void for_each_slot(Fn fn)
+    {
+        fn(read_ops);
+        fn(write_ops);
+        fn(connect_op);
+        fn(wait_read_op);
+        fn(wait_write_op);
+        fn(wait_error_op);
+    }
+
     /** Perform deferred I/O and queue completions.
 
         Performs I/O under the mutex and queues completed ops. EAGAIN
@@ -151,6 +163,36 @@ struct reactor_descriptor_state
         edge event.
     */
     void invoke_deferred_io();
+
+private:
+    /* Run the parked ops of `q` in order until one would block.
+
+       Every op ready to complete must complete on this event: with
+       edge-triggered notification, a second datagram or connection
+       that arrived on the same edge would otherwise leave its op
+       parked with nothing to wake it. Returns true if any op completed.
+    */
+    bool drain(reactor_op_queue& q, int err, capy::work_queue& out)
+    {
+        bool completed = false;
+        while (auto* op = q.front())
+        {
+            if (err)
+                op->complete(err, 0);
+            else
+                op->perform_io();
+
+            if (op->errn == EAGAIN || op->errn == EWOULDBLOCK)
+            {
+                op->errn = 0;
+                break;
+            }
+            q.pop();
+            out.push(op);
+            completed = true;
+        }
+        return completed;
+    }
 };
 
 inline void
@@ -239,24 +281,10 @@ reactor_descriptor_state::invoke_deferred_io()
 
         if (ev & reactor_event_read)
         {
-            if (read_op)
+            if (!read_ops.empty())
             {
-                auto* rd = read_op;
-                if (err)
-                    rd->complete(err, 0);
-                else
-                    rd->perform_io();
-
-                if (rd->errn == EAGAIN || rd->errn == EWOULDBLOCK)
-                {
-                    rd->errn = 0;
-                }
-                else
-                {
-                    read_op        = nullptr;
+                if (drain(read_ops, err, local_ops))
                     urgent_pending = false;
-                    local_ops.push(rd);
-                }
             }
             else
             {
@@ -287,7 +315,7 @@ reactor_descriptor_state::invoke_deferred_io()
         }
         if (ev & reactor_event_write)
         {
-            bool had_write_op = (connect_op || write_op);
+            bool had_write_op = (connect_op || !write_ops.empty());
             // A writable event on a socket still in SYN_SENT (e.g. the
             // spurious pre-connect readiness of a fresh socket) must
             // not complete the connect; perform_io() reports EAGAIN
@@ -310,24 +338,7 @@ reactor_descriptor_state::invoke_deferred_io()
                     local_ops.push(cn);
                 }
             }
-            if (write_op)
-            {
-                auto* wr = write_op;
-                if (err)
-                    wr->complete(err, 0);
-                else
-                    wr->perform_io();
-
-                if (wr->errn == EAGAIN || wr->errn == EWOULDBLOCK)
-                {
-                    wr->errn = 0;
-                }
-                else
-                {
-                    write_op = nullptr;
-                    local_ops.push(wr);
-                }
-            }
+            drain(write_ops, err, local_ops);
             if (!had_write_op)
                 write_ready = true;
 
