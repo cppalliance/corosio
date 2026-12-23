@@ -43,6 +43,7 @@ add_executable(corosio_bench
     corosio/accept_churn_bench.cpp
     corosio/fan_out_bench.cpp
     corosio/socket_wait_bench.cpp
+    corosio/mixed_server_bench.cpp
     corosio/local_socket_throughput_bench.cpp
     corosio/local_socket_latency_bench.cpp)
 

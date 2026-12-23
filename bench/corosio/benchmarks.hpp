@@ -64,6 +64,10 @@ bench::benchmark_suite make_fan_out_suite();
 template<auto Backend>
 bench::benchmark_suite make_socket_wait_suite();
 
+/// EXPERIMENT ONLY: create the mixed request-size server suite.
+template<auto Backend>
+bench::benchmark_suite make_mixed_server_suite();
+
 /** Create the Unix socket throughput benchmark suite.
 
     @tparam Backend A backend tag value (e.g., `epoll`).

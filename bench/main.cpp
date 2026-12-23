@@ -86,6 +86,8 @@ add_corosio_suites(bench::benchmark_runner& runner, BackendTag)
         "corosio", corosio_bench::make_fan_out_suite<BackendTag{}>());
     runner.add_suite(
         "corosio", corosio_bench::make_socket_wait_suite<BackendTag{}>());
+    runner.add_suite(
+        "corosio", corosio_bench::make_mixed_server_suite<BackendTag{}>());
 #if BOOST_COROSIO_POSIX
     runner.add_suite(
         "corosio",
