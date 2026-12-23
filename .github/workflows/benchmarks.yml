@@ -331,7 +331,7 @@ jobs:
           COROSIO_BIN: ${{ steps.bins.outputs.head }}
         run: |
           set -e
-          variants="off:skip=0 pr: a16k:wmax=16384,rmax=16384 a32k:wmax=32768,rmax=32768"
+          variants="off:skip=0 a16k:wmax=16384,rmax=16384 a16k_b8:wmax=16384,rmax=16384,budget=8 a16k_b4:wmax=16384,rmax=16384,budget=4"
           for i in $(seq 1 "$BENCH_ITERATIONS"); do
             list=$variants
             # reverse the order on even iterations
