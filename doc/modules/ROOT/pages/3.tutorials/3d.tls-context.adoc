@@ -34,7 +34,7 @@ handles:
 * Configuring trust anchors for peer verification
 * Setting protocol versions and cipher suites
 * Configuring certificate verification behavior
-* Managing revocation checking (CRLs)
+* Managing revocation checking (CRLs and OCSP stapling)
 
 Use cpp:tls_context[] to configure TLS settings once, then pass it to TLS streams
 for establishing secure connections.
@@ -48,7 +48,12 @@ On WolfSSL, some features depend on how the library was built:
 * `set_verify_callback()` needs `WOLFSSL_ALWAYS_VERIFY_CB`, which
   `--enable-opensslextra` defines.
 * `set_alpn()` needs `HAVE_ALPN` (`--enable-alpn`).
-* CRL checking needs `HAVE_CRL` (`--enable-crl`).
+* CRL checking needs `HAVE_CRL` (`--enable-crl`) and WolfSSL 5.7.4 or
+  later.
+* OCSP stapling needs `HAVE_OCSP` and `HAVE_CERTIFICATE_STATUS_REQUEST`
+  (`--enable-ocsp --enable-ocspstapling`). A client that requires a
+  staple also needs WolfSSL 5.7.2 or later, and a server that staples
+  needs 5.8.4 or later.
 * Verifying an IP literal passed to `tls_stream::set_hostname()` needs
   both `OPENSSL_EXTRA` and `WOLFSSL_IP_ALT_NAME`
   (`--enable-opensslextra --enable-ip-alt-name`).
@@ -356,13 +361,22 @@ Which certificates the callback sees depends on the backend:
 == Revocation Checking
 
 Certificate revocation checking verifies that certificates haven't been
-invalidated by the issuing CA. Revocation is checked against Certificate
-Revocation Lists (CRLs).
+invalidated by the issuing CA. A client can check revocation in two ways:
+
+* A Certificate Revocation List (CRL) names the certificates that a CA
+  revoked. You load CRLs into the TLS context and set a revocation policy.
+* An Online Certificate Status Protocol (OCSP) response gives the status
+  of one certificate. The server sends it during the handshake.
+
+Use OCSP stapling when you control the server and don't want to
+distribute CRLs to clients. It covers only the server's own certificate.
+Use CRLs to check intermediate certificates too. On WolfSSL, a client
+cannot combine a required staple with a revocation policy.
 
 === Revocation Policy
 
-Set the overall revocation checking behavior. CRLs are consulted only when
-the policy is not `disabled`:
+Set the policy for CRL checking. CRLs are consulted only when the policy
+is not `disabled`:
 
 [source,cpp]
 ----
@@ -380,10 +394,97 @@ include::example$snippets/3d_tls_context.cpp[tag=crl_load,indent=0]
 
 CRLs must be refreshed periodically as they expire.
 
-NOTE: On WolfSSL, CRL checking requires a `HAVE_CRL` build; without it,
-a revocation policy other than `disabled` fails the handshake with
-`std::errc::function_not_supported`. A CRL supplied while the policy
+NOTE: On WolfSSL, CRL checking requires version 5.7.4 or later, built with
+`HAVE_CRL`. Without it, a revocation policy other than `disabled` fails
+the handshake with `std::errc::function_not_supported`. A CRL supplied while the policy
 stays `disabled` is ignored.
+
+[#ocsp-stapling]
+=== OCSP Stapling
+
+A CA runs an _OCSP responder_, a service that reports whether a
+certificate is revoked. The responder answers with a signed OCSP response.
+With _OCSP stapling_, your application fetches this response in advance,
+and the server sends it during the handshake. Corosio does not fetch it
+for you. The response sent this way is called a
+_staple_. The client checks the staple's signature, so it does not need to
+contact the responder.
+
+To fetch a response, you need the URL of the CA's responder. The
+certificate usually names it. This command prints the URL:
+
+[source,bash,role=external]
+----
+openssl x509 -in server.pem -noout -ocsp_uri
+----
+
+The `-in` option names the server's certificate. The `-noout` option
+leaves the certificate itself out of the output, and `-ocsp_uri` prints
+the responder's URL.
+
+The next command asks the responder for the certificate's status and saves
+the response to a file. Replace the URL with the one that you found:
+
+[source,bash,role=external]
+----
+openssl ocsp -issuer issuer.pem -cert server.pem \
+    -url http://ocsp.example.com -respout server.ocsp
+----
+
+The `-issuer` option names the certificate of the CA that issued the
+server's certificate, and `-cert` names the server's certificate. The
+`-url` option gives the responder's address. The `-respout` option names
+the output file, which holds the response in binary DER format.
+
+The server then loads the file and staples the response:
+
+[source,cpp]
+----
+include::example$snippets/3d_tls_context.cpp[tag=ocsp_staple,indent=0]
+----
+
+The example stops on an empty response, because `set_ocsp_staple()` treats
+one as a request to turn stapling off.
+
+The server sends the response unchanged and does not check it. A response
+expires at its `nextUpdate` time, and clients that require a staple then
+reject the handshake. Fetch a fresh response before that time, and serve
+it from a newly constructed context. A copy of the old context does not
+work. Copies share their state, so setting the response on one modifies a
+context that is in use.
+
+By default, a client neither asks for a staple nor checks one. This
+example requires a staple:
+
+[source,cpp]
+----
+include::example$snippets/3d_tls_context.cpp[tag=ocsp_require,indent=0]
+----
+
+Each call has a role in the check:
+
+* `load_verify_file()` supplies the trust anchors. The signer of the
+  staple must chain to one of them.
+* `set_verify_mode()` turns on peer verification. A staple vouches for a
+  certificate, but only peer verification authenticates the server that
+  presents it.
+* `set_require_ocsp_staple()` fails the handshake unless the server sends
+  a valid staple.
+
+A valid staple meets these conditions:
+
+* The certificate's issuer signed it, or a responder that the issuer
+  certified did.
+* It reports the server's own certificate as good.
+* It is current: it has a `nextUpdate` time that has not passed.
+
+The revocation policy does not apply to the staple.
+
+NOTE: Some builds of OpenSSL and WolfSSL cannot staple a response or
+require one. A handshake that needs to then fails with
+`std::errc::function_not_supported`. WolfSSL also checks a staple
+differently. The xref:4.guide/4l.tls.adoc#ocsp-stapling[TLS guide] lists
+the requirements and the differences.
 
 === Bootstrap vs. Hardened Connections
 
@@ -394,7 +495,7 @@ A common pattern uses two context configurations:
 Both contexts below verify the peer via `set_default_verify_paths()` and
 `set_verify_mode( tls_verify_mode::peer )`. The "hardened" path adds CRL
 checking (`add_crl_file()` / `set_revocation_policy( hard_fail )`), which
-is applied on OpenSSL and on WolfSSL builds with `HAVE_CRL`.
+is applied on OpenSSL and on WolfSSL 5.7.4 or later with `HAVE_CRL`.
 ====
 
 [source,cpp]

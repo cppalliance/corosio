@@ -305,4 +305,25 @@ tls_context::set_revocation_policy(tls_revocation_policy policy)
     mutable_impl().revocation = policy;
 }
 
+std::error_code
+tls_context::set_ocsp_staple(std::string_view response)
+{
+    // Over TLS 1.2, OpenSSL clients refuse a CertificateStatus message
+    // of more than 16384 bytes, 4 of them its header. That also keeps
+    // the response within the 16-bit length of a TLS 1.3 extension,
+    // past which WolfSSL 5.8.4 overruns its buffer.
+    if (response.size() > 16380)
+        return std::make_error_code(std::errc::value_too_large);
+    // assign(ptr, len), not std::string(response): see the note in
+    // use_pkcs12.
+    mutable_impl().ocsp_staple.assign(response.data(), response.size());
+    return {};
+}
+
+void
+tls_context::set_require_ocsp_staple(bool require)
+{
+    mutable_impl().require_ocsp_staple = require;
+}
+
 } // namespace boost::corosio

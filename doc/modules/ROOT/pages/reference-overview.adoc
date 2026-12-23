@@ -294,7 +294,7 @@ A cpp:tls_stream[] runs a TLS session over another stream.
 It encrypts the data it writes and decrypts the data it reads.
 cpp:openssl_stream[] and cpp:wolfssl_stream[] implement it with OpenSSL and with WolfSSL.
 A custom verification callback receives a cpp:verify_context[].
-The `wolfssl_supports_` functions report whether the WolfSSL build supports a feature.
+The `wolfssl_supports_` functions and cpp:openssl_supports_ocsp[] report whether the TLS library build supports a feature.
 See xref:4.guide/4l.tls.adoc[TLS Encryption] and xref:3.tutorials/3d.tls-context.adoc[TLS Context Configuration].
 
 [cols="1,4"]
@@ -308,7 +308,7 @@ See xref:4.guide/4l.tls.adoc[TLS Encryption] and xref:3.tutorials/3d.tls-context
 | cpp:tls_role[], cpp:tls_version[], cpp:tls_verify_mode[], cpp:tls_file_format[], cpp:tls_password_purpose[], cpp:tls_revocation_policy[]
 
 | Functions
-| cpp:wolfssl_supports_alpn[], cpp:wolfssl_supports_crl[], cpp:wolfssl_supports_ip_alt_name[], cpp:wolfssl_supports_verify_callback[]
+| cpp:openssl_supports_ocsp[], cpp:wolfssl_supports_alpn[], cpp:wolfssl_supports_crl[], cpp:wolfssl_supports_ip_alt_name[], cpp:wolfssl_supports_ocsp[], cpp:wolfssl_supports_verify_callback[]
 |===
 
 [#errors]

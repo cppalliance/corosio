@@ -267,6 +267,37 @@ make_client_with_crl(std::string_view crl_path)
     return ctx;
 }
 
+// Client requiring a stapled OCSP response
+corosio::tls_context
+make_client_require_ocsp()
+{
+    corosio::tls_context ctx;
+
+    must(ctx.set_default_verify_paths());
+    must(ctx.set_verify_mode(corosio::tls_verify_mode::peer));
+
+    // Fail unless the server staples a valid response saying its
+    // certificate is good
+    ctx.set_require_ocsp_staple(true);
+
+    return ctx;
+}
+
+// Server stapling a pre-fetched OCSP response (DER)
+corosio::tls_context
+make_server_with_ocsp(std::string_view ocsp_response)
+{
+    corosio::tls_context ctx;
+
+    must(ctx.use_certificate_chain_file("server.crt"));
+    must(ctx.use_private_key_file("server.key", corosio::tls_file_format::pem));
+
+    // Sent to each client that asks; refresh it before it expires
+    must(ctx.set_ocsp_staple(ocsp_response));
+
+    return ctx;
+}
+
 // Strict revocation checking
 corosio::tls_context
 make_hardened_client()

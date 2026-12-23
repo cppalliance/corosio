@@ -32,6 +32,42 @@
 #error "corosio's WolfSSL backend requires WolfSSL 5.7.0 or later"
 #endif
 
+// CRL checking. The soft-fail policy needs wolfSSL_CTX_SetCRL_ErrorCb,
+// which first appeared in 5.7.4.
+#if defined(HAVE_CRL) && LIBWOLFSSL_VERSION_HEX >= 0x05007004
+#define BOOST_COROSIO_WOLFSSL_CRL
+#endif
+
+// OCSP stapling, per role. A client checks a staple through the
+// stapling certificate manager with must-staple, which 5.7.0 does not
+// enforce for a cipher suite without a ServerKeyExchange message. Some
+// build options drop the check of who signed a staple, so that a revoked
+// certificate could vouch for itself, or of whether it is current: a
+// client cannot rely on such a build. Before 5.8.0, the original ASN.1
+// parser also lets a wrong signer pass. A server hands WolfSSL the
+// configured response from a status callback, which works without
+// OPENSSL_ALL only from 5.8.4 on.
+#if defined(HAVE_OCSP) && defined(HAVE_CERTIFICATE_STATUS_REQUEST) && \
+    !defined(NO_WOLFSSL_CLIENT) && LIBWOLFSSL_VERSION_HEX >= 0x05007002 && \
+    !defined(WOLFSSL_NO_OCSP_ISSUER_CHECK) && \
+    !defined(WOLFSSL_NO_OCSP_DATE_CHECK) && !defined(NO_ASN_TIME_CHECK) && \
+    (defined(WOLFSSL_ASN_TEMPLATE) || LIBWOLFSSL_VERSION_HEX >= 0x05008000)
+#define BOOST_COROSIO_WOLFSSL_OCSP_CLIENT
+#endif
+#if defined(HAVE_OCSP) && defined(HAVE_CERTIFICATE_STATUS_REQUEST) && \
+    !defined(NO_WOLFSSL_SERVER) && LIBWOLFSSL_VERSION_HEX >= 0x05008004
+#define BOOST_COROSIO_WOLFSSL_OCSP_SERVER
+#endif
+
+// Whether WolfSSL leaves the system trust anchors to Apple's own
+// validation instead of loading them: always off macOS, by choice on it.
+#if defined(__APPLE__) && defined(WOLFSSL_SYS_CA_CERTS)
+#include <TargetConditionals.h>
+#if defined(WOLFSSL_APPLE_NATIVE_CERT_VALIDATION) || !TARGET_OS_OSX
+#define BOOST_COROSIO_WOLFSSL_APPLE_NATIVE_TRUST
+#endif
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <mutex>
@@ -49,6 +85,19 @@ constexpr std::size_t staging_size = std::size_t{17} * 1024;
 
 // Maximum plaintext bytes in a single TLS record (RFC 5246 / RFC 8446).
 constexpr std::size_t max_record_plaintext = std::size_t{16} * 1024;
+
+// The most input held back until a server's certificates and its staple
+// are both there; see engine::readable_input.
+constexpr std::size_t max_held_input = std::size_t{128} * 1024;
+
+// The most CA certificates that WolfSSL can send along with a staple.
+// Before 5.9.2, over TLS 1.3, it writes past its arrays for more; since
+// then it fails the handshake.
+#if defined(MAX_CHAIN_DEPTH)
+constexpr std::size_t max_stapled_cas = MAX_CHAIN_DEPTH;
+#else
+constexpr std::size_t max_stapled_cas = 9; // WolfSSL's own default
+#endif
 
 inline bool
 is_zero_return_error(int err) noexcept
@@ -104,11 +153,31 @@ wolfssl_supports_alpn() noexcept
 bool
 wolfssl_supports_crl() noexcept
 {
-#if defined(HAVE_CRL)
+#if defined(BOOST_COROSIO_WOLFSSL_CRL)
     return true;
 #else
     return false;
 #endif
+}
+
+bool
+wolfssl_supports_ocsp(tls_role role) noexcept
+{
+    // The version checks in this file are those of the headers. Releases
+    // share an soname, such as 5.8.2 with 5.8.4, so an older library may
+    // be loaded, with the defects that the checks rule out.
+    if (wolfSSL_lib_version_hex() < LIBWOLFSSL_VERSION_HEX)
+        return false;
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_CLIENT)
+    if (role == tls_role::client)
+        return true;
+#endif
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_SERVER)
+    if (role == tls_role::server)
+        return true;
+#endif
+    (void)role;
+    return false;
 }
 
 bool
@@ -150,7 +219,30 @@ wolfssl_sni_callback(WOLFSSL* ssl, int* /* alert */, void* arg)
     return 0; // Accept
 }
 
-#if defined(HAVE_CRL)
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_SERVER)
+// Status callback for a server that staples: hands WolfSSL a copy of the
+// configured response, which it frees with the session.
+static int
+wolfssl_ocsp_status_callback(WOLFSSL* ssl, void* arg)
+{
+    std::string const& staple =
+        static_cast<tls_context_data const*>(arg)->ocsp_staple;
+    auto* copy = static_cast<unsigned char*>(
+        XMALLOC(staple.size(), nullptr, DYNAMIC_TYPE_TMP_BUFFER));
+    if (!copy)
+        return WOLFSSL_OCSP_STATUS_CB_ALERT_FATAL;
+    std::memcpy(copy, staple.data(), staple.size());
+    if (wolfSSL_set_tlsext_status_ocsp_resp(
+            ssl, copy, static_cast<int>(staple.size())) != WOLFSSL_SUCCESS)
+    {
+        XFREE(copy, nullptr, DYNAMIC_TYPE_TMP_BUFFER);
+        return WOLFSSL_OCSP_STATUS_CB_ALERT_FATAL;
+    }
+    return WOLFSSL_OCSP_STATUS_CB_OK;
+}
+#endif
+
+#if defined(BOOST_COROSIO_WOLFSSL_CRL)
 // CRL error callback for the soft-fail revocation policy.
 //
 // WolfSSL invokes this when no usable CRL entry was found for a
@@ -247,6 +339,18 @@ wolfssl_verify_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
         store, der, der_len, wolfSSL_X509_STORE_CTX_get_error_depth(store));
     return cd->verify_callback(preverified != 0, vc) ? 1 : 0;
 }
+
+// The trampoline of a client that requires a staple: the callback may
+// reject a certificate, but not accept one that WolfSSL rejected. WolfSSL
+// adds a CA that the callback accepts to the ones that may sign the
+// staple, and before 5.8.4, over TLS 1.3, it skips the staple check of a
+// server certificate that only the callback accepted.
+static int
+wolfssl_reject_only_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
+{
+    int const accepted = wolfssl_verify_callback(preverified, store);
+    return preverified ? accepted : 0;
+}
 #endif // WOLFSSL_ALWAYS_VERIFY_CB
 
 // Select the WolfSSL method for a [min,max] version window. WolfSSL has
@@ -298,6 +402,14 @@ public:
     // / server candidates); caching it avoids rebuilding per connection.
     std::string alpn_list_;
 
+    // Whether a client requires an OCSP staple, fixed with the
+    // must-staple setting so the two cannot disagree.
+    bool require_ocsp_staple_ = false;
+
+    // How many CA certificates are sent after the entity certificate, or
+    // more: for PEM, any other block in the chain counts too.
+    std::size_t chain_cas_ = 0;
+
     // WolfSSL adds every CA certificate a peer sends, once it verifies,
     // to the context's certificate manager, where later sessions would
     // trust it without its validity dates and skip revocation checks
@@ -341,7 +453,10 @@ public:
                 ctx, verify_cd_ex_index(),
                 const_cast<tls_context_data*>(&cd));
             wolfSSL_CTX_set_verify(
-                ctx, verify_mode_flag, wolfssl_verify_callback);
+                ctx, verify_mode_flag,
+                ctx == client_ctx_ && cd.require_ocsp_staple
+                    ? wolfssl_reject_only_callback
+                    : wolfssl_verify_callback);
         }
         else
             wolfSSL_CTX_set_verify(ctx, verify_mode_flag, nullptr);
@@ -387,10 +502,14 @@ public:
                         // it as a chain so the intermediate(s) are sent during
                         // the handshake.
                         std::vector<unsigned char> chain(cert, cert + certSz);
+                        chain_cas_ = 0;
                         for (WC_DerCertList* n = ca; n; n = n->next)
+                        {
                             chain.insert(
                                 chain.end(), n->buffer,
                                 n->buffer + n->bufferSz);
+                            ++chain_cas_;
+                        }
                         if (wolfSSL_CTX_use_certificate_chain_buffer_format(
                                 ctx, chain.data(),
                                 static_cast<long>(chain.size()),
@@ -441,6 +560,13 @@ public:
                     static_cast<long>(cd.certificate_chain.size())) !=
                 WOLFSSL_SUCCESS)
                 setup_error_ = setup_error_ ? setup_error_ : 1;
+            constexpr std::string_view begin = "-----BEGIN ";
+            std::size_t blocks               = 0;
+            for (auto at = cd.certificate_chain.find(begin);
+                 at != std::string::npos;
+                 at = cd.certificate_chain.find(begin, at + begin.size()))
+                ++blocks;
+            chain_cas_ = blocks ? blocks - 1 : 0;
         }
         else if (cd.pkcs12_data.empty() && !cd.entity_certificate.empty())
         {
@@ -601,9 +727,9 @@ public:
                 setup_error_ = setup_error_ ? setup_error_ : 1;
         }
 
-#if defined(HAVE_CRL)
-        // Certificate revocation via CRLs (fuller builds only; when HAVE_CRL
-        // is absent, engine::init fails closed instead).
+#if defined(BOOST_COROSIO_WOLFSSL_CRL)
+        // Certificate revocation via CRLs (fuller builds only; on any
+        // other build, engine::init fails closed instead).
         if (cd.revocation != tls_revocation_policy::disabled)
         {
             // Every certificate in the chain: a revoked intermediate CA
@@ -627,7 +753,7 @@ public:
 #endif
     }
 
-#if defined(HAVE_CRL)
+#if defined(BOOST_COROSIO_WOLFSSL_CRL)
     /** Load one CRL entry, PEM or DER, into @p ctx.
 
         A PEM entry may hold several CRLs. WolfSSL parses only the first
@@ -699,6 +825,35 @@ public:
                 wolfSSL_CTX_set_session_cache_mode(
                     server_ctx_, WOLFSSL_SESS_CACHE_OFF);
 
+            // OCSP stapling. A client asks for a staple per session, in
+            // engine::init; must-staple fails a handshake without a
+            // usable one. OCSP lookups stay off: with them on, WolfSSL
+            // would accept a missing staple after an online check, or
+            // assume good for a certificate that names no responder. A
+            // role that is not supported is left alone, for engine::init
+            // to refuse.
+            require_ocsp_staple_ = cd.require_ocsp_staple;
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_CLIENT)
+            if (client_ctx_ && require_ocsp_staple_ &&
+                wolfssl_supports_ocsp(tls_role::client) &&
+                (wolfSSL_CTX_EnableOCSPStapling(client_ctx_) !=
+                     WOLFSSL_SUCCESS ||
+                 wolfSSL_CTX_EnableOCSPMustStaple(client_ctx_) !=
+                     WOLFSSL_SUCCESS))
+                setup_error_ = setup_error_ ? setup_error_ : 1;
+#endif
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_SERVER)
+            if (server_ctx_ && !cd.ocsp_staple.empty() &&
+                wolfssl_supports_ocsp(tls_role::server) &&
+                (wolfSSL_CTX_set_tlsext_status_cb(
+                     server_ctx_, wolfssl_ocsp_status_callback) !=
+                     WOLFSSL_SUCCESS ||
+                 wolfSSL_CTX_set_tlsext_status_arg(
+                     server_ctx_, const_cast<tls_context_data*>(&cd)) !=
+                     WOLFSSL_SUCCESS))
+                setup_error_ = setup_error_ ? setup_error_ : 1;
+#endif
+
             // Encode the ALPN protocol list once (comma-separated); each
             // session installs it via wolfSSL_UseALPN in engine::init.
             for (auto const& p : cd.alpn_protocols)
@@ -769,18 +924,111 @@ engine::engine()
     out_.resize(staging_size);
 }
 
+std::size_t
+engine::readable_input()
+{
+    std::size_t const staged = in_len_ - in_pos_;
+    if (!hold_certificates_)
+        return staged;
+    if (released_ > 0)
+        return released_;
+
+    // Anything unexpected ends the hold and leaves the bytes to WolfSSL.
+    // That is safe: at worst WolfSSL checks the staple in a later step,
+    // when the learned CAs are gone, and rejects it.
+    auto const let_go = [&] {
+        hold_certificates_ = false;
+        return staged;
+    };
+
+    constexpr std::size_t record_header = 5;
+    constexpr unsigned char alert       = 21;
+    constexpr unsigned char handshake   = 22;
+    constexpr unsigned char certificate = 11;
+    constexpr unsigned char hello_done  = 14;
+    auto const* const p =
+        reinterpret_cast<unsigned char const*>(in_.data()) + in_pos_;
+
+    // Resume after the records already held, so each is parsed once.
+    for (std::size_t off = messages_.held; staged - off >= record_header;)
+    {
+        // A resumed session, or an encrypted TLS 1.3 record.
+        if (p[off] != handshake && p[off] != alert)
+            return let_go();
+        std::size_t const len = std::size_t{p[off + 3]} << 8 | p[off + 4];
+        if (len > max_record_plaintext)
+            return let_go();
+        std::size_t const end = off + record_header + len;
+        if (end > staged)
+            break;
+
+        // The handshake goes on after a warning, such as
+        // unrecognized_name, but not after a fatal alert or a
+        // close_notify.
+        if (p[off] == alert &&
+            (len != 2 || p[off + record_header] != 1 ||
+             p[off + record_header + 1] == 0))
+            return let_go();
+
+        // Messages may share a record or span several.
+        for (std::size_t i = off + record_header;
+             p[off] == handshake && i < end;)
+        {
+            if (messages_.header_len < 4)
+            {
+                if (messages_.header_len == 0)
+                {
+                    messages_.type      = p[i];
+                    messages_.body_left = 0;
+                    messages_.certificates =
+                        messages_.certificates || messages_.type == certificate;
+                }
+                else
+                    messages_.body_left = messages_.body_left << 8 | p[i];
+                ++messages_.header_len;
+                ++i;
+            }
+            else
+            {
+                std::size_t const n = (std::min)(messages_.body_left, end - i);
+                messages_.body_left -= n;
+                i += n;
+            }
+            if (messages_.header_len == 4 && messages_.body_left == 0)
+            {
+                if (messages_.type == hello_done)
+                    return let_go();
+                messages_.header_len = 0;
+            }
+        }
+        off = end;
+
+        // Never hold what comes before the certificates: after a TLS 1.3
+        // HelloRetryRequest, the server waits for the client.
+        if (!messages_.certificates)
+        {
+            released_ = off;
+            return released_;
+        }
+        messages_.held = off;
+    }
+    return staged < max_held_input ? 0 : let_go();
+}
+
 int
 engine::recv_callback(WOLFSSL*, char* buf, int sz, void* ctx)
 {
     auto* self = static_cast<engine*>(ctx);
 
-    std::size_t available = self->in_len_ - self->in_pos_;
+    std::size_t const available = self->readable_input();
     if (available == 0)
         return WOLFSSL_CBIO_ERR_WANT_READ;
 
     std::size_t to_copy = (std::min)(available, static_cast<std::size_t>(sz));
     std::memcpy(buf, self->in_.data() + self->in_pos_, to_copy);
     self->in_pos_ += to_copy;
+    if (self->hold_certificates_)
+        self->released_ -= to_copy;
 
     if (self->in_pos_ == self->in_len_)
     {
@@ -796,13 +1044,19 @@ engine::send_callback(WOLFSSL*, char* buf, int sz, void* ctx)
     auto* self   = static_cast<engine*>(ctx);
     auto const n = static_cast<std::size_t>(sz);
 
-    if (self->in_write_)
+    if (self->take_all_output_)
     {
         // Never return WANT_WRITE during a single-record wolfSSL_write:
         // wolfSSL relies on its internal outputBuffer staying non-empty
         // to resume an interrupted SendData, and a concurrent
         // wolfSSL_read (e.g. a TLS 1.3 KeyUpdate response) flushes that
         // buffer, causing a retry to re-encrypt already-sent plaintext.
+        //
+        // Nor during a handshake step: wolfSSL 5.8.4 resumes a TLS 1.3
+        // Certificate message of several records at the wrong place, and
+        // sends a corrupt one. A long chain or a large staple makes such
+        // a message. Our own credentials bound the size of a step's
+        // output.
         if (self->out_len_ + n > self->out_.size())
         {
             try
@@ -938,8 +1192,8 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
 #endif
     }
 
-#if !defined(HAVE_CRL)
-    // Revocation via CRL requires a WolfSSL build with HAVE_CRL. When a
+#if !defined(BOOST_COROSIO_WOLFSSL_CRL)
+    // Revocation via CRL requires WolfSSL 5.7.4 with HAVE_CRL. When a
     // policy actually requests checking, fail closed rather than skip it
     // silently. Gate on the policy alone: a CRL supplied while the policy
     // stays disabled is inert by contract (consulted only when the policy
@@ -952,6 +1206,48 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
         return std::make_error_code(std::errc::function_not_supported);
     }
 #endif
+
+    // OCSP stapling. A build that cannot staple or check a staple in
+    // this role fails closed rather than skip what was configured. So
+    // does a client whose other settings would lose a check. With a
+    // revocation policy, WolfSSL skips the CRL check of a certificate
+    // whose status it asked to be stapled.
+    bool const require_staple =
+        role == tls_role::client && native->require_ocsp_staple_;
+    bool const wants_ocsp =
+        role == tls_role::client ? require_staple : !cd.ocsp_staple.empty();
+    bool unenforceable = cd.revocation != tls_revocation_policy::disabled;
+#if defined(BOOST_COROSIO_WOLFSSL_APPLE_NATIVE_TRUST)
+    // Apple's validation does not give WolfSSL the anchors, without which
+    // it cannot verify the staple's signer. Before 5.9.0 it also skips
+    // the check.
+    unenforceable = unenforceable || cd.use_default_verify_paths;
+#endif
+    if ((wants_ocsp && !wolfssl_supports_ocsp(role)) ||
+        (require_staple && unenforceable))
+    {
+        wolfSSL_free(ssl_);
+        ssl_ = nullptr;
+        return std::make_error_code(std::errc::function_not_supported);
+    }
+    if (role == tls_role::server && wants_ocsp &&
+        native->chain_cas_ > max_stapled_cas)
+    {
+        wolfSSL_free(ssl_);
+        ssl_ = nullptr;
+        return std::make_error_code(std::errc::invalid_argument);
+    }
+#if defined(BOOST_COROSIO_WOLFSSL_OCSP_CLIENT)
+    // No nonce: a stapled response is fetched before the handshake.
+    if (require_staple &&
+        wolfSSL_UseOCSPStapling(ssl_, WOLFSSL_CSR_OCSP, 0) != WOLFSSL_SUCCESS)
+    {
+        wolfSSL_free(ssl_);
+        ssl_ = nullptr;
+        return std::make_error_code(std::errc::invalid_argument);
+    }
+#endif
+    hold_certificates_ = require_staple;
 
     // Apply per-session config (SNI + hostname verification)
     if (role == tls_role::client && !hostname.empty())
@@ -1044,6 +1340,9 @@ engine::reset()
     out_len_               = 0;
     received_close_notify_ = false;
     shutdown_dropped_data_ = false;
+    hold_certificates_     = false;
+    released_              = 0;
+    messages_              = {};
 }
 
 void
@@ -1069,12 +1368,21 @@ engine::perform(engine_op op, void* data, std::size_t len)
     {
         {
             std::shared_lock lock(native_->chain_ca_mutex_);
-            ret = op == engine_op::handshake_client ? wolfSSL_connect(ssl_)
-                                                    : wolfSSL_accept(ssl_);
+            take_all_output_ = true;
+            ret              = op == engine_op::handshake_client
+                             ? wolfSSL_connect(ssl_)
+                             : wolfSSL_accept(ssl_);
+            take_all_output_ = false;
         }
         int const herr =
             ret == WOLFSSL_SUCCESS ? 0 : wolfSSL_get_error(ssl_, ret);
-        if (herr != WOLFSSL_ERROR_WANT_READ && herr != WOLFSSL_ERROR_WANT_WRITE)
+        bool const in_progress = herr == WOLFSSL_ERROR_WANT_READ ||
+            herr == WOLFSSL_ERROR_WANT_WRITE;
+        // A handshake that requires a staple needs the CAs it learned only
+        // within one step, so its context drops them after each: a server
+        // that stalls must not keep them trusted. Steps that run at the
+        // same time do share them, freshly verified.
+        if (!in_progress || native_->require_ocsp_staple_)
             native_->forget_peer_cas();
         break;
     }
@@ -1099,9 +1407,9 @@ engine::perform(engine_op op, void* data, std::size_t len)
         if (out_.size() < out_len_ + staging_size)
             out_.resize(out_len_ + staging_size);
 
-        in_write_ = true;
-        ret       = wolfSSL_write(ssl_, data, static_cast<int>(chunk));
-        in_write_ = false;
+        take_all_output_ = true;
+        ret              = wolfSSL_write(ssl_, data, static_cast<int>(chunk));
+        take_all_output_ = false;
         break;
     }
     case engine_op::shutdown:
@@ -1312,16 +1620,9 @@ engine::perform(engine_op op, void* data, std::size_t len)
 std::size_t
 engine::put_input(unsigned char const* data, std::size_t len)
 {
-    if (in_pos_ == in_len_)
-    {
-        in_pos_ = 0;
-        in_len_ = 0;
-    }
-    // No mid-data compaction: the recv callback resets the cursors
-    // whenever it drains the staging, and an input verdict implies it
-    // did, so deposits effectively always start at the front.
-    std::size_t const n = (std::min)(in_.size() - in_len_, len);
-    std::memcpy(in_.data() + in_len_, data, n);
+    auto const [dst, cap] = input_area();
+    std::size_t const n   = (std::min)(cap, len);
+    std::memcpy(dst, data, n);
     in_len_ += n;
     return n;
 }
@@ -1343,6 +1644,10 @@ engine::input_area()
         in_len_ -= in_pos_;
         in_pos_ = 0;
     }
+    // Held input must arrive in full, though it outgrows the staging.
+    if (hold_certificates_ && in_len_ == in_.size() &&
+        in_.size() < max_held_input)
+        in_.resize((std::min)(in_.size() * 2, max_held_input));
     return {
         reinterpret_cast<unsigned char*>(in_.data()) + in_len_,
         in_.size() - in_len_};
