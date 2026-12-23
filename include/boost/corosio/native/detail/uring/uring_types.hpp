@@ -2067,8 +2067,9 @@ private:
 
     @par Thread Safety
     Distinct objects: Safe.
-    Shared objects: Unsafe. One send and one recv may be in flight
-    simultaneously, but two sends or two recvs must not overlap.
+    Shared objects: Unsafe. Any number of sends and receives may be
+    in flight; those of one direction are carried out in the order
+    they started.
 */
 class BOOST_COROSIO_DECL uring_udp_socket final
     : public native_socket_base<
@@ -2089,8 +2090,8 @@ class BOOST_COROSIO_DECL uring_udp_socket final
     // Per-fd op slots — embedded to eliminate per-call heap allocation.
     // Single-pending invariant per slot.
     uring_connect_op conn_;
-    uring_dgram_send_op send_;
-    uring_dgram_recv_op recv_;
+    uring_op_lane<uring_dgram_send_op> send_lane_;
+    uring_op_lane<uring_dgram_recv_op> recv_lane_;
     uring_wait_slots waits_;
 
     mutable detail::speculative_state spec_;
@@ -2108,6 +2109,8 @@ public:
         : sched_(&sched)
         , svc_(&svc)
     {
+        send_lane_.set_locking(sched.io_locking_enabled());
+        recv_lane_.set_locking(sched.io_locking_enabled());
     }
 
     ~uring_udp_socket() override
@@ -2255,10 +2258,9 @@ public:
         // the caller takes; see close_socket().
         conn_.request_cancel();
         waits_.request_cancel();
+        cancel_waiting();
         if (fd_ >= 0)
-            sched_->flush_after_cancel(
-                fd_,
-                {&conn_, &send_, &recv_, &waits_.rd, &waits_.wr, &waits_.er});
+            flush_ops();
         int fd           = fd_;
         fd_              = -1;
         family_          = AF_UNSPEC;
@@ -2269,9 +2271,12 @@ public:
 
     void cancel() noexcept override
     {
+        cancel_waiting();
         if (fd_ >= 0)
-            sched_->cancel_ops(
-                {&conn_, &send_, &recv_, &waits_.rd, &waits_.wr, &waits_.er});
+            sched_->cancel_ops([this]() noexcept {
+                for_each_op(
+                    [this](uring_op& op) { sched_->cancel_op_locked(&op); });
+            });
     }
 
     /// Cancel in-flight ops, close the fd, and reset cached endpoints.
@@ -2282,11 +2287,10 @@ public:
         // a closed impl that may be recycled.
         conn_.request_cancel();
         waits_.request_cancel();
+        cancel_waiting();
         if (fd_ >= 0)
         {
-            sched_->flush_after_cancel(
-                fd_,
-                {&conn_, &send_, &recv_, &waits_.rd, &waits_.wr, &waits_.er});
+            flush_ops();
             ::close(fd_);
             fd_ = -1;
         }
@@ -2316,8 +2320,13 @@ public:
         this->reset_local_endpoint();
         remote_endpoint_ = endpoint{};
         BOOST_COROSIO_ASSERT(!conn_.stop_cb);
-        BOOST_COROSIO_ASSERT(!send_.stop_cb);
-        BOOST_COROSIO_ASSERT(!recv_.stop_cb);
+        auto quiet = []([[maybe_unused]] auto& op) {
+            BOOST_COROSIO_ASSERT(!op.stop_cb);
+        };
+        send_lane_.for_each(quiet);
+        recv_lane_.for_each(quiet);
+        BOOST_COROSIO_ASSERT(send_lane_.idle());
+        BOOST_COROSIO_ASSERT(recv_lane_.idle());
         BOOST_COROSIO_ASSERT(waits_.quiescent());
         family_ = AF_UNSPEC;
         spec_.reset();
@@ -2347,7 +2356,8 @@ private:
         ssize_t n          = 0;
         int err            = 0;
         bool have_sync_res = stop_now;
-        if (!have_sync_res && spec_.may_speculate_write())
+        if (!have_sync_res && !send_lane_.maybe_busy() &&
+            spec_.may_speculate_write())
         {
             msghdr msg{};
             msg.msg_iov    = iovecs;
@@ -2387,30 +2397,27 @@ private:
                     /*empty_buffer=*/false);
                 return dispatch_coro(ex, std::move(cont));
             }
-            send_.prepare_iov(
+            auto* op = &send_lane_.acquire();
+            op->prepare_iov(
                 std::move(cont), ex, ec, bytes, fd_, sched_,
                 detail::object_ref(this), &spec_, iovecs, iovec_count, dest_len,
                 dest_storage, to_native_msg_flags(flags), token);
             if (stop_now)
-                send_.cancelled.store(true, std::memory_order_release);
+                op->cancelled.store(true, std::memory_order_release);
             else
-                send_.res = (n < 0) ? -err : static_cast<int>(n);
+                op->res = (n < 0) ? -err : static_cast<int>(n);
             sched_->work_started_for_io();
-            sched_->post_deferred(&send_);
+            sched_->post_deferred(op);
             return std::noop_coroutine();
         }
 
-        send_.prepare_iov(
+        auto& op = send_lane_.acquire();
+        op.prepare_iov(
             std::move(cont), ex, ec, bytes, fd_, sched_,
             detail::object_ref(this), &spec_, iovecs, iovec_count, dest_len,
             dest_storage, to_native_msg_flags(flags), token);
         sched_->work_started_for_io();
-        if (send_.cancelled.load(std::memory_order_acquire))
-        {
-            sched_->post_deferred(&send_);
-            return std::noop_coroutine();
-        }
-        uring_submit_op(*sched_, &send_);
+        uring_lane_submit(op);
         return std::noop_coroutine();
     }
 
@@ -2434,7 +2441,8 @@ private:
         bool have_sync_res = stop_now;
         sockaddr_storage src_storage{};
         socklen_t src_namelen = 0;
-        if (!have_sync_res && spec_.may_speculate_read())
+        if (!have_sync_res && !recv_lane_.maybe_busy() &&
+            spec_.may_speculate_read())
         {
             msghdr msg{};
             msg.msg_iov    = iovecs;
@@ -2476,42 +2484,80 @@ private:
                     *source_out = sockaddr_to_endpoint(src_storage);
                 return dispatch_coro(ex, std::move(cont));
             }
-            recv_.prepare_iov(
+            auto* op = &recv_lane_.acquire();
+            op->prepare_iov(
                 std::move(cont), ex, ec, bytes, fd_, sched_,
                 detail::object_ref(this), &spec_, iovecs, iovec_count,
                 source_out, want_source ? &write_ip_source : nullptr,
                 to_native_msg_flags(flags), token);
             if (stop_now)
             {
-                recv_.cancelled.store(true, std::memory_order_release);
+                op->cancelled.store(true, std::memory_order_release);
             }
             else
             {
-                recv_.res = (n < 0) ? -err : static_cast<int>(n);
+                op->res = (n < 0) ? -err : static_cast<int>(n);
                 if (n >= 0 && want_source)
                 {
-                    recv_.source_storage  = src_storage;
-                    recv_.msg.msg_namelen = src_namelen;
+                    op->source_storage  = src_storage;
+                    op->msg.msg_namelen = src_namelen;
                 }
             }
             sched_->work_started_for_io();
-            sched_->post_deferred(&recv_);
+            sched_->post_deferred(op);
             return std::noop_coroutine();
         }
 
-        recv_.prepare_iov(
+        auto& op = recv_lane_.acquire();
+        op.prepare_iov(
             std::move(cont), ex, ec, bytes, fd_, sched_,
             detail::object_ref(this), &spec_, iovecs, iovec_count, source_out,
             want_source ? &write_ip_source : nullptr,
             to_native_msg_flags(flags), token);
         sched_->work_started_for_io();
-        if (recv_.cancelled.load(std::memory_order_acquire))
-        {
-            sched_->post_deferred(&recv_);
-            return std::noop_coroutine();
-        }
-        uring_submit_op(*sched_, &recv_);
+        uring_lane_submit(op);
         return std::noop_coroutine();
+    }
+
+    /// Invoke @p fn on every op record.
+    template<class Fn>
+    void for_each_op(Fn fn)
+    {
+        fn(conn_);
+        send_lane_.for_each(fn);
+        recv_lane_.for_each(fn);
+        fn(waits_.rd);
+        fn(waits_.wr);
+        fn(waits_.er);
+    }
+
+    /* Complete every send and receive waiting behind its lane's head
+       as cancelled. Done before the fd closes: a waiting op holds its
+       number, and the head completing later would submit it. */
+    void cancel_waiting() noexcept
+    {
+        auto post = [](auto& op) {
+            op.cancelled.store(true, std::memory_order_release);
+            op.sched_->post_deferred(&op);
+        };
+        send_lane_.withdraw_all(post);
+        recv_lane_.withdraw_all(post);
+    }
+
+    /// Cancel every op the kernel holds and flush SQEs naming `fd_`.
+    void flush_ops() noexcept
+    {
+        // With no SQE linked, nothing names `fd_`; skip the flush.
+        bool armed = false;
+        for_each_op([&](uring_op& op) {
+            armed = armed || op.sqe_set.load(std::memory_order_acquire);
+        });
+        if (!armed)
+            return;
+        sched_->flush_after_cancel(fd_, [this]() noexcept {
+            for_each_op(
+                [this](uring_op& op) { sched_->cancel_op_locked(&op); });
+        });
     }
 
     static void write_ip_source(
@@ -2689,8 +2735,9 @@ uring_udp_socket::retire() noexcept
 
     @par Thread Safety
     Distinct objects: Safe.
-    Shared objects: Unsafe. One send and one recv may be in flight
-    simultaneously, but two sends or two recvs must not overlap.
+    Shared objects: Unsafe. Any number of sends and receives may be
+    in flight; those of one direction are carried out in the order
+    they started.
 */
 class BOOST_COROSIO_DECL uring_local_datagram_socket final
     : public native_socket_base<
@@ -2711,8 +2758,8 @@ class BOOST_COROSIO_DECL uring_local_datagram_socket final
     // Per-fd op slots — embedded to eliminate per-call heap allocation.
     // Single-pending invariant per slot.
     uring_local_connect_op conn_;
-    uring_dgram_send_op send_;
-    uring_dgram_recv_op recv_;
+    uring_op_lane<uring_dgram_send_op> send_lane_;
+    uring_op_lane<uring_dgram_recv_op> recv_lane_;
     uring_wait_slots waits_;
 
     mutable detail::speculative_state spec_;
@@ -2730,6 +2777,8 @@ public:
         : sched_(&sched)
         , svc_(&svc)
     {
+        send_lane_.set_locking(sched.io_locking_enabled());
+        recv_lane_.set_locking(sched.io_locking_enabled());
     }
 
     ~uring_local_datagram_socket() override
@@ -2878,10 +2927,9 @@ public:
         // the caller takes; see close_socket().
         conn_.request_cancel();
         waits_.request_cancel();
+        cancel_waiting();
         if (fd_ >= 0)
-            sched_->flush_after_cancel(
-                fd_,
-                {&conn_, &send_, &recv_, &waits_.rd, &waits_.wr, &waits_.er});
+            flush_ops();
         int fd           = fd_;
         fd_              = -1;
         family_          = AF_UNSPEC;
@@ -2892,9 +2940,12 @@ public:
 
     void cancel() noexcept override
     {
+        cancel_waiting();
         if (fd_ >= 0)
-            sched_->cancel_ops(
-                {&conn_, &send_, &recv_, &waits_.rd, &waits_.wr, &waits_.er});
+            sched_->cancel_ops([this]() noexcept {
+                for_each_op(
+                    [this](uring_op& op) { sched_->cancel_op_locked(&op); });
+            });
     }
 
     /// Cancel in-flight ops, close the fd, and reset cached endpoints.
@@ -2905,11 +2956,10 @@ public:
         // a closed impl that may be recycled.
         conn_.request_cancel();
         waits_.request_cancel();
+        cancel_waiting();
         if (fd_ >= 0)
         {
-            sched_->flush_after_cancel(
-                fd_,
-                {&conn_, &send_, &recv_, &waits_.rd, &waits_.wr, &waits_.er});
+            flush_ops();
             ::close(fd_);
             fd_ = -1;
         }
@@ -2935,8 +2985,13 @@ public:
         this->reset_local_endpoint();
         remote_endpoint_ = corosio::local_endpoint{};
         BOOST_COROSIO_ASSERT(!conn_.stop_cb);
-        BOOST_COROSIO_ASSERT(!send_.stop_cb);
-        BOOST_COROSIO_ASSERT(!recv_.stop_cb);
+        auto quiet = []([[maybe_unused]] auto& op) {
+            BOOST_COROSIO_ASSERT(!op.stop_cb);
+        };
+        send_lane_.for_each(quiet);
+        recv_lane_.for_each(quiet);
+        BOOST_COROSIO_ASSERT(send_lane_.idle());
+        BOOST_COROSIO_ASSERT(recv_lane_.idle());
         BOOST_COROSIO_ASSERT(waits_.quiescent());
         spec_.reset();
     }
@@ -2987,7 +3042,8 @@ private:
         ssize_t n          = 0;
         int err            = 0;
         bool have_sync_res = stop_now;
-        if (!have_sync_res && spec_.may_speculate_write())
+        if (!have_sync_res && !send_lane_.maybe_busy() &&
+            spec_.may_speculate_write())
         {
             msghdr msg{};
             msg.msg_iov    = iovecs;
@@ -3027,30 +3083,27 @@ private:
                     /*empty_buffer=*/false);
                 return dispatch_coro(ex, std::move(cont));
             }
-            send_.prepare_iov(
+            auto* op = &send_lane_.acquire();
+            op->prepare_iov(
                 std::move(cont), ex, ec, bytes, fd_, sched_,
                 detail::object_ref(this), &spec_, iovecs, iovec_count, dest_len,
                 dest_storage, to_native_msg_flags(flags), token);
             if (stop_now)
-                send_.cancelled.store(true, std::memory_order_release);
+                op->cancelled.store(true, std::memory_order_release);
             else
-                send_.res = (n < 0) ? -err : static_cast<int>(n);
+                op->res = (n < 0) ? -err : static_cast<int>(n);
             sched_->work_started_for_io();
-            sched_->post_deferred(&send_);
+            sched_->post_deferred(op);
             return std::noop_coroutine();
         }
 
-        send_.prepare_iov(
+        auto& op = send_lane_.acquire();
+        op.prepare_iov(
             std::move(cont), ex, ec, bytes, fd_, sched_,
             detail::object_ref(this), &spec_, iovecs, iovec_count, dest_len,
             dest_storage, to_native_msg_flags(flags), token);
         sched_->work_started_for_io();
-        if (send_.cancelled.load(std::memory_order_acquire))
-        {
-            sched_->post_deferred(&send_);
-            return std::noop_coroutine();
-        }
-        uring_submit_op(*sched_, &send_);
+        uring_lane_submit(op);
         return std::noop_coroutine();
     }
 
@@ -3074,7 +3127,8 @@ private:
         bool have_sync_res = stop_now;
         sockaddr_storage src_storage{};
         socklen_t src_namelen = 0;
-        if (!have_sync_res && spec_.may_speculate_read())
+        if (!have_sync_res && !recv_lane_.maybe_busy() &&
+            spec_.may_speculate_read())
         {
             msghdr msg{};
             msg.msg_iov    = iovecs;
@@ -3117,42 +3171,80 @@ private:
                         sockaddr_to_local_endpoint(src_storage, src_namelen);
                 return dispatch_coro(ex, std::move(cont));
             }
-            recv_.prepare_iov(
+            auto* op = &recv_lane_.acquire();
+            op->prepare_iov(
                 std::move(cont), ex, ec, bytes, fd_, sched_,
                 detail::object_ref(this), &spec_, iovecs, iovec_count,
                 source_out, want_source ? &write_local_source : nullptr,
                 to_native_msg_flags(flags), token);
             if (stop_now)
             {
-                recv_.cancelled.store(true, std::memory_order_release);
+                op->cancelled.store(true, std::memory_order_release);
             }
             else
             {
-                recv_.res = (n < 0) ? -err : static_cast<int>(n);
+                op->res = (n < 0) ? -err : static_cast<int>(n);
                 if (n >= 0 && want_source)
                 {
-                    recv_.source_storage  = src_storage;
-                    recv_.msg.msg_namelen = src_namelen;
+                    op->source_storage  = src_storage;
+                    op->msg.msg_namelen = src_namelen;
                 }
             }
             sched_->work_started_for_io();
-            sched_->post_deferred(&recv_);
+            sched_->post_deferred(op);
             return std::noop_coroutine();
         }
 
-        recv_.prepare_iov(
+        auto& op = recv_lane_.acquire();
+        op.prepare_iov(
             std::move(cont), ex, ec, bytes, fd_, sched_,
             detail::object_ref(this), &spec_, iovecs, iovec_count, source_out,
             want_source ? &write_local_source : nullptr,
             to_native_msg_flags(flags), token);
         sched_->work_started_for_io();
-        if (recv_.cancelled.load(std::memory_order_acquire))
-        {
-            sched_->post_deferred(&recv_);
-            return std::noop_coroutine();
-        }
-        uring_submit_op(*sched_, &recv_);
+        uring_lane_submit(op);
         return std::noop_coroutine();
+    }
+
+    /// Invoke @p fn on every op record.
+    template<class Fn>
+    void for_each_op(Fn fn)
+    {
+        fn(conn_);
+        send_lane_.for_each(fn);
+        recv_lane_.for_each(fn);
+        fn(waits_.rd);
+        fn(waits_.wr);
+        fn(waits_.er);
+    }
+
+    /* Complete every send and receive waiting behind its lane's head
+       as cancelled. Done before the fd closes: a waiting op holds its
+       number, and the head completing later would submit it. */
+    void cancel_waiting() noexcept
+    {
+        auto post = [](auto& op) {
+            op.cancelled.store(true, std::memory_order_release);
+            op.sched_->post_deferred(&op);
+        };
+        send_lane_.withdraw_all(post);
+        recv_lane_.withdraw_all(post);
+    }
+
+    /// Cancel every op the kernel holds and flush SQEs naming `fd_`.
+    void flush_ops() noexcept
+    {
+        // With no SQE linked, nothing names `fd_`; skip the flush.
+        bool armed = false;
+        for_each_op([&](uring_op& op) {
+            armed = armed || op.sqe_set.load(std::memory_order_acquire);
+        });
+        if (!armed)
+            return;
+        sched_->flush_after_cancel(fd_, [this]() noexcept {
+            for_each_op(
+                [this](uring_op& op) { sched_->cancel_op_locked(&op); });
+        });
     }
 
     static void write_local_source(
