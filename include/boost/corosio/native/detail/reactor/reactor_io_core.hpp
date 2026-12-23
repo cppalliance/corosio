@@ -31,9 +31,10 @@
    (start_op, cancel_ops, deregister_descriptor); services and the
    objects' own verbs stay per type.
 
-   Derived supplies its op slots through for_each_op,
-   for_each_desc_entry and op_to_desc_slot, and is an
+   Derived supplies its ops through for_each_op and is an
    io_object::implementation whose callers hold a reference on it.
+   Parked ops are found through the descriptor_state slots, so an op
+   need not live in a field of Derived.
 */
 
 namespace boost::corosio::detail {
@@ -67,23 +68,19 @@ public:
         Claims the operation from its descriptor_state slot under
         the mutex and posts it to the scheduler as cancelled.
     */
-    template<class Op>
-    void cancel_single_op(Op& op) noexcept
+    void cancel_single_op(reactor_op_base& op) noexcept
     {
         op.request_cancel();
 
-        reactor_op_base** desc_op_ptr = self_ptr()->op_to_desc_slot(op);
-        if (!desc_op_ptr)
-            return;
-
-        reactor_op_base* claimed = nullptr;
+        bool claimed = false;
         {
             conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
-            if (*desc_op_ptr == &op)
-            {
-                claimed = std::exchange(*desc_op_ptr, nullptr);
+            desc_state_.for_each_slot([&](auto& slot) {
+                if (!claimed)
+                    claimed = unpark(slot, &op);
+            });
+            if (claimed)
                 svc_.scheduler().cancel_posting_begin();
-            }
             // Not in the slot: request_cancel() above already set
             // op.cancelled, which register_op consults before parking
             // and the completion decode consults on delivery. Latching
@@ -111,8 +108,7 @@ protected:
             // these under the mutex.
             conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
             desc_state_.fd = fd;
-            self_ptr()->for_each_desc_entry(
-                [](auto&, reactor_op_base*& slot) { slot = nullptr; });
+            desc_state_.for_each_slot([](auto& slot) { forget(slot); });
         }
         if (auto ec = svc_.scheduler().register_descriptor(fd, &desc_state_))
         {
@@ -129,10 +125,10 @@ protected:
         Handles cached edge events. Called on the EAGAIN/EINPROGRESS
         path when speculative I/O failed.
     */
-    template<class Op>
+    template<class Op, class Slot>
     void register_op(
         Op& op,
-        reactor_op_base*& desc_slot,
+        Slot& desc_slot,
         bool& ready_flag,
         bool is_write_direction = false) noexcept
     {
@@ -144,25 +140,62 @@ protected:
         svc_.scheduler().post_counted(&op);
     }
 
+    /** Start an op behind the ops already parked in @a q.
+
+        For a kind that allows several ops in flight, called instead
+        of the speculative attempt when `q.maybe_nonempty()`: trying
+        the I/O now would overtake the parked ops. @a op is fully
+        prepared and has not been tried.
+    */
+    template<class Op>
+    void start_behind(
+        Op& op,
+        reactor_op_queue& q,
+        bool& ready_flag,
+        bool is_write_direction = false) noexcept
+    {
+        svc_.scheduler().work_started_for_io();
+        bool cancelled = false;
+        {
+            conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
+            // A cancelled op must not park: nothing would claim it.
+            cancelled = op.cancelled.load(std::memory_order_acquire);
+            if (!cancelled && !q.empty())
+            {
+                // Select already watches this direction for the head.
+                q.push(&op);
+                return;
+            }
+        }
+        // LCOV_EXCL_START: the hint is exact on the thread that parks and
+        // completes the ops; only another thread can have drained the
+        // queue, or cancelled the op, since the caller looked.
+        if (!cancelled)
+        {
+            op.perform_io();
+            if (op.errn == EAGAIN || op.errn == EWOULDBLOCK)
+            {
+                op.errn = 0;
+                if (park_op(op, q, ready_flag, is_write_direction))
+                    return;
+            }
+        }
+        svc_.scheduler().post_counted(&op);
+        // LCOV_EXCL_STOP
+    }
+
     /// Cancel every pending operation.
     void cancel_all() noexcept
     {
         self_ptr()->for_each_op([](auto& op) { op.request_cancel(); });
 
-        reactor_op_base* claimed[max_claimed];
-        int count = 0;
+        reactor_op_queue claimed;
         {
             conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
-            self_ptr()->for_each_desc_entry(
-                [&](auto& op, reactor_op_base*& desc_slot) {
-                    if (desc_slot == &op)
-                    {
-                        BOOST_COROSIO_ASSERT(count < max_claimed);
-                        claimed[count++] = std::exchange(desc_slot, nullptr);
-                    }
-                });
+            desc_state_.for_each_slot(
+                [&](auto& slot) { unpark_all(slot, claimed); });
         }
-        post_claimed(claimed, count);
+        post_claimed(claimed);
     }
 
     /** Cancel every operation, drop the reactor registration, and
@@ -191,18 +224,11 @@ protected:
                 desc_state_, detail::object_ref(self_ptr()));
         }
 
-        reactor_op_base* claimed[max_claimed];
-        int count = 0;
+        reactor_op_queue claimed;
         {
             conditionally_enabled_mutex::scoped_lock lock(desc_state_.mutex);
-            self_ptr()->for_each_desc_entry(
-                [&](auto& /*op*/, reactor_op_base*& desc_slot) {
-                    if (auto* c = std::exchange(desc_slot, nullptr))
-                    {
-                        BOOST_COROSIO_ASSERT(count < max_claimed);
-                        claimed[count++] = c;
-                    }
-                });
+            desc_state_.for_each_slot(
+                [&](auto& slot) { unpark_all(slot, claimed); });
             desc_state_.read_ready  = false;
             desc_state_.write_ready = false;
             // Cleared before the fd is closed: a queued completion reads
@@ -212,7 +238,7 @@ protected:
             desc_state_.registered_events = 0;
             desc_state_.unpollable        = false;
         }
-        post_claimed(claimed, count);
+        post_claimed(claimed);
     }
 
     /** Reset the descriptor state a recycled object starts from.
@@ -226,12 +252,7 @@ protected:
         desc_state_.fd                = -1;
         desc_state_.registered_events = 0;
         desc_state_.unpollable        = false;
-        desc_state_.read_op           = nullptr;
-        desc_state_.write_op          = nullptr;
-        desc_state_.connect_op        = nullptr;
-        desc_state_.wait_read_op      = nullptr;
-        desc_state_.wait_write_op     = nullptr;
-        desc_state_.wait_error_op     = nullptr;
+        desc_state_.for_each_slot([](auto& slot) { forget(slot); });
         desc_state_.read_ready        = false;
         desc_state_.write_ready       = false;
         desc_state_.urgent_pending    = false;
@@ -257,8 +278,6 @@ protected:
         smash(desc_state_.fd);
         smash(desc_state_.registered_events);
         smash(desc_state_.unpollable);
-        smash(desc_state_.read_op);
-        smash(desc_state_.write_op);
         smash(desc_state_.connect_op);
         smash(desc_state_.wait_read_op);
         smash(desc_state_.wait_write_op);
@@ -269,19 +288,63 @@ protected:
 #endif
 
 private:
-    // A claim empties its slot, so no more ops are claimed than
-    // descriptor_state has slots (read, write, connect, wait_read,
-    // wait_write, wait_error), however many ops share them.
-    static constexpr int max_claimed = 6;
+    // Slot primitives: a slot is a single pointer, for kinds that allow
+    // one op in flight, or a queue, for kinds that allow several.
+
+    static void park(reactor_op_base*& slot, reactor_op_base* op) noexcept
+    {
+        slot = op;
+    }
+
+    static void park(reactor_op_queue& slot, reactor_op_base* op) noexcept
+    {
+        slot.push(op);
+    }
+
+    static bool unpark(reactor_op_base*& slot, reactor_op_base* op) noexcept
+    {
+        if (slot != op)
+            return false;
+        slot = nullptr;
+        return true;
+    }
+
+    static bool unpark(reactor_op_queue& slot, reactor_op_base* op) noexcept
+    {
+        return slot.remove(op);
+    }
+
+    static void
+    unpark_all(reactor_op_base*& slot, reactor_op_queue& out) noexcept
+    {
+        if (slot)
+            out.push(std::exchange(slot, nullptr));
+    }
+
+    static void
+    unpark_all(reactor_op_queue& slot, reactor_op_queue& out) noexcept
+    {
+        out.splice(slot);
+    }
+
+    static void forget(reactor_op_base*& slot) noexcept
+    {
+        slot = nullptr;
+    }
+
+    static void forget(reactor_op_queue& slot) noexcept
+    {
+        slot.clear();
+    }
 
     /** Park @a op unless it can complete now.
 
         @return True if parked; false if the caller must post it.
     */
-    template<class Op>
+    template<class Op, class Slot>
     bool park_op(
         Op& op,
-        reactor_op_base*& desc_slot,
+        Slot& desc_slot,
         bool& ready_flag,
         bool is_write_direction) noexcept
     {
@@ -315,7 +378,7 @@ private:
             }
         }
 
-        desc_slot = &op;
+        park(desc_slot, &op);
         // Select rebuilds its fd_sets from parked ops only, so parking
         // must wake it, under the lock: once released, the op can
         // complete and its context be destroyed. Compiled away for
@@ -325,12 +388,12 @@ private:
         return true;
     }
 
-    void post_claimed(reactor_op_base** claimed, int count) noexcept
+    void post_claimed(reactor_op_queue& claimed) noexcept
     {
-        for (int i = 0; i < count; ++i)
+        while (auto* op = claimed.pop())
         {
-            claimed[i]->object_ref_ = detail::object_ref(self_ptr());
-            svc_.scheduler().post_counted(claimed[i]);
+            op->object_ref_ = detail::object_ref(self_ptr());
+            svc_.scheduler().post_counted(op);
         }
     }
 };

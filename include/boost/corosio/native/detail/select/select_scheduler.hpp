@@ -436,8 +436,11 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
         auto* const desc = desc_by_fd_[fd];
         conditionally_enabled_mutex::scoped_lock desc_lock(desc->mutex);
         std::uint32_t const io =
-            ((desc->read_op || desc->wait_read_op) ? reactor_event_read : 0) |
-            ((desc->write_op || desc->connect_op || desc->wait_write_op)
+            ((!desc->read_ops.empty() || desc->wait_read_op)
+                 ? reactor_event_read
+                 : 0) |
+            ((!desc->write_ops.empty() || desc->connect_op ||
+              desc->wait_write_op)
                  ? reactor_event_write
                  : 0);
         // Urgent data stays exceptional until a read passes it; past
@@ -454,7 +457,7 @@ select_scheduler::run_task(lock_type& lock, context_type& ctx, long timeout_us)
             snapshot[snapshot_count].watch_hangup =
                 !(io & reactor_event_read) &&
                 (desc->wait_error_op || desc->wait_write_op ||
-                 desc->write_op);
+                 !desc->write_ops.empty());
             snapshot[snapshot_count].write_side = !desc->wait_error_op;
             ++snapshot_count;
         }

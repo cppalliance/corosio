@@ -52,55 +52,63 @@ reactor_acceptor_impl<
         std::error_code* ec,
         io_object::implementation* peer)
 {
-    sockaddr_storage peer_storage{};
-    socklen_t peer_addrlen = 0;
+    auto& q = this->desc_state_.read_ops;
+    // With accepts parked, accepting now would overtake them.
+    bool const behind = q.maybe_nonempty();
 
-    int accepted =
-        Traits::accept_policy::do_accept(this->fd_, peer_storage, peer_addrlen);
-
-    if (accepted >= 0)
+    int accept_err = EAGAIN;
+    if (!behind)
     {
-        {
-            conditionally_enabled_mutex::scoped_lock lock(
-                this->desc_state_.mutex);
-            this->desc_state_.read_ready = false;
-        }
+        sockaddr_storage peer_storage{};
+        socklen_t peer_addrlen = 0;
 
-        if (this->svc_.scheduler().try_consume_inline_budget())
-        {
-            if (setup_accepted_socket<SocketFinal>(
-                    static_cast<Derived*>(this), accepted, peer_storage,
-                    peer_addrlen, peer, ec))
-            {
-                *ec = {};
-            }
-            else
-            {
-                if (accepted >= 0)
-                    ::close(accepted);
-            }
-            return dispatch_coro(ex, std::move(cont));
-        }
+        int accepted = Traits::accept_policy::do_accept(
+            this->fd_, peer_storage, peer_addrlen);
 
-        auto& op = this->acc_;
-        op.reset();
-        op.cont      = std::move(cont);
-        op.ex        = ex;
-        op.ec_out    = ec;
-        op.peer_impl = peer;
-        op.fd        = this->fd_;
-        op.start(token, static_cast<Derived*>(this));
-        op.accepted_fd  = accepted;
-        op.peer_storage = peer_storage;
-        op.peer_addrlen = peer_addrlen;
-        op.complete(0, 0);
-        op.object_ref_ = detail::object_ref(this);
-        this->svc_.post(&op);
-        return std::noop_coroutine();
+        if (accepted >= 0)
+        {
+            {
+                conditionally_enabled_mutex::scoped_lock lock(
+                    this->desc_state_.mutex);
+                this->desc_state_.read_ready = false;
+            }
+
+            if (this->svc_.scheduler().try_consume_inline_budget())
+            {
+                if (setup_accepted_socket<SocketFinal>(
+                        static_cast<Derived*>(this), accepted, peer_storage,
+                        peer_addrlen, peer, ec))
+                {
+                    *ec = {};
+                }
+                else
+                {
+                    if (accepted >= 0)
+                        ::close(accepted);
+                }
+                return dispatch_coro(ex, std::move(cont));
+            }
+
+            auto* op = &this->acquire_accept();
+            op->reset();
+            op->cont      = std::move(cont);
+            op->ex        = ex;
+            op->ec_out    = ec;
+            op->peer_impl = peer;
+            op->fd        = this->fd_;
+            op->start(token, static_cast<Derived*>(this));
+            op->accepted_fd  = accepted;
+            op->peer_storage = peer_storage;
+            op->peer_addrlen = peer_addrlen;
+            op->complete(0, 0);
+            op->object_ref_ = detail::object_ref(this);
+            this->svc_.post(op);
+            return std::noop_coroutine();
+        }
+        accept_err = errno;
     }
 
-    int const accept_err = errno;
-    auto& op             = this->acc_;
+    auto& op = this->acquire_accept();
     op.reset();
     op.cont      = std::move(cont);
     op.ex        = ex;
@@ -108,48 +116,20 @@ reactor_acceptor_impl<
     op.peer_impl = peer;
     op.fd        = this->fd_;
     op.start(token, static_cast<Derived*>(this));
+    op.object_ref_ = detail::object_ref(this);
 
+    if (behind)
+    {
+        this->start_behind(op, q, this->desc_state_.read_ready);
+        return std::noop_coroutine();
+    }
     if (accept_err == EAGAIN || accept_err == EWOULDBLOCK)
     {
-        op.object_ref_ = detail::object_ref(this);
-        this->svc_.scheduler().work_started_for_io();
-
-        // Posted after the descriptor lock is released: the scheduler
-        // takes its own lock before descriptor locks.
-        bool post_now = false;
-        {
-            conditionally_enabled_mutex::scoped_lock lock(
-                this->desc_state_.mutex);
-            bool io_done = false;
-            if (this->desc_state_.read_ready)
-            {
-                this->desc_state_.read_ready = false;
-                op.perform_io();
-                io_done = (op.errn != EAGAIN && op.errn != EWOULDBLOCK);
-                if (!io_done)
-                    op.errn = 0;
-            }
-
-            if (io_done || op.cancelled.load(std::memory_order_acquire))
-            {
-                post_now = true;
-            }
-            else
-            {
-                this->desc_state_.read_op = &op;
-                // Select watches reads only for parked ops; see
-                // park_op.
-                if constexpr (Traits::needs_park_notification)
-                    this->svc_.scheduler().notify_reactor();
-            }
-        }
-        if (post_now)
-            this->svc_.scheduler().post_counted(&op);
+        this->register_op(op, q, this->desc_state_.read_ready);
         return std::noop_coroutine();
     }
 
     op.complete(accept_err, 0);
-    op.object_ref_ = detail::object_ref(this);
     this->svc_.post(&op);
     return std::noop_coroutine();
 }

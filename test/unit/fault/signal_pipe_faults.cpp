@@ -119,6 +119,23 @@ struct signal_pipe_faults
         // Success-latched, so a failed registration is retried by the
         // next add() rather than lost.
         BOOST_TEST(!ss.add(SIGUSR2));
+
+        // The retry parks the pipe's reader once, not once per attempt:
+        // a signal reaches the waiter.
+        int delivered = 0;
+        for (int round = 0; round < 3; ++round)
+        {
+            capy::run_async(ioc.get_executor())(
+                [](signal_set& s, int& n) -> capy::task<> {
+                    auto [wec, signo] = co_await s.wait();
+                    if (!wec && signo == SIGUSR2)
+                        ++n;
+                }(ss, delivered));
+            std::raise(SIGUSR2);
+            ioc.run_for(std::chrono::seconds(5));
+            ioc.restart();
+        }
+        BOOST_TEST_EQ(delivered, 3);
         BOOST_TEST(!ss.clear());
 #endif
     }

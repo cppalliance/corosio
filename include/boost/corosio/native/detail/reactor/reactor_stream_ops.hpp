@@ -130,7 +130,11 @@ template<class Traits, class Socket, class Acceptor, class Endpoint>
 void
 reactor_stream_accept_op<Traits, Socket, Acceptor, Endpoint>::operator()()
 {
-    complete_accept_op<Socket>(*this);
+    auto* impl = this->acceptor_impl_;
+    complete_accept_op<Socket>(*this, [impl, this] {
+        if (impl)
+            impl->release_op(*this);
+    });
 }
 
 template<class Traits, class Socket, class Acceptor, class Endpoint>

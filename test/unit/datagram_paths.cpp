@@ -158,7 +158,7 @@ struct datagram_paths_test
     }
 
     // Stop-token cancel of a parked wait(read). Routes through the op's
-    // on_cancel -> cancel_single_op -> op_to_desc_slot wait_rd_ entry.
+    // on_cancel -> cancel_single_op, which finds the wait_read_op slot.
     void testStopTokenCancelWaitReadUdp()
     {
         io_context ioc(Backend);

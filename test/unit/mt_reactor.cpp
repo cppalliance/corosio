@@ -421,7 +421,7 @@ struct mt_reactor_test
         op.inside      = &inside;
         op.retired     = &retired;
         desc.scheduler_ = &sched;
-        desc.read_op    = &op;
+        desc.read_ops.push(&op);
         desc.ready_events_.store(detail::reactor_event_read);
         desc.is_enqueued_.store(true);
 
@@ -433,7 +433,7 @@ struct mt_reactor_test
 
         BOOST_TEST(retired.load());
         BOOST_TEST(!retired_inside.load());
-        desc.read_op = nullptr;
+        desc.read_ops.clear();
     }
 
     void testRunOnePostWakesBlockedReactor()
