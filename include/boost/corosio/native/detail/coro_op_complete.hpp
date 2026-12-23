@@ -154,6 +154,29 @@ coro_resume(coro_op* self) noexcept
     // suicide drops here; may destroy impl + self.
 }
 
+/** Resume tail for an op whose record returns to a cache.
+
+    As `coro_resume(self)`, but calls @p release once nothing more is
+    read from `*self` and before the coroutine is resumed, so the
+    resumed caller can start another operation on the same record.
+    The keepalive is held across the call, so @p release may use the
+    object that owns the cache.
+
+    @param self The completed operation.
+    @param release Returns `*self` to its cache.
+*/
+template<class Release>
+void
+coro_resume(coro_op* self, Release release) noexcept
+{
+    auto suicide = std::move(self->object_ref_);
+    auto c       = std::move(self->cont);
+    auto ex      = self->ex;
+    release();
+    auto next = dispatch_coro(ex, std::move(c));
+    next.resume();
+}
+
 } // namespace boost::corosio::detail
 
 #endif
