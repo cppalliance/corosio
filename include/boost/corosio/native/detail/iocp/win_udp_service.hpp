@@ -179,7 +179,10 @@ send_to_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->stop_cb.reset();
+    op->invoke_handler(
+        op->cancelled.load(std::memory_order_acquire),
+        [op] { op->internal.release_op(*op); });
 }
 
 // recv_from_op completion handler
@@ -210,7 +213,9 @@ recv_from_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler(is_cancelled);
+    op->invoke_handler(
+        is_cancelled,
+        [op] { op->internal.release_op(*op); });
 }
 
 // Connected-mode cancellation
@@ -304,7 +309,10 @@ udp_send_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->stop_cb.reset();
+    op->invoke_handler(
+        op->cancelled.load(std::memory_order_acquire),
+        [op] { op->internal.release_op(*op); });
 }
 
 inline void
@@ -323,21 +331,70 @@ udp_recv_op::do_complete(
     }
 
     auto prevent_premature_destruction = std::move(op->object_ref_);
-    op->invoke_handler();
+    op->stop_cb.reset();
+    op->invoke_handler(
+        op->cancelled.load(std::memory_order_acquire),
+        [op] { op->internal.release_op(*op); });
 }
 
 // win_udp_socket
 
 inline win_udp_socket::win_udp_socket(win_udp_service& svc) noexcept
     : svc_(svc)
-    , wr_(*this)
-    , rd_(*this)
+    , send_to_ops_(*this)
+    , recv_from_ops_(*this)
+    , send_ops_(*this)
+    , recv_ops_(*this)
     , conn_(*this)
-    , send_wr_(*this)
-    , recv_rd_(*this)
     , afd_state_(svc.scheduler().io_locking_enabled())
 {
     socket_mutex_.set_enabled(svc_.scheduler().io_locking_enabled());
+}
+
+template<class Op>
+Op&
+win_udp_socket::acquire_op(op_cache<Op>& c) noexcept
+{
+    std::lock_guard<win_mutex> lock(socket_mutex_);
+    return c.acquire(*this);
+}
+
+inline void
+win_udp_socket::release_op(send_to_op& op) noexcept
+{
+    std::lock_guard<win_mutex> lock(socket_mutex_);
+    send_to_ops_.release(op);
+}
+
+inline void
+win_udp_socket::release_op(recv_from_op& op) noexcept
+{
+    std::lock_guard<win_mutex> lock(socket_mutex_);
+    recv_from_ops_.release(op);
+}
+
+inline void
+win_udp_socket::release_op(udp_send_op& op) noexcept
+{
+    std::lock_guard<win_mutex> lock(socket_mutex_);
+    send_ops_.release(op);
+}
+
+inline void
+win_udp_socket::release_op(udp_recv_op& op) noexcept
+{
+    std::lock_guard<win_mutex> lock(socket_mutex_);
+    recv_ops_.release(op);
+}
+
+template<class Fn>
+void
+win_udp_socket::for_each_io_op(Fn fn)
+{
+    send_to_ops_.for_each(fn);
+    recv_from_ops_.for_each(fn);
+    send_ops_.for_each(fn);
+    recv_ops_.for_each(fn);
 }
 
 inline void
@@ -349,11 +406,11 @@ win_udp_socket::reuse() noexcept
     // can still have written these.
     local_endpoint_  = endpoint{};
     remote_endpoint_ = endpoint{};
-    BOOST_COROSIO_ASSERT(!wr_.stop_cb);
-    BOOST_COROSIO_ASSERT(!rd_.stop_cb);
+    for_each_io_op(
+        []([[maybe_unused]] auto& op) { BOOST_COROSIO_ASSERT(!op.stop_cb); });
+    BOOST_COROSIO_ASSERT(send_to_ops_.idle() && recv_from_ops_.idle());
+    BOOST_COROSIO_ASSERT(send_ops_.idle() && recv_ops_.idle());
     BOOST_COROSIO_ASSERT(!conn_.stop_cb);
-    BOOST_COROSIO_ASSERT(!send_wr_.stop_cb);
-    BOOST_COROSIO_ASSERT(!recv_rd_.stop_cb);
     BOOST_COROSIO_ASSERT(afd_state_.quiescent());
 }
 
@@ -389,10 +446,9 @@ win_udp_socket::send_to(
     std::error_code* ec,
     std::size_t* bytes_out)
 {
+    auto& op = acquire_op(send_to_ops_);
     // Keep this socket alive during I/O
-    wr_.object_ref_ = detail::object_ref(this);
-
-    auto& op = wr_;
+    op.object_ref_ = detail::object_ref(this);
     op.reset();
     op.cont      = std::move(cont);
     op.ex        = d;
@@ -465,10 +521,9 @@ win_udp_socket::recv_from(
     std::error_code* ec,
     std::size_t* bytes_out)
 {
+    auto& op = acquire_op(recv_from_ops_);
     // Keep this socket alive during I/O
-    rd_.object_ref_ = detail::object_ref(this);
-
-    auto& op = rd_;
+    op.object_ref_ = detail::object_ref(this);
     op.reset();
     op.cont       = std::move(cont);
     op.ex         = d;
@@ -576,9 +631,8 @@ win_udp_socket::send(
     std::error_code* ec,
     std::size_t* bytes_out)
 {
-    send_wr_.object_ref_ = detail::object_ref(this);
-
-    auto& op = send_wr_;
+    auto& op = acquire_op(send_ops_);
+    op.object_ref_ = detail::object_ref(this);
     op.reset();
     op.cont      = std::move(cont);
     op.ex        = d;
@@ -643,9 +697,8 @@ win_udp_socket::recv(
     std::error_code* ec,
     std::size_t* bytes_out)
 {
-    recv_rd_.object_ref_ = detail::object_ref(this);
-
-    auto& op = recv_rd_;
+    auto& op = acquire_op(recv_ops_);
+    op.object_ref_ = detail::object_ref(this);
     op.reset();
     op.cont      = std::move(cont);
     op.ex        = d;
@@ -725,11 +778,8 @@ win_udp_socket::cancel() noexcept
         }
     }
 
-    wr_.request_cancel();
-    rd_.request_cancel();
+    for_each_io_op([](auto& op) { op.request_cancel(); });
     conn_.request_cancel();
-    send_wr_.request_cancel();
-    recv_rd_.request_cancel();
     afd_state_.cancel_all();
 }
 
@@ -743,11 +793,8 @@ win_udp_socket::close_socket() noexcept
     // Flag every op cancelled before closing so a closesocket-delivered
     // ERROR_NETNAME_DELETED is short-circuited to canceled rather than mapped
     // to connection_reset by iocp_make_err (see win_tcp_socket close_socket).
-    wr_.request_cancel();
-    rd_.request_cancel();
+    for_each_io_op([](auto& op) { op.request_cancel(); });
     conn_.request_cancel();
-    send_wr_.request_cancel();
-    recv_rd_.request_cancel();
     svc_.scheduler().afd_poller().close(afd_state_);
 
     std::lock_guard<win_mutex> lock(socket_mutex_);
@@ -802,11 +849,8 @@ win_udp_socket::release_socket() noexcept
         s = socket_.load(std::memory_order_relaxed);
         if (s != INVALID_SOCKET)
         {
-            wr_.request_cancel();
-            rd_.request_cancel();
+            for_each_io_op([](auto& op) { op.request_cancel(); });
             conn_.request_cancel();
-            send_wr_.request_cancel();
-            recv_rd_.request_cancel();
             ::CancelIoEx(reinterpret_cast<HANDLE>(s), nullptr);
             dissociate_from_iocp(s);
             socket_.store(INVALID_SOCKET, std::memory_order_relaxed);

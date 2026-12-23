@@ -194,8 +194,14 @@ struct overlapped_op
     }
 
     /** Write results to output parameters and resume coroutine, using a
-        previously snapshotted cancellation flag (caller already reset stop_cb). */
-    void invoke_handler(bool is_cancelled)
+        previously snapshotted cancellation flag (caller already reset stop_cb).
+
+        `release` runs after the results are taken from the operation and
+        before the coroutine resumes, so a pooled record is free again for
+        the next operation the coroutine starts.
+    */
+    template<class Release>
+    void invoke_handler(bool is_cancelled, Release release)
     {
         decode_results(
             ec_out, bytes_out, is_cancelled,
@@ -205,7 +211,14 @@ struct overlapped_op
 
         auto c = std::move(cont);
         auto e = ex;
+        release();
         dispatch_coro(e, std::move(c)).resume();
+    }
+
+    /// Write results to output parameters and resume coroutine.
+    void invoke_handler(bool is_cancelled)
+    {
+        invoke_handler(is_cancelled, [] {});
     }
 
     /** Write results to output parameters and resume coroutine. */

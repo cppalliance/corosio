@@ -26,6 +26,7 @@
 #include <boost/corosio/native/detail/iocp/win_mutex.hpp>
 #include <boost/corosio/native/detail/iocp/win_overlapped_op.hpp>
 #include <boost/corosio/native/detail/iocp/win_windows.hpp>
+#include <boost/corosio/native/detail/op_cache.hpp>
 
 #include <atomic>
 #include <coroutine>
@@ -141,11 +142,13 @@ class win_udp_socket final
     friend struct udp_recv_op;
 
     win_udp_service& svc_;
-    send_to_op wr_;
-    recv_from_op rd_;
+    // Any number of sends and receives may be in flight; each has its
+    // own record from these (guarded by socket_mutex_).
+    op_cache<send_to_op> send_to_ops_;
+    op_cache<recv_from_op> recv_from_ops_;
+    op_cache<udp_send_op> send_ops_;
+    op_cache<udp_recv_op> recv_ops_;
     udp_connect_op conn_;
-    udp_send_op send_wr_;
-    udp_recv_op recv_rd_;
     win_afd_state afd_state_;
     mutable win_mutex socket_mutex_;
     std::atomic<SOCKET> socket_{INVALID_SOCKET};
@@ -249,6 +252,21 @@ public:
     void cancel() noexcept override;
 
     void close_socket() noexcept;
+
+private:
+    /// Take a record from @p c.
+    template<class Op>
+    Op& acquire_op(op_cache<Op>& c) noexcept;
+
+    /// Return a completed operation's record to its cache.
+    void release_op(send_to_op& op) noexcept;
+    void release_op(recv_from_op& op) noexcept;
+    void release_op(udp_send_op& op) noexcept;
+    void release_op(udp_recv_op& op) noexcept;
+
+    /// Invoke @p fn on every send and receive record.
+    template<class Fn>
+    void for_each_io_op(Fn fn);
 };
 
 } // namespace boost::corosio::detail

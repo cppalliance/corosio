@@ -183,6 +183,7 @@ local_stream_accept_op::do_complete(
     auto saved_ex                      = op->ex;
     auto c                             = std::move(op->cont);
     auto prevent_premature_destruction = std::move(op->object_ref_);
+    op->acceptor.release_op(*op);
 
     dispatch_coro(saved_ex, std::move(c)).resume();
 }
@@ -194,9 +195,24 @@ local_stream_accept_op::do_complete(
 inline win_local_stream_acceptor::win_local_stream_acceptor(
     win_local_stream_service& svc) noexcept
     : svc_(svc)
-    , acc_(*this)
+    , accepts_(*this)
     , afd_state_(svc.scheduler().io_locking_enabled())
 {
+    cache_mutex_.set_enabled(svc.scheduler().io_locking_enabled());
+}
+
+inline local_stream_accept_op&
+win_local_stream_acceptor::acquire_op() noexcept
+{
+    std::lock_guard<win_mutex> lock(cache_mutex_);
+    return accepts_.acquire(*this);
+}
+
+inline void
+win_local_stream_acceptor::release_op(local_stream_accept_op& op) noexcept
+{
+    std::lock_guard<win_mutex> lock(cache_mutex_);
+    accepts_.release(op);
 }
 
 inline void
@@ -204,11 +220,14 @@ win_local_stream_acceptor::reuse() noexcept
 {
     BOOST_COROSIO_ASSERT(socket_ == INVALID_SOCKET);
     BOOST_COROSIO_ASSERT(local_endpoint_ == corosio::local_endpoint{});
-    BOOST_COROSIO_ASSERT(!acc_.stop_cb);
     BOOST_COROSIO_ASSERT(afd_state_.quiescent());
-    BOOST_COROSIO_ASSERT(acc_.peer_wrapper == nullptr);
-    BOOST_COROSIO_ASSERT(acc_.accepted_socket == INVALID_SOCKET);
-    acc_.listen_socket = INVALID_SOCKET;
+    BOOST_COROSIO_ASSERT(accepts_.idle());
+    accepts_.for_each([](local_stream_accept_op& op) {
+        BOOST_COROSIO_ASSERT(!op.stop_cb);
+        BOOST_COROSIO_ASSERT(op.peer_wrapper == nullptr);
+        BOOST_COROSIO_ASSERT(op.accepted_socket == INVALID_SOCKET);
+        op.listen_socket = INVALID_SOCKET;
+    });
 }
 
 inline win_local_stream_service&
@@ -247,7 +266,7 @@ win_local_stream_acceptor::cancel() noexcept
 {
     if (socket_ != INVALID_SOCKET)
         ::CancelIoEx(reinterpret_cast<HANDLE>(socket_), nullptr);
-    acc_.request_cancel();
+    accepts_.for_each([](local_stream_accept_op& op) { op.request_cancel(); });
     afd_state_.cancel_all();
 }
 
@@ -276,7 +295,7 @@ win_local_stream_acceptor::close_socket() noexcept
     // Flag the accept op cancelled before closing so a closesocket-delivered
     // ERROR_NETNAME_DELETED is short-circuited to canceled rather than mapped
     // to connection_aborted by iocp_make_err (see win_tcp_socket close_socket).
-    acc_.request_cancel();
+    accepts_.for_each([](local_stream_accept_op& op) { op.request_cancel(); });
     svc_.scheduler().afd_poller().close(afd_state_);
 
     if (socket_ != INVALID_SOCKET)
@@ -298,9 +317,8 @@ win_local_stream_acceptor::accept(
 {
     auto& peer_wrapper = static_cast<win_local_stream_socket&>(*peer);
 
-    acc_.object_ref_ = detail::object_ref(this);
-
-    auto& op = acc_;
+    auto& op = acquire_op();
+    op.object_ref_ = detail::object_ref(this);
     op.reset();
     // reset() doesn't touch these -- a value left over from a prior
     // accept() must not survive into a completion this call fails
