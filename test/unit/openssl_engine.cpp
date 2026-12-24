@@ -21,6 +21,12 @@
 
 #include "src/openssl/src/detail/engine.hpp"
 
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+// Vendor-free, so they can join the real OpenSSL headers here.
+#include <boost/corosio/wolfssl_stream.hpp>
+#include "src/wolfssl/src/detail/engine.hpp"
+#endif
+
 // The engine header is vendor-free; this single-vendor TU pulls in
 // the real headers itself for the native-handle tests (key update,
 // renegotiation).
@@ -872,6 +878,57 @@ struct openssl_engine_test
     }
 #endif
 
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+    /** A WolfSSL server staples over TLS 1.2.
+
+        A WolfSSL client requires a staple only over TLS 1.3, so the client
+        here is OpenSSL. It refuses a TLS 1.2 server that sends no
+        renegotiation_info, as CMake builds of WolfSSL 5.9 do not, unless
+        told otherwise through its session. So this test is here and not
+        in the cross-backend suites, which cannot use the OpenSSL headers.
+    */
+    void testWolfsslServerStaplesOverTls12()
+    {
+        if (!openssl_supports_ocsp(tls_role::client) ||
+            !wolfssl_supports_ocsp(tls_role::server))
+            return;
+        auto expect = [](bool ok, tls_context const& server_ctx) {
+            auto client_ctx =
+                test::make_stapling_client_context(tls_version::tls_1_2);
+            ossl_engine client;
+            detail::wolfssl::engine server;
+            BOOST_TEST(!client.init(client_ctx));
+            BOOST_TEST(!client.prepare(client_ctx, tls_role::client, ""));
+            SSL_set_options(
+                client.native_handle(), SSL_OP_LEGACY_SERVER_CONNECT);
+            BOOST_TEST(
+                !server.init(server_ctx, tls_role::server, std::string()));
+            BOOST_TEST_EQ(test::run_engine_handshake(client, server), ok);
+            if (ok)
+                BOOST_TEST_EQ(
+                    SSL_version(client.native_handle()), TLS1_2_VERSION);
+        };
+
+        expect(
+            true,
+            test::make_stapling_server_context(
+                test::as_bytes(test::ocsp_good_response)));
+        expect(
+            true,
+            test::make_stapling_server_context(
+                test::make_large_ocsp_response()));
+        expect(
+            true,
+            test::make_chain_stapling_server_context(
+                test::as_bytes(test::ocsp_chain_good_response)));
+        expect(false, test::make_stapling_server_context({}));
+        expect(
+            false,
+            test::make_stapling_server_context(
+                test::as_bytes(test::ocsp_revoked_response)));
+    }
+#endif
+
     void run()
     {
         testConcurrentContextInit();
@@ -906,6 +963,9 @@ struct openssl_engine_test
         testInvalidTls13CiphersuitesFailsSetup();
         testInvalidCipherClearsErrorQueue();
         testGarbageStapleFailsNoHandshakeByItself();
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+        testWolfsslServerStaplesOverTls12();
+#endif
 #ifndef OPENSSL_NO_OCSP
         testStatusRequestNotCarriedIntoClientRole();
         testStapleWithCrossSignedIssuer();
