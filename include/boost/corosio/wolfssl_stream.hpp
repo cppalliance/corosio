@@ -297,7 +297,7 @@ BOOST_COROSIO_DECL bool wolfssl_supports_crl() noexcept;
 
 /** Report whether this WolfSSL build supports OCSP stapling in a role.
 
-    Both roles need WolfSSL 5.8.4 or later, built with `HAVE_OCSP` and
+    Both roles need WolfSSL 5.9.4 or later, built with `HAVE_OCSP` and
     `HAVE_CERTIFICATE_STATUS_REQUEST`.
 
     A client that requires a staple also needs a build that checks the

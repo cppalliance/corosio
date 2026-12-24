@@ -70,7 +70,7 @@ how the library was built:
 * CRL checking needs `HAVE_CRL` (`--enable-crl`) and WolfSSL 5.7.4 or
   later.
 * OCSP stapling needs `HAVE_OCSP` and `HAVE_CERTIFICATE_STATUS_REQUEST`
-  (`--enable-ocsp --enable-ocspstapling`) and WolfSSL 5.8.4 or later.
+  (`--enable-ocsp --enable-ocspstapling`) and WolfSSL 5.9.4 or later.
 * Verifying an IP literal passed to `set_hostname()` needs both
   `OPENSSL_EXTRA` and `WOLFSSL_IP_ALT_NAME`
   (`--enable-opensslextra --enable-ip-alt-name`).
@@ -411,10 +411,6 @@ On a server:
 * A server staples only on a build for which cpp:wolfssl_supports_ocsp[]
   returns `true` for `tls_role::server`. Otherwise the handshake fails
   with `std::errc::function_not_supported`.
-* A server that staples can send at most nine CA certificates by default.
-  With more, the handshake fails with `std::errc::invalid_argument`. If
-  you built WolfSSL with another `MAX_CHAIN_DEPTH`, define it when you
-  compile Corosio too.
 
 When you configure a client:
 
@@ -422,6 +418,9 @@ When you configure a client:
   cpp:wolfssl_supports_ocsp[] returns `true` for `tls_role::client`, and
   only without a revocation policy. Otherwise the handshake fails with
   `std::errc::function_not_supported`.
+* A client that requires a staple offers only TLS 1.3, so the handshake
+  fails with a server limited to TLS 1.2. If the context allows no more
+  than TLS 1.2, it fails with `std::errc::function_not_supported`.
 * On a client that requires a staple, a verify callback can only reject
   certificates. It cannot accept one that failed verification.
 * Where WolfSSL leaves the system trust store to Apple's own validation,
@@ -433,9 +432,9 @@ When you configure a client:
 
 When a client checks a staple:
 
-* Over TLS 1.3, a server may also staple responses for its intermediate
-  certificates. A client checks them too, and rejects the handshake if one
-  is not valid. On OpenSSL, a client ignores them.
+* A server may also staple responses for its intermediate certificates. A
+  client checks them too, and rejects the handshake if one is not valid.
+  On OpenSSL, a client ignores them.
 * A client rejects a good response that identifies the certificate with
   SHA-256 hashes. It accepts only SHA-1 ones, which the `openssl ocsp`
   command asks for by default. A WolfSSL built without SHA-1 accepts only
@@ -443,9 +442,6 @@ When a client checks a staple:
 * A client accepts a response without a `nextUpdate` time.
 * If a response holds several statuses for the server's certificate, a
   client reads only the first. On OpenSSL, each must be good.
-* A client accepts a response from a responder that a CA above the
-  certificate's issuer certified, unless WolfSSL was built with
-  `WOLFSSL_NO_OCSP_ISSUER_CHAIN_CHECK`.
 
 When you compile Corosio:
 

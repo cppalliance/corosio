@@ -86,44 +86,15 @@ class BOOST_COROSIO_DECL engine
     // from the session on every access.
     bool received_close_notify_ = false;
 
-    // Set during a handshake step or a single-record write, so
-    // send_callback accepts all of its output into out_ instead of
-    // returning WANT_WRITE, which wolfSSL cannot always resume; see
-    // send_callback.
-    bool take_all_output_ = false;
+    // Set while wolfSSL_write is executing a single-record write so
+    // send_callback accepts the whole record into out_ instead of
+    // returning WANT_WRITE and leaving a partial record in wolfSSL's
+    // internal outputBuffer.
+    bool in_write_ = false;
 
     // shutdown() discarded application data the peer sent; a later
     // read must not end in a clean end of stream with a hole in it.
     bool shutdown_dropped_data_ = false;
-
-    // What readable_input has parsed of the server's plaintext flight.
-    struct handshake_framing
-    {
-        std::size_t held       = 0; // staged bytes parsed and held back
-        std::size_t header_len = 0; // bytes seen of a message header, of 4
-        std::size_t body_left  = 0; // bytes to come of that message's body
-        unsigned char type     = 0;
-        bool certificates      = false; // a Certificate message has begun
-    };
-
-    // Set while a client that requires an OCSP staple may still get TLS
-    // 1.2 certificates; see readable_input. While it is, released_ counts
-    // the staged bytes WolfSSL may read, and messages_ is the parser's
-    // state.
-    bool hold_certificates_ = false;
-    std::size_t released_   = 0;
-    handshake_framing messages_;
-
-    // The staged bytes WolfSSL may read now.
-    //
-    // Over TLS 1.2, a server's certificates and its staple are separate
-    // messages, and WolfSSL needs the intermediates of the first to check
-    // the second. Those are on the shared context, where they must not
-    // stay trusted between steps. So for a client that requires a staple,
-    // the certificates are held back until the ServerHelloDone message is
-    // there too, and WolfSSL reads it all in one step. TLS 1.3 sends both
-    // in one message.
-    std::size_t readable_input();
 
     static int recv_callback(WOLFSSL*, char* buf, int sz, void* ctx);
     static int send_callback(WOLFSSL*, char* buf, int sz, void* ctx);

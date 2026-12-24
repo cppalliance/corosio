@@ -759,12 +759,13 @@ struct openssl_stream_test
             make_stream, openssl_supports_ocsp(tls_role::client),
             openssl_supports_ocsp(tls_role::server),
             /*crl_with_staple=*/true, /*unverified_chain=*/true,
-            /*sha256_certid=*/true);
+            /*sha256_certid=*/true, /*tls12_staple=*/true);
         if (openssl_supports_ocsp(tls_role::client) &&
             openssl_supports_ocsp(tls_role::server))
         {
             testOcspStapleWithoutExpiryRejected();
-            test::testOcspStapleWithVerifyCallback(make_stream, make_stream);
+            test::testOcspStapleWithVerifyCallback(
+                make_stream, make_stream, /*tls12_staple=*/true);
         }
         test::testVerifyCallback(make_stream);
         test::testVerifyCallbackOnSuccess(make_stream);

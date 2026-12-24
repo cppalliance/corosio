@@ -500,42 +500,6 @@ staple_is_valid(SSL* ssl)
     return good;
 }
 
-// Whether to give the loaded OpenSSL a response to staple. From 3.6.1 on,
-// it drops one whose first status identifies the certificate with a hash
-// that it does not provide, but leaves an error queued, which
-// SSL_get_error would read as a failed handshake.
-static bool
-can_give_staple(std::string const& staple)
-{
-    if (staple.empty())
-        return false;
-    bool known = true;
-#if OPENSSL_VERSION_NUMBER >= 0x30000000L
-    if (OpenSSL_version_num() < 0x30600000UL)
-        return true;
-    ERR_set_mark();
-    auto const* der = reinterpret_cast<unsigned char const*>(staple.data());
-    OCSP_RESPONSE* resp =
-        d2i_OCSP_RESPONSE(nullptr, &der, static_cast<long>(staple.size()));
-    OCSP_BASICRESP* bs = resp ? OCSP_response_get1_basic(resp) : nullptr;
-    ASN1_OBJECT* md_oid =
-        bs && OCSP_resp_count(bs) > 0 ? certid_hash(OCSP_resp_get0(bs, 0))
-                                      : nullptr;
-    if (md_oid)
-    {
-        char name[80];
-        OBJ_obj2txt(name, sizeof(name), md_oid, 0);
-        EVP_MD* md = EVP_MD_fetch(nullptr, name, nullptr);
-        known      = md != nullptr;
-        EVP_MD_free(md);
-    }
-    OCSP_BASICRESP_free(bs);
-    OCSP_RESPONSE_free(resp);
-    ERR_pop_to_mark();
-#endif
-    return known;
-}
-
 // Hand OpenSSL a copy of the response a server staples, which it frees
 // with the session. Returns the status callback's result.
 static int
@@ -630,9 +594,8 @@ public:
         SSL_CTX_set_tlsext_status_cb(ctx_, ocsp_status_callback);
         SSL_CTX_set_tlsext_status_arg(
             ctx_,
-            can_give_staple(cd.ocsp_staple)
-                ? const_cast<std::string*>(&cd.ocsp_staple)
-                : nullptr);
+            cd.ocsp_staple.empty() ? nullptr
+                                   : const_cast<std::string*>(&cd.ocsp_staple));
 #endif
 
         // ALPN server-side selection. The callback only fires when this

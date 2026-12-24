@@ -140,37 +140,30 @@ struct cross_ssl_stream_test
                                     tls_context server_ctx) {
                 expect(ok, client_ctx, server_ctx, make_wolfssl, make_openssl);
             };
-            for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
-            {
-                auto const client_ctx = make_stapling_client_context(v);
-                from_openssl(
-                    true, client_ctx, make_stapling_server_context(good));
-                // The OpenSSL server staples the leaf's status only.
-                from_openssl(
-                    true, client_ctx,
-                    make_chain_stapling_server_context(chain_good));
-                run_bad_staple_tests(v, make_wolfssl, make_openssl);
+            // A WolfSSL client that requires a staple offers only TLS 1.3.
+            auto const v13        = tls_version::tls_1_3;
+            auto const client_ctx = make_stapling_client_context(v13);
+            from_openssl(true, client_ctx, make_stapling_server_context(good));
+            // The OpenSSL server staples the leaf's status only.
+            from_openssl(
+                true, client_ctx,
+                make_chain_stapling_server_context(chain_good));
+            run_bad_staple_tests(v13, make_wolfssl, make_openssl);
 
-                // The client offers both versions and the server picks one.
+            // So it takes a server that picks that version, and no other.
+            for (auto v : {tls_version::tls_1_2, v13})
+            {
                 auto any_version_ctx = make_rootonly_client_context();
                 any_version_ctx.set_require_ocsp_staple(true);
                 auto server_ctx =
                     make_chain_stapling_server_context(chain_good);
                 require_ok(server_ctx.set_max_protocol_version(v));
-                from_openssl(true, any_version_ctx, server_ctx);
+                from_openssl(v == v13, any_version_ctx, server_ctx);
             }
 
             if (wolfssl_supports_verify_callback())
-                testOcspStapleWithVerifyCallback(make_wolfssl, make_openssl);
-
-            // A cipher suite without a ServerKeyExchange message does not
-            // excuse the staple. (A WolfSSL built without static RSA
-            // shares no cipher here, and fails too.)
-            auto server_ctx = make_stapling_server_context({});
-            require_ok(server_ctx.set_ciphersuites("AES128-GCM-SHA256"));
-            from_openssl(
-                false, make_stapling_client_context(tls_version::tls_1_2),
-                server_ctx);
+                testOcspStapleWithVerifyCallback(
+                    make_wolfssl, make_openssl, /*tls12_staple=*/false);
         }
 
         // TLS 1.3 only: an OpenSSL client refuses TLS 1.2 with CMake
@@ -193,8 +186,7 @@ struct cross_ssl_stream_test
                 false,
                 make_stapling_server_context(as_bytes(ocsp_revoked_response)));
             from_wolfssl(true, make_chain_stapling_server_context(chain_good));
-            // WolfSSL staples for a chain of up to nine CA certificates.
-            // Before 5.9.2 it would overrun its arrays with a longer one.
+            // WolfSSL loads a chain of up to nine CA certificates.
             for (int cas : {9, 10, 12})
             {
                 std::string chain = ocsp_chain_leaf_cert_pem;

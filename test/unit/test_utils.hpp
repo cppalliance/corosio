@@ -3125,6 +3125,21 @@ make_large_ocsp_response()
     return out;
 }
 
+/** Make a good OCSP response from a responder that the CA did not certify.
+
+    This is ocsp_delegated_response with a broken CA signature on its
+    responder certificate, which ends it. The responder's own signature
+    does not cover the certificate, so it still verifies. WolfSSL before
+    5.9.4 accepts such a response.
+*/
+inline std::string
+make_forged_ocsp_response()
+{
+    std::string out(as_bytes(ocsp_delegated_response));
+    out.back() = static_cast<char>(out.back() ^ 1);
+    return out;
+}
+
 /// A server that presents ocsp_leaf_cert_pem and staples @p staple.
 inline tls_context
 make_stapling_server_context(std::string_view staple)
@@ -3166,10 +3181,10 @@ make_stapling_client_context(tls_version v, bool require = true)
 
     The staples are none at all, and responses that are revoked,
     expired, for another certificate, signed by a CA that may not vouch
-    for the leaf, good and revoked at once, with an entry under an
-    unknown hash, unsuccessful, or garbage. The client also trusts
-    ca_cert_pem, the self-signed CA that signed
-    ocsp_other_anchor_response: a trusted signer is not enough.
+    for the leaf or by a responder the CA did not certify, good and
+    revoked at once, with an entry under an unknown hash, unsuccessful, or
+    garbage. The client also trusts ca_cert_pem, the self-signed CA that
+    signed ocsp_other_anchor_response: a trusted signer is not enough.
 */
 template<typename ClientStreamFactory, typename ServerStreamFactory>
 void
@@ -3178,8 +3193,10 @@ run_bad_staple_tests(
     ClientStreamFactory make_client,
     ServerStreamFactory make_server)
 {
+    std::string const forged = make_forged_ocsp_response();
     for (std::string_view staple :
-         {std::string_view(), as_bytes(ocsp_revoked_response),
+         {std::string_view(), std::string_view(forged),
+          as_bytes(ocsp_revoked_response),
           as_bytes(ocsp_expired_response), as_bytes(ocsp_other_cert_response),
           as_bytes(ocsp_unauthorized_response),
           as_bytes(ocsp_other_anchor_response),

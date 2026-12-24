@@ -1011,17 +1011,15 @@ public:
             does not ask for a staple.
 
         @note OpenSSL 3.6 and later staples nothing if it cannot parse the
-            response or does not know the hash that identifies the
-            certificate in it.
+            response. From 3.6.1 on, it must also know the hash that
+            identifies the certificate in the response. If it does not,
+            the handshake fails for a client that asks for a staple.
+            CAs use SHA-1 or SHA-256, which it knows.
 
         @note On WolfSSL, stapling requires a build for which
             `wolfssl_supports_ocsp( tls_role::server )` returns `true`.
             On another build, a server handshake from a context with a
             response fails with `std::errc::function_not_supported`.
-            It fails with `std::errc::invalid_argument` if the context
-            sends more than nine CA certificates, which is the most that
-            WolfSSL can staple for by default. If you built WolfSSL with
-            another `MAX_CHAIN_DEPTH`, define it for Corosio too.
 
         @par Example
         @par !example set_ocsp_staple
@@ -1073,6 +1071,9 @@ public:
             fails with `std::errc::function_not_supported`. It fails the
             same way with a setting that would make WolfSSL lose a check:
 
+            - A maximum protocol version below TLS 1.3. The client offers
+              only TLS 1.3, so the handshake also fails with a server
+              that is limited to TLS 1.2.
             - A revocation policy other than `disabled`. WolfSSL skips
               the CRL check of a certificate whose status it asked to be
               stapled.
@@ -1102,10 +1103,7 @@ public:
             which the `openssl ocsp` command asks for by default. A
             WolfSSL built without SHA-1 accepts only SHA-256 ones.
 
-        @note WolfSSL accepts a response without a `nextUpdate` time. It
-            also accepts one from a responder that a CA above the
-            certificate's issuer certified, unless it was built with
-            `WOLFSSL_NO_OCSP_ISSUER_CHAIN_CHECK`.
+        @note WolfSSL accepts a response without a `nextUpdate` time.
 
         @note Under @ref tls_verify_mode::none, the default, WolfSSL
             rejects a good staple if an intermediate CA that is not a

@@ -172,18 +172,12 @@ struct cross_engine_test
         exchange(client, server);
     }
 
-    /** A WolfSSL client checks a TLS 1.2 staple however the server's
-        flight arrives, and never leaves an intermediate trusted.
+    /** A WolfSSL client that requires a staple never leaves an
+        intermediate trusted.
 
-        Over TLS 1.2, the staple follows the certificates in a message of
-        its own, and WolfSSL checks it against the intermediate it
-        learned from them. The flight is fed in pieces, its messages
-        framed as OpenSSL sent them, together in one record, or split
-        into small records; one-byte records also outgrow the input
-        staging. In one case, warning alerts come in between. After each
-        piece, two more clients use the same context: one completes a
-        handshake, and one must reject a server that sends its leaf
-        alone.
+        The server's flight is fed in pieces. After each, two more clients
+        use the same context: one completes a handshake, and one must
+        reject a server that sends its leaf alone.
     */
     void testWolfsslStapleArrivesInPieces()
     {
@@ -192,16 +186,8 @@ struct cross_engine_test
             return;
         auto const good = test::as_bytes(test::ocsp_chain_good_response);
         auto client_ctx =
-            test::make_stapling_client_context(tls_version::tls_1_2);
-        // The root is there for size: one-byte records of this flight must
-        // outgrow the input staging.
-        tls_context server_ctx;
-        test::require_ok(server_ctx.use_certificate_chain(
-            std::string(test::ocsp_chain_leaf_cert_pem) +
-            test::intermediate_cert_pem + test::root_ca_cert_pem));
-        test::require_ok(server_ctx.use_private_key(
-            test::ocsp_chain_leaf_key_pem, tls_file_format::pem));
-        test::require_ok(server_ctx.set_ocsp_staple(good));
+            test::make_stapling_client_context(tls_version::tls_1_3);
+        auto server_ctx = test::make_chain_stapling_server_context(good);
         tls_context leaf_only;
         test::require_ok(leaf_only.use_certificate(
             test::ocsp_chain_leaf_cert_pem, tls_file_format::pem));
@@ -218,23 +204,15 @@ struct cross_engine_test
             return test::run_engine_handshake(client, server);
         };
 
-        struct
-        {
-            std::size_t record_size; // 0 keeps the server's records
-            bool warnings;
-        } const cases[] = {
-            {0, false}, {0, true}, {16384, false}, {100, false}, {1, false}};
-        for (auto const& [record_size, warnings] : cases)
-        {
-            detail::wolfssl::engine client;
-            detail::openssl::engine server;
-            BOOST_TEST(
-                !client.init(client_ctx, tls_role::client, std::string()));
-            BOOST_TEST(!server.init(server_ctx));
+        detail::wolfssl::engine client;
+        detail::openssl::engine server;
+        BOOST_TEST(!client.init(client_ctx, tls_role::client, std::string()));
+        BOOST_TEST(!server.init(server_ctx));
+        BOOST_TEST(!client.perform(engine_op::handshake_client, nullptr, 0).ec);
 
-            // The ClientHello in, the server's first flight out.
-            BOOST_TEST(
-                !client.perform(engine_op::handshake_client, nullptr, 0).ec);
+        // The first flight may be a HelloRetryRequest, so feed two.
+        for (int round = 0; round < 2; ++round)
+        {
             test::shuttle_bytes(client, server);
             BOOST_TEST(
                 !server.perform(engine_op::handshake_server, nullptr, 0).ec);
@@ -243,93 +221,21 @@ struct cross_engine_test
             for (std::size_t n; (n = server.get_output(buf, sizeof(buf))) > 0;)
                 flight.insert(flight.end(), buf, buf + n);
 
-            if (record_size != 0)
-                flight = reframe(flight, record_size);
-            // A warning alert before the ServerHello and one after each of
-            // the first two records.
-            if (warnings)
-            {
-                std::size_t at = 0;
-                for (int i = 0; i < 3; ++i)
-                {
-                    flight.insert(
-                        flight.begin() + std::ptrdiff_t(at),
-                        {21, 3, 3, 0, 2, 1, 112}); // unrecognized_name
-                    at += 7;
-                    at += 5 +
-                        (std::size_t{flight[at + 3]} << 8 | flight[at + 4]);
-                }
-            }
-            if (record_size == 1)
-                BOOST_TEST(flight.size() > std::size_t{17} * 1024);
             // Twenty pieces, cut anywhere, even inside a record.
             std::size_t const piece = flight.size() / 20 + 1;
             for (std::size_t off = 0; off < flight.size(); off += piece)
             {
-                std::size_t const len =
-                    (std::min)(piece, flight.size() - off);
-                for (std::size_t fed = 0; fed < len;)
-                {
-                    std::size_t const n =
-                        client.put_input(flight.data() + off + fed, len - fed);
-                    if (!BOOST_TEST(n > 0))
-                        return;
-                    fed += n;
-                    BOOST_TEST(
-                        !client.perform(engine_op::handshake_client, nullptr, 0)
-                             .ec);
-                }
+                std::size_t const len = (std::min)(piece, flight.size() - off);
+                BOOST_TEST_EQ(client.put_input(flight.data() + off, len), len);
+                BOOST_TEST(
+                    !client.perform(engine_op::handshake_client, nullptr, 0)
+                         .ec);
                 BOOST_TEST(!handshake(leaf_only));
                 BOOST_TEST(handshake(server_ctx));
                 BOOST_TEST(!handshake(leaf_only));
             }
-            BOOST_TEST(test::run_engine_handshake(client, server));
         }
-    }
-
-    // The handshake messages of `flight` in records of up to `size` bytes.
-    // A message's 4-byte header stays in one record: WolfSSL refuses one
-    // that is split.
-    static std::vector<unsigned char>
-    reframe(std::vector<unsigned char> const& flight, std::size_t size)
-    {
-        std::vector<unsigned char> messages;
-        for (std::size_t off = 0; off < flight.size();)
-        {
-            std::size_t const len =
-                std::size_t{flight[off + 3]} << 8 | flight[off + 4];
-            BOOST_TEST_EQ(flight[off], 22);
-            auto const body = flight.begin() + std::ptrdiff_t(off + 5);
-            messages.insert(messages.end(), body, body + std::ptrdiff_t(len));
-            off += 5 + len;
-        }
-        std::vector<unsigned char> out;
-        std::size_t next = 0; // the first message that starts at or after off
-        for (std::size_t off = 0; off < messages.size();)
-        {
-            std::size_t end = (std::min)(off + size, messages.size());
-            while (next < end)
-            {
-                if (end - next < 4)
-                {
-                    end = next == off ? next + 4 : next;
-                    if (end == next)
-                        break;
-                }
-                next += 4 +
-                    (std::size_t{messages[next + 1]} << 16 |
-                     std::size_t{messages[next + 2]} << 8 | messages[next + 3]);
-            }
-            std::size_t const n = end - off;
-            out.insert(
-                out.end(),
-                {22, 3, 3, static_cast<unsigned char>(n >> 8),
-                 static_cast<unsigned char>(n)});
-            auto const from = messages.begin() + std::ptrdiff_t(off);
-            out.insert(out.end(), from, from + std::ptrdiff_t(n));
-            off = end;
-        }
-        return out;
+        BOOST_TEST(test::run_engine_handshake(client, server));
     }
 
     /** Every meaningful `map_fill_error` cell, direct.

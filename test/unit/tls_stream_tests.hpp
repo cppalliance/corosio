@@ -1504,7 +1504,8 @@ testCrlRevocation(
     The server presents ocsp_leaf_cert_pem, which the root CA issued, and
     staples a response. The client trusts the root CA.
 
-    When both roles are supported, for TLS 1.2 and TLS 1.3:
+    When both roles are supported, for TLS 1.3, and for TLS 1.2 where
+    tls12_staple holds:
       1. A client that requires a staple accepts a good response signed
          by the root CA or by its delegated responder, one of nearly the
          largest size a context takes included.
@@ -1526,6 +1527,9 @@ testCrlRevocation(
     Where sha256_certid holds, a good response may identify the leaf with
     SHA-256 hashes. Elsewhere the client rejects it.
 
+    Where tls12_staple does not hold, a client that requires a staple but
+    allows no more than TLS 1.2 fails closed with function_not_supported.
+
     A client-only build still rejects a server that never answers the
     request. A role the build cannot support fails closed with
     function_not_supported, and a context's OCSP settings for one role
@@ -1539,10 +1543,14 @@ testOcspStapling(
     bool server_supported,
     bool crl_with_staple,
     bool unverified_chain,
-    bool sha256_certid)
+    bool sha256_certid,
+    bool tls12_staple)
 {
     std::string_view const good = as_bytes(ocsp_good_response);
-    auto const versions = {tls_version::tls_1_2, tls_version::tls_1_3};
+    auto const v12      = tls_version::tls_1_2;
+    auto const v13      = tls_version::tls_1_3;
+    auto const versions = tls12_staple ? std::vector{v12, v13}
+                                       : std::vector{v13};
 
     // Expect the handshake to succeed exactly when `ok` holds.
     auto expect = [&](bool ok, tls_context client_ctx, tls_context server_ctx) {
@@ -1633,7 +1641,22 @@ testOcspStapling(
                 false, make_stapling_client_context(v),
                 make_stapling_server_context({}));
 
-    auto const v13 = tls_version::tls_1_3;
+    if (!tls12_staple)
+    {
+        io_context ioc;
+        std::error_code client_ec;
+        run_tls_test_fail(
+            ioc, make_stapling_client_context(v12),
+            make_stapling_server_context({}), make_stream, make_stream,
+            &client_ec);
+        BOOST_TEST(client_ec == std::errc::function_not_supported);
+        // One that does not require a staple still uses TLS 1.2.
+        if (server_supported)
+            expect(
+                true, make_stapling_client_context(v12, false),
+                make_stapling_server_context(good));
+    }
+
     if (!client_supported || !crl_with_staple)
     {
         io_context ioc;
@@ -1674,10 +1697,13 @@ template<typename ClientStreamFactory, typename ServerStreamFactory>
 void
 testOcspStapleWithVerifyCallback(
     ClientStreamFactory make_client_stream,
-    ServerStreamFactory make_server_stream)
+    ServerStreamFactory make_server_stream,
+    bool tls12_staple)
 {
     for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
     {
+        if (v == tls_version::tls_1_2 && !tls12_staple)
+            continue;
         auto make_client = [v] {
             auto ctx = make_stapling_client_context(v);
             ctx.set_verify_callback(

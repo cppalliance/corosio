@@ -580,36 +580,26 @@ struct openssl_engine_test
     /** A malformed staple does not fail a client that ignores staples.
 
         The client here asks for a staple but checks none. OpenSSL 3.6
-        parses the response as the server staples it, and from 3.6.1 on
-        it also looks up the hash that identifies the certificate.
+        parses the response as the server staples it.
     */
     void testGarbageStapleFailsNoHandshakeByItself()
     {
         if (!openssl_supports_ocsp(tls_role::server))
             return;
-        // Name a hash that no OpenSSL knows in place of SHA-1.
-        std::string unknown_hash(test::as_bytes(test::ocsp_good_response));
-        std::size_t const sha1 = unknown_hash.find("\x2b\x0e\x03\x02\x1a");
-        if (!BOOST_TEST(sha1 != std::string::npos))
-            return;
-        unknown_hash[sha1 + 4] = 0x7f;
-
         for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
-            for (std::string_view staple :
-                 {std::string_view("not an OCSP response"),
-                  std::string_view(unknown_hash)})
-            {
-                auto client_ctx = test::make_stapling_client_context(v, false);
-                auto server_ctx = test::make_stapling_server_context(staple);
-                ossl_engine client;
-                ossl_engine server;
-                BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
-                SSL* ssl = client.native_handle();
-                SSL_CTX_set_tlsext_status_cb(SSL_get_SSL_CTX(ssl), nullptr);
-                BOOST_TEST_EQ(
-                    SSL_set_tlsext_status_type(ssl, TLSEXT_STATUSTYPE_ocsp), 1);
-                BOOST_TEST(test::run_engine_handshake(client, server));
-            }
+        {
+            auto client_ctx = test::make_stapling_client_context(v, false);
+            auto server_ctx =
+                test::make_stapling_server_context("not an OCSP response");
+            ossl_engine client;
+            ossl_engine server;
+            BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+            SSL* ssl = client.native_handle();
+            SSL_CTX_set_tlsext_status_cb(SSL_get_SSL_CTX(ssl), nullptr);
+            BOOST_TEST_EQ(
+                SSL_set_tlsext_status_type(ssl, TLSEXT_STATUSTYPE_ocsp), 1);
+            BOOST_TEST(test::run_engine_handshake(client, server));
+        }
     }
 
 #ifndef OPENSSL_NO_OCSP

@@ -314,7 +314,7 @@ tls_context::set_ocsp_staple(std::string_view response)
     // message body of more than SSL3_RT_MAX_PLAIN_LENGTH, 16384 bytes
     // (max_message_size in ssl/statem/statem_clnt.c). That also keeps the
     // response within the 16-bit length of a TLS 1.3 extension (RFC 8446,
-    // section 4.2), past which WolfSSL 5.8.4 overruns its buffer.
+    // section 4.2).
     constexpr std::size_t max_ocsp_staple = 16384 - 4;
     if (response.size() > max_ocsp_staple)
         return std::make_error_code(std::errc::value_too_large);
