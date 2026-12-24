@@ -60,6 +60,7 @@ struct io_status_block
 using query_information_file_fn =
     ntstatus(NTAPI*)(HANDLE, io_status_block*, void*, ULONG, int);
 using query_object_fn = ntstatus(NTAPI*)(HANDLE, int, void*, ULONG, ULONG*);
+using status_to_dos_error_fn = ULONG(NTAPI*)(ntstatus);
 
 inline constexpr int file_mode_information    = 16;
 inline constexpr int file_io_completion_notification_information = 41;
@@ -112,6 +113,15 @@ query_object() noexcept
     static query_object_fn const fn =
         ntdll_proc<query_object_fn>("NtQueryObject");
     return fn;
+}
+
+inline DWORD
+status_to_error(ntstatus st) noexcept
+{
+    static status_to_dos_error_fn const fn =
+        ntdll_proc<status_to_dos_error_fn>("RtlNtStatusToDosError");
+    DWORD const err = fn ? fn(st) : static_cast<DWORD>(ERROR_GEN_FAILURE);
+    return err != 0 ? err : static_cast<DWORD>(ERROR_GEN_FAILURE);
 }
 
 } // namespace win_nt

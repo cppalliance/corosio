@@ -21,11 +21,6 @@
 #include <system_error>
 #include <thread>
 
-// Absent from SDKs older than Windows 10 version 1803.
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-
 namespace boost::corosio::detail {
 
 class win_timers_thread final : public win_timers
@@ -68,13 +63,7 @@ inline win_timers_thread::~win_timers_thread()
 inline bool
 win_timers_thread::start()
 {
-    // A plain timer fires on the clock tick, up to 15.6 ms late. A
-    // system older than Windows 10 version 1803 refuses the flag.
-    waitable_timer_ = ::CreateWaitableTimerExW(
-        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-        TIMER_ALL_ACCESS);
-    if (!waitable_timer_)
-        waitable_timer_ = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    waitable_timer_ = create_waitable_timer();
     if (!waitable_timer_)
         return false;
     try
@@ -123,34 +112,8 @@ win_timers_thread::stop()
 inline void
 win_timers_thread::update_timeout(time_point next_expiry)
 {
-    if (!waitable_timer_)
-        return;
-
-    auto now = std::chrono::steady_clock::now();
-    LARGE_INTEGER due_time;
-
-    if (next_expiry <= now)
-    {
-        // Already expired - fire immediately
-        due_time.QuadPart = 0;
-    }
-    else if (next_expiry == (time_point::max)())
-    {
-        // No timers - set far future (max 49 days in 100ns units)
-        due_time.QuadPart = -LONGLONG(49) * 24 * 60 * 60 * 10000000LL;
-    }
-    else
-    {
-        // Convert duration to 100ns units (negative = relative)
-        auto duration = next_expiry - now;
-        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(duration)
-                      .count();
-        due_time.QuadPart = -(ns / 100);
-        if (due_time.QuadPart == 0)
-            due_time.QuadPart = -1; // At least 100ns
-    }
-
-    ::SetWaitableTimer(waitable_timer_, &due_time, 0, nullptr, nullptr, FALSE);
+    if (waitable_timer_)
+        set_waitable_timer(waitable_timer_, next_expiry);
 }
 
 inline void

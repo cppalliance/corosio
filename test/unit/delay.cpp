@@ -420,6 +420,33 @@ struct delay_test
         BOOST_TEST(elapsed >= std::chrono::milliseconds(50));
     }
 
+    // An expiry wakes one of the threads in run(); the expiries after
+    // it still have to wake one.
+    void testConsecutiveDelaysWithSeveralRunners()
+    {
+        io_context ioc(Backend, 4u);
+        auto ex = ioc.get_executor();
+        std::atomic<int> completed{0};
+        auto task = [](std::atomic<int>& done) -> capy::task<> {
+            for (int i = 0; i < 20; ++i)
+            {
+                auto [ec] = co_await delay(std::chrono::milliseconds(1));
+                if (ec)
+                    co_return;
+            }
+            done.fetch_add(1, std::memory_order_relaxed);
+        };
+        for (int i = 0; i < 8; ++i)
+            capy::run_async(ex)(task(completed));
+
+        std::vector<std::thread> runners;
+        for (int i = 0; i < 4; ++i)
+            runners.emplace_back([&] { ioc.run(); });
+        for (auto& r : runners)
+            r.join();
+        BOOST_TEST_EQ(completed.load(), 8);
+    }
+
     void testConcurrentDelaysHeapRemoval()
     {
         // Several concurrent delays; the far-future ones are canceled
@@ -1207,6 +1234,7 @@ struct delay_test
         testImplRecycling();
         testNonIoContextThrows();
         testDelayActuallyWaits();
+        testConsecutiveDelaysWithSeveralRunners();
         testConcurrentDelaysHeapRemoval();
         testShutdownWithSuspendedDelay();
         testShutdownDrainsHeapWaiters();

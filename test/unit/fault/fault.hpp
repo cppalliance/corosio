@@ -177,6 +177,8 @@ enum class sys
     NtFlushBuffersFileEx,
     NtCreateFile,
     NtDeviceIoControlFile,
+    NtCreateWaitCompletionPacket,
+    NtAssociateWaitCompletionPacket,
     count_
 };
 

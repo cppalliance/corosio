@@ -179,6 +179,10 @@ struct iocp_faults
                             std::chrono::milliseconds(1));
                         done = !ec;
                     };
+                    // An ntdll without the wait packet leaves timers
+                    // to the timer thread.
+                    fault_scope no_packet(
+                        sys::GetProcAddress, ERROR_PROC_NOT_FOUND);
                     // The high-resolution creation comes first; the
                     // plain one is reached only once that is refused.
                     fault_scope flag(
@@ -187,6 +191,7 @@ struct iocp_faults
                     capy::run_async(ioc.get_executor())(body());
                     // Bounds a hang, not a timing assertion.
                     ioc.run_for(std::chrono::seconds(10));
+                    BOOST_TEST(no_packet.fired());
                     BOOST_TEST(flag.fired());
                     BOOST_TEST(f.fired());
                     BOOST_TEST(done);
@@ -213,6 +218,86 @@ struct iocp_faults
         BOOST_TEST(run_delay(ioc));
         BOOST_TEST(flag.fired());
         BOOST_TEST_EQ(plain.count(), 1u);
+    }
+
+    // The kernel queues a timer's expiry to the port through the wait
+    // packet, so timers start no thread.
+    void testTimerStartsNoThread()
+    {
+        if (!hook_is_live(sys::pthread_create))
+        {
+            skip_dead_hook("pthread_create");
+            return;
+        }
+        io_context ioc(iocp);
+        // Counts this thread's calls; the one it would fail is never
+        // reached.
+        fault_scope threads(
+            sys::pthread_create, ERROR_MAX_THRDS_REACHED, 1u << 30);
+        BOOST_TEST(run_delay(ioc));
+        BOOST_TEST_EQ(threads.count(), 0u);
+    }
+
+    // An ntdll without the wait packet, or a packet that cannot be
+    // created or attached, leaves timers to the timer thread.
+    void testTimerThreadWithoutWaitPacket()
+    {
+        if (!hook_is_live(sys::pthread_create))
+        {
+            skip_dead_hook("pthread_create");
+            return;
+        }
+        auto thread_serves = [](sys which) {
+            expect_no_handle_leak(
+                [&] {
+                    io_context ioc(iocp);
+                    fault_scope f(which, ERROR_PROC_NOT_FOUND);
+                    // Counts this thread's calls; the one it would
+                    // fail is never reached.
+                    fault_scope threads(
+                        sys::pthread_create, ERROR_MAX_THRDS_REACHED, 1u << 30);
+                    BOOST_TEST(run_delay(ioc));
+                    BOOST_TEST(f.fired());
+                    BOOST_TEST_EQ(threads.count(), 1u);
+                },
+                16, 8);
+        };
+        thread_serves(sys::GetProcAddress);
+        // The waitable timer exists when the packet is refused, and the
+        // packet too when attaching it is; both are closed.
+        thread_serves(sys::NtCreateWaitCompletionPacket);
+        thread_serves(sys::NtAssociateWaitCompletionPacket);
+    }
+
+    // Delivery detaches the wait packet. A failure to attach it again
+    // is thrown, and must not lose the timers: the next run tries again
+    // instead of waiting for a packet that never comes.
+    void testTimerPacketAttachFails()
+    {
+        if (!hook_is_live(sys::NtAssociateWaitCompletionPacket))
+        {
+            skip_dead_hook("NtAssociateWaitCompletionPacket");
+            return;
+        }
+        io_context ioc(iocp);
+        bool done = false;
+        auto body = [&]() -> capy::task<> {
+            auto [ec] = co_await corosio::delay(std::chrono::milliseconds(1));
+            done      = !ec;
+        };
+        capy::run_async(ioc.get_executor())(body());
+        {
+            // The first attach is the one the timers start with. The
+            // hook fails with a status the library turns into
+            // ERROR_GEN_FAILURE; the arm's error goes unread.
+            fault_scope f(
+                sys::NtAssociateWaitCompletionPacket, ERROR_GEN_FAILURE, 2);
+            expect_system_error([&] { ioc.run(); }, win_err(ERROR_GEN_FAILURE));
+            BOOST_TEST(f.fired());
+        }
+        ioc.restart();
+        BOOST_TEST(run_delay(ioc));
+        BOOST_TEST(done);
     }
 
     void testTimerThreadWaitFails()
@@ -244,7 +329,9 @@ struct iocp_faults
             sys::WaitForSingleObject, ERROR_INVALID_HANDLE, 1, any_thread);
         {
             io_context ioc(iocp);
-            // The first timer starts the timer thread.
+            // The first timer starts the timer thread on an ntdll
+            // without the wait packet.
+            fault_scope no_packet(sys::GetProcAddress, ERROR_PROC_NOT_FOUND);
             corosio::detail::timer t(ioc);
             for (int i = 0; i < 2000 && !f.fired(); ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2008,6 +2095,9 @@ struct iocp_faults
         testSchedulerConstructFails();
         testFirstTimerWithoutTimerThread();
         testTimerWithoutHighResolution();
+        testTimerStartsNoThread();
+        testTimerThreadWithoutWaitPacket();
+        testTimerPacketAttachFails();
         testTimerThreadWaitFails();
         testStopPostFails();
         testStopPostZeroLastErrorReported();
