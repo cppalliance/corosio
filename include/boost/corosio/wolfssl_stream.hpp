@@ -300,10 +300,10 @@ BOOST_COROSIO_DECL bool wolfssl_supports_crl() noexcept;
     Both roles need WolfSSL 5.8.4 or later, built with `HAVE_OCSP` and
     `HAVE_CERTIFICATE_STATUS_REQUEST`.
 
-    For a client that requires a staple, the build must also not drop a
-    check of the staple, as it does with
-    `WOLFSSL_NO_OCSP_ISSUER_CHECK`, `WOLFSSL_NO_OCSP_DATE_CHECK` or
-    `NO_ASN_TIME_CHECK`. WolfSSL's options for Apache httpd set the first.
+    A client that requires a staple also needs a build that checks the
+    staple in full. `WOLFSSL_NO_OCSP_ISSUER_CHECK`,
+    `WOLFSSL_NO_OCSP_DATE_CHECK` and `NO_ASN_TIME_CHECK` each drop a check.
+    WolfSSL's options for Apache httpd set the first.
 
     Neither role is supported if the WolfSSL loaded at run time is older
     than the one that Corosio was compiled against.

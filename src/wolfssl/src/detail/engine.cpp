@@ -48,7 +48,7 @@
 #endif
 // These options drop checks of a staple's signer or dates.
 #if !defined(NO_WOLFSSL_CLIENT) && !defined(NO_ASN_TIME_CHECK) && \
-    !defined(WOLFSSL_NO_OCSP_ISSUER_CHECK) && \
+    !defined(WOLFSSL_NO_OCSP_ISSUER_CHECK) &&                     \
     !defined(WOLFSSL_NO_OCSP_DATE_CHECK)
 #define BOOST_COROSIO_WOLFSSL_OCSP_CLIENT
 #endif
