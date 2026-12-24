@@ -352,12 +352,13 @@ A CRL supplied while the policy stays `disabled` is ignored.
 ==== OCSP Stapling
 
 An Online Certificate Status Protocol (OCSP) response is a signed
-statement of whether one certificate is revoked. With _OCSP stapling_, the
-server sends the response for its certificate during the handshake. The
-response sent this way is called a _staple_. The CA that issued the
-certificate signs the response, or authorizes an _OCSP responder_ to sign
-it. A responder is a service that reports certificate status. The client needs neither a
-CRL nor a connection to the CA to check it.
+statement of whether one certificate is revoked. It comes from an _OCSP
+responder_, a service that reports certificate status. The CA that issued
+the certificate signs the response, or authorizes the responder to sign it.
+
+With _OCSP stapling_, the server sends the response for its certificate
+during the handshake. The response sent this way is called a _staple_. The
+client needs neither a CRL nor a connection to the CA to check it.
 
 A server can staple a response, and a client can require a valid one:
 
@@ -365,6 +366,9 @@ A server can staple a response, and a client can require a valid one:
 ----
 include::example$snippets/4l_tls.cpp[tag=ocsp_stapling,indent=0]
 ----
+
+The server loads its certificate chain and private key as usual, because
+the staple describes that certificate.
 
 Pass `set_ocsp_staple()` a DER response that your application fetched from
 the CA. The server sends it unchanged and does not check it. A response
@@ -400,7 +404,9 @@ configured to staple or to require a staple fails with
 [#ocsp-stapling-wolfssl]
 ==== OCSP Stapling on WolfSSL
 
-On WolfSSL, OCSP stapling differs in these ways:
+On WolfSSL, OCSP stapling differs from OpenSSL in the ways listed here.
+
+On a server:
 
 * A server staples only on a build for which cpp:wolfssl_supports_ocsp[]
   returns `true` for `tls_role::server`. Otherwise the handshake fails
@@ -409,19 +415,24 @@ On WolfSSL, OCSP stapling differs in these ways:
   With more, the handshake fails with `std::errc::invalid_argument`. If
   you built WolfSSL with another `MAX_CHAIN_DEPTH`, define it when you
   compile Corosio too.
+
+When you configure a client:
+
 * A client can require a staple only on a build for which
   cpp:wolfssl_supports_ocsp[] returns `true` for `tls_role::client`, and
   only without a revocation policy. Otherwise the handshake fails with
   `std::errc::function_not_supported`.
 * On a client that requires a staple, a verify callback can only reject
   certificates. It cannot accept one that failed verification.
-* Corosio detects a WolfSSL that does not check who signed a staple, or
-  whether it is current, only from the options that `wolfssl/options.h`
-  lists. If you built WolfSSL with others, for example through
-  `CMAKE_C_FLAGS`, define them when you compile Corosio too.
 * Where WolfSSL leaves the system trust store to Apple's own validation,
   as on iOS, a client cannot combine a required staple with
   `set_default_verify_paths()`. Supply the trust anchors explicitly.
+* Under `tls_verify_mode::none`, the default, a client rejects a good
+  staple if an intermediate CA that is not a trust anchor issued the
+  server's certificate. Set `tls_verify_mode::peer` to avoid this.
+
+When a client checks a staple:
+
 * Over TLS 1.3, a server may also staple responses for its intermediate
   certificates. A client checks them too, and rejects the handshake if one
   is not valid. On OpenSSL, a client ignores them.
@@ -435,9 +446,13 @@ On WolfSSL, OCSP stapling differs in these ways:
 * A client accepts a response from a responder that a CA above the
   certificate's issuer certified, unless WolfSSL was built with
   `WOLFSSL_NO_OCSP_ISSUER_CHAIN_CHECK`.
-* Under `tls_verify_mode::none`, the default, a client rejects a good
-  staple if an intermediate CA that is not a trust anchor issued the
-  server's certificate. Set `tls_verify_mode::peer` to avoid this.
+
+When you compile Corosio:
+
+* Corosio detects a WolfSSL that does not check who signed a staple, or
+  whether it is current, only from the options that `wolfssl/options.h`
+  lists. If you built WolfSSL with others, for example through
+  `CMAKE_C_FLAGS`, define them when you compile Corosio too.
 
 == TLS Streams
 

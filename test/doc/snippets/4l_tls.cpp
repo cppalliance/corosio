@@ -644,6 +644,9 @@ struct tls_test
         // tag::ocsp_stapling[]
         // Server: staple the certificate's current OCSP response
         corosio::tls_context server_ctx;
+        server_ctx.use_certificate_chain_file("server-fullchain.pem");
+        server_ctx.use_private_key_file(
+            "server.key", corosio::tls_file_format::pem);
         if (auto ec = server_ctx.set_ocsp_staple(ocsp_response))
             return; // report the error
 
