@@ -354,7 +354,9 @@ A CRL supplied while the policy stays `disabled` is ignored.
 An Online Certificate Status Protocol (OCSP) response is a signed
 statement of whether one certificate is revoked. With _OCSP stapling_, the
 server sends the response for its certificate during the handshake. The
-response sent this way is called a _staple_. The client needs neither a
+response sent this way is called a _staple_. The CA that issued the
+certificate signs the response, or authorizes an _OCSP responder_ to sign
+it. A responder is a service that reports certificate status. The client needs neither a
 CRL nor a connection to the CA to check it.
 
 A server can staple a response, and a client can require a valid one:
@@ -373,7 +375,7 @@ xref:3.tutorials/3d.tls-context.adoc#ocsp-stapling[TLS context tutorial]
 shows how to fetch a response.
 
 The client fails the handshake unless the staple says the server's
-certificate is good. The issuer, or a responder it certified, must have
+certificate is good. The issuer, or a responder that it certified, must have
 signed the staple. The signer must chain to the client's trust anchors,
 and the staple must be current. A missing staple fails too.
 
@@ -395,8 +397,9 @@ configured to staple or to require a staple fails with
 `std::errc::function_not_supported`.
 ====
 
-[NOTE]
-====
+[#ocsp-stapling-wolfssl]
+==== OCSP Stapling on WolfSSL
+
 On WolfSSL, OCSP stapling differs in these ways:
 
 * A server staples only on a build for which cpp:wolfssl_supports_ocsp[]
@@ -406,9 +409,10 @@ On WolfSSL, OCSP stapling differs in these ways:
   With more, the handshake fails with `std::errc::invalid_argument`. If
   you built WolfSSL with another `MAX_CHAIN_DEPTH`, define it when you
   compile Corosio too.
-* A client can require a staple only on a build for which it returns
-  `true` for `tls_role::client`, and only without a revocation policy.
-  Otherwise the handshake fails with the same error.
+* A client can require a staple only on a build for which
+  cpp:wolfssl_supports_ocsp[] returns `true` for `tls_role::client`, and
+  only without a revocation policy. Otherwise the handshake fails with
+  `std::errc::function_not_supported`.
 * On a client that requires a staple, a verify callback can only reject
   certificates. It cannot accept one that failed verification.
 * Corosio detects a WolfSSL that does not check who signed a staple, or
@@ -434,7 +438,6 @@ On WolfSSL, OCSP stapling differs in these ways:
 * Under `tls_verify_mode::none`, the default, a client rejects a good
   staple if an intermediate CA that is not a trust anchor issued the
   server's certificate. Set `tls_verify_mode::peer` to avoid this.
-====
 
 == TLS Streams
 

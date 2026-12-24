@@ -37,10 +37,13 @@ staple_the_certificate_status(corosio::tls_context& ctx)
             "server-key.pem", corosio::tls_file_format::pem))
         return; // report the error
 
-    // The DER response for the entity certificate, fetched from its
-    // issuer's OCSP responder before it expires, for example with
-    //   openssl ocsp -issuer issuer.pem -cert server.pem
-    //       -url http://ocsp.example.com -respout server.ocsp
+    /* The DER response for the entity certificate, fetched from its
+       issuer's OCSP responder before it expires, for example with:
+
+       openssl ocsp -issuer issuer.pem -cert server.pem \
+           -CAfile issuer.pem -url http://ocsp.example.com \
+           -respout server.ocsp
+    */
     std::ifstream in("server.ocsp", std::ios::binary);
     std::string const response(
         (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());

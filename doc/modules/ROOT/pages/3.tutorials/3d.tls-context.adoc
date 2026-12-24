@@ -408,8 +408,17 @@ for you. The response sent this way is called a
 _staple_. The client checks the staple's signature, so it does not need to
 contact the responder.
 
-To fetch a response, you need the URL of the CA's responder. The
-certificate usually names it. This command prints the URL:
+Before you fetch a response, make sure that you have:
+
+* The `openssl` command-line tool.
+* The server's certificate in PEM format, called `server.pem` here.
+* The certificate of the CA that issued it, also in PEM format, called
+  `issuer.pem` here.
+
+Replace these file names with your own in the commands that follow.
+
+You also need the URL of the CA's responder. The certificate usually names
+it. This command prints the URL:
 
 [source,bash,role=external]
 ----
@@ -418,7 +427,15 @@ openssl x509 -in server.pem -noout -ocsp_uri
 
 The `-in` option names the server's certificate. The `-noout` option
 leaves the certificate itself out of the output, and `-ocsp_uri` prints
-the responder's URL.
+the responder's URL. The output is one line:
+
+[role=output]
+----
+http://ocsp.example.com
+----
+
+If the command prints nothing, the certificate does not name a responder.
+Ask your CA for the URL.
 
 The next command asks the responder for the certificate's status and saves
 the response to a file. Replace the URL with the one that you found:
@@ -426,13 +443,33 @@ the response to a file. Replace the URL with the one that you found:
 [source,bash,role=external]
 ----
 openssl ocsp -issuer issuer.pem -cert server.pem \
-    -url http://ocsp.example.com -respout server.ocsp
+    -CAfile issuer.pem -url http://ocsp.example.com \
+    -respout server.ocsp
 ----
 
 The `-issuer` option names the certificate of the CA that issued the
 server's certificate, and `-cert` names the server's certificate. The
-`-url` option gives the responder's address. The `-respout` option names
-the output file, which holds the response in binary DER format.
+`-CAfile` option names the trust anchors that the command checks the
+response against. If an intermediate CA issued the certificate, name a file
+that holds the root CA certificate instead. The `-url` option gives the
+responder's address. The `-respout` option names the output file, which
+holds the response in binary DER format.
+
+The output resembles the following:
+
+[role=output]
+----
+Response verify OK
+server.pem: good
+    This Update: Dec 24 18:09:27 2026 GMT
+    Next Update: Dec 31 18:09:27 2026 GMT
+----
+
+The first line says that the response has a valid signature from a trusted
+signer. The second line gives the certificate's status. The last two lines
+give the period in which the response is current. The command saves the
+response even if this check fails, so do not staple a response unless you
+see `Response verify OK` and the status `good`.
 
 The server then loads the file and staples the response:
 
