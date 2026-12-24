@@ -163,9 +163,10 @@ openssl_supports_ocsp([[maybe_unused]] tls_role role) noexcept
     // Over TLS 1.3, a 3.6.0 server that staples adds an empty response to
     // each intermediate it sends, which some clients reject. Ask the
     // library that is loaded: it may not be the one compiled against. The
-    // low four bits are the release status.
+    // low four bits are the release status, which the shift drops.
+    constexpr unsigned long openssl_3_6_0 = 0x30600000UL >> 4;
     return role == tls_role::client ||
-        (OpenSSL_version_num() >> 4) != 0x3060000UL;
+        (OpenSSL_version_num() >> 4) != openssl_3_6_0;
 #else
     return false;
 #endif

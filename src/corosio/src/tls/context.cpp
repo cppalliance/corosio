@@ -308,11 +308,15 @@ tls_context::set_revocation_policy(tls_revocation_policy policy)
 std::error_code
 tls_context::set_ocsp_staple(std::string_view response)
 {
-    // Over TLS 1.2, OpenSSL clients refuse a CertificateStatus message
-    // of more than 16384 bytes, 4 of them its header. That also keeps
-    // the response within the 16-bit length of a TLS 1.3 extension,
-    // past which WolfSSL 5.8.4 overruns its buffer.
-    if (response.size() > 16380)
+    // The limit is the peer's, so it does not depend on the TLS library
+    // in use. Over TLS 1.2 the response follows a 1-byte type and a
+    // 3-byte length (RFC 6066, section 8), and OpenSSL clients refuse a
+    // message body of more than SSL3_RT_MAX_PLAIN_LENGTH, 16384 bytes
+    // (max_message_size in ssl/statem/statem_clnt.c). That also keeps the
+    // response within the 16-bit length of a TLS 1.3 extension (RFC 8446,
+    // section 4.2), past which WolfSSL 5.8.4 overruns its buffer.
+    constexpr std::size_t max_ocsp_staple = 16384 - 4;
+    if (response.size() > max_ocsp_staple)
         return std::make_error_code(std::errc::value_too_large);
     // assign(ptr, len), not std::string(response): see the note in
     // use_pkcs12.

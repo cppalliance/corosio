@@ -999,7 +999,8 @@ public:
 
         @return Success, or `std::errc::value_too_large` for a response
             of more than 16380 bytes, the most an OpenSSL client accepts
-            over TLS 1.2.
+            over TLS 1.2. RFC 6066 allows more, but a server cannot know
+            which library its clients use.
 
         @note On OpenSSL, stapling requires that
             `openssl_supports_ocsp( tls_role::server )` returns `true`,
