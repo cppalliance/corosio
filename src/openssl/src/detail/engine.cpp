@@ -27,6 +27,9 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/pkcs12.h>
+#ifndef OPENSSL_NO_OCSP
+#include <openssl/rsa.h>
+#endif
 
 #include <cstring>
 #include <vector>
@@ -452,10 +455,98 @@ leaf_is_good(OCSP_BASICRESP* bs, X509* leaf, X509* issuer)
     return found;
 }
 
+// The digest that the response's signature uses, or NID_undef for an
+// algorithm without a separate one, such as Ed25519. Returns false if the
+// algorithm is not known.
+static bool
+signature_digest(OCSP_BASICRESP* bs, int& md_nid)
+{
+    X509_ALGOR const* alg  = OCSP_resp_get0_tbs_sigalg(bs);
+    ASN1_OBJECT const* oid = nullptr;
+    int param_type         = V_ASN1_UNDEF;
+    void const* param      = nullptr;
+    X509_ALGOR_get0(&oid, &param_type, &param, alg);
+    int const sig_nid = OBJ_obj2nid(oid);
+    if (!OBJ_find_sigid_algs(sig_nid, &md_nid, nullptr))
+        return false;
+    if (sig_nid != NID_rsassaPss)
+        return true;
+
+    // RSA-PSS names its digest in the parameters, and SHA-1 by default.
+    if (param_type != V_ASN1_SEQUENCE)
+        return false;
+    auto* pss = static_cast<RSA_PSS_PARAMS*>(ASN1_item_unpack(
+        static_cast<ASN1_STRING const*>(param),
+        ASN1_ITEM_rptr(RSA_PSS_PARAMS)));
+    if (!pss)
+        return false;
+    md_nid = NID_sha1;
+    if (pss->hashAlgorithm)
+    {
+        X509_ALGOR_get0(&oid, nullptr, nullptr, pss->hashAlgorithm);
+        md_nid = OBJ_obj2nid(oid);
+    }
+    RSA_PSS_PARAMS_free(pss);
+    return md_nid != NID_undef;
+}
+
+// Whether the response's signature is as strong as the connection's
+// security level asks of a certificate's. OCSP_basic_verify does not know
+// the level. `certs` are those it was given, so the signer found is the
+// one it verified.
+static bool
+signature_is_strong(
+    SSL* ssl, OCSP_BASICRESP* bs, STACK_OF(X509)* certs, X509* issuer)
+{
+    auto allowed = [ssl](int op, int bits, int nid, X509* cert) {
+        return SSL_get_security_callback(ssl)(
+                   ssl, nullptr, op, bits, nid, cert,
+                   SSL_get0_security_ex_data(ssl)) != 0;
+    };
+
+    X509* signer = nullptr;
+    int md_nid   = NID_undef;
+    if (OCSP_resp_get0_signer(bs, &signer, certs) != 1 ||
+        !signature_digest(bs, md_nid))
+        return false;
+
+    // Without a separate digest, the key alone sets the strength.
+    if (md_nid != NID_undef)
+    {
+        EVP_MD const* md = EVP_get_digestbynid(md_nid);
+        if (!md)
+            return false;
+        // Half the digest's length, less for the two with known collision
+        // attacks: the values OpenSSL 3 rates certificates by.
+        int const bits = md_nid == NID_md5 ? 39
+            : md_nid == NID_sha1           ? 63
+                                           : EVP_MD_size(md) * 4;
+        if (!allowed(SSL_SECOP_PEER_CA_MD, bits, md_nid, nullptr))
+            return false;
+    }
+
+    EVP_PKEY* key = X509_get0_pubkey(signer);
+    if (!key ||
+        !allowed(
+            SSL_SECOP_PEER_EE_KEY, EVP_PKEY_security_bits(key), 0, signer))
+        return false;
+
+    // The handshake checks the issuer's own certificate with the leaf's
+    // chain, but it never sees a responder's.
+    if (signer == issuer)
+        return true;
+    int cert_md   = NID_undef;
+    int cert_bits = -1;
+    return X509_get_signature_info(
+               signer, &cert_md, nullptr, &cert_bits, nullptr) == 1 &&
+        allowed(SSL_SECOP_PEER_CA_MD, cert_bits, cert_md, signer);
+}
+
 // Check the OCSP response the server stapled. It must be a successful
 // response that verifies against the trust anchors, signed by the
 // leaf's issuer or a responder the issuer certified for OCSP signing,
-// and that reports the leaf good within its validity period.
+// strongly enough for the security level, and that reports the leaf good
+// within its validity period.
 static bool
 staple_is_valid(SSL* ssl)
 {
@@ -490,6 +581,7 @@ staple_is_valid(SSL* ssl)
         STACK_OF(X509)* certs = sk_X509_dup(chain);
         good = certs && sk_X509_insert(certs, issuer, 0) > 0 &&
             OCSP_basic_verify(bs, certs, store, OCSP_NOEXPLICIT) > 0 &&
+            signature_is_strong(ssl, bs, certs, issuer) &&
             leaf_is_good(bs, leaf, issuer);
         sk_X509_free(certs);
     }

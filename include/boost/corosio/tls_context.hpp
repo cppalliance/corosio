@@ -1065,6 +1065,13 @@ public:
             another build, a client handshake from such a context fails
             with `std::errc::function_not_supported`.
 
+        @note On OpenSSL, the security level applies to the staple as it
+            does to certificates. It covers the response's signature, the
+            signer's key, and the certificate of a responder. OpenSSL 3
+            rejects MD5 and SHA-1 signatures at its default level. The
+            hash that identifies the certificate in the response is not a
+            signature, and may be SHA-1.
+
         @note On WolfSSL, requiring a staple needs a build for which
             `wolfssl_supports_ocsp( tls_role::client )` returns `true`.
             On another build, a client handshake from such a context
@@ -1104,6 +1111,13 @@ public:
             WolfSSL built without SHA-1 accepts only SHA-256 ones.
 
         @note WolfSSL accepts a response without a `nextUpdate` time.
+
+        @note WolfSSL can reject a good staple if several trust anchors
+            have the same subject name, as when a CA replaces its key. If
+            the response identifies its signer by that name, WolfSSL
+            tries only one of the anchors. To avoid this, trust only the
+            anchor in use, or have the CA identify the signer by the hash
+            of its key.
 
         @note Under @ref tls_verify_mode::none, the default, WolfSSL
             rejects a good staple if an intermediate CA that is not a

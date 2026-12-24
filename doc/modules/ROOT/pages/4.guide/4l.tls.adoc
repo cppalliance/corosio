@@ -381,7 +381,9 @@ shows how to fetch a response.
 The client fails the handshake unless the staple says the server's
 certificate is good. The issuer, or a responder that it certified, must have
 signed the staple. The signer must chain to the client's trust anchors,
-and the staple must be current. A missing staple fails too.
+and the staple must be current. A missing staple fails too. On OpenSSL, the
+staple's signature must also meet the security level, as a certificate's must.
+OpenSSL 3 rejects MD5 and SHA-1 signatures at its default level.
 
 The client also sets `tls_verify_mode::peer`. A staple vouches for a
 certificate, but only peer verification authenticates the server that
@@ -440,6 +442,11 @@ When a client checks a staple:
   command asks for by default. A WolfSSL built without SHA-1 accepts only
   SHA-256 ones.
 * A client accepts a response without a `nextUpdate` time.
+* A client can reject a good response if several trust anchors have the same
+  subject name, as when a CA replaces its key. If the response identifies its
+  signer by that name, WolfSSL tries only one of the anchors. To avoid this,
+  trust only the anchor in use, or have the CA identify the signer by the
+  hash of its key.
 * If a response holds several statuses for the server's certificate, a
   client reads only the first. On OpenSSL, each must be good.
 
