@@ -38,33 +38,19 @@
 #define BOOST_COROSIO_WOLFSSL_CRL
 #endif
 
-// OCSP stapling, per role. A client checks a staple through the
-// stapling certificate manager with must-staple, which 5.7.0 does not
-// enforce for a cipher suite without a ServerKeyExchange message. Some
-// build options drop the check of who signed a staple, so that a revoked
-// certificate could vouch for itself, or of whether it is current: a
-// client cannot rely on such a build. Before 5.8.0, the original ASN.1
-// parser also lets a wrong signer pass. A server hands WolfSSL the
-// configured response from a status callback, which works without
-// OPENSSL_ALL only from 5.8.4 on.
+// OCSP stapling, per role. Before 5.8.4, WolfSSL cannot pass an argument to
+// the server's status callback, and its original ASN.1 parser can accept a
+// staple from a wrong signer.
 #if defined(HAVE_OCSP) && defined(HAVE_CERTIFICATE_STATUS_REQUEST) && \
-    !defined(NO_WOLFSSL_CLIENT) && LIBWOLFSSL_VERSION_HEX >= 0x05007002 && \
-    !defined(WOLFSSL_NO_OCSP_ISSUER_CHECK) && \
-    !defined(WOLFSSL_NO_OCSP_DATE_CHECK) && !defined(NO_ASN_TIME_CHECK) && \
-    (defined(WOLFSSL_ASN_TEMPLATE) || LIBWOLFSSL_VERSION_HEX >= 0x05008000)
-#define BOOST_COROSIO_WOLFSSL_OCSP_CLIENT
-#endif
-#if defined(HAVE_OCSP) && defined(HAVE_CERTIFICATE_STATUS_REQUEST) && \
-    !defined(NO_WOLFSSL_SERVER) && LIBWOLFSSL_VERSION_HEX >= 0x05008004
+    LIBWOLFSSL_VERSION_HEX >= 0x05008004
+#if !defined(NO_WOLFSSL_SERVER)
 #define BOOST_COROSIO_WOLFSSL_OCSP_SERVER
 #endif
-
-// Whether WolfSSL leaves the system trust anchors to Apple's own
-// validation instead of loading them: always off macOS, by choice on it.
-#if defined(__APPLE__) && defined(WOLFSSL_SYS_CA_CERTS)
-#include <TargetConditionals.h>
-#if defined(WOLFSSL_APPLE_NATIVE_CERT_VALIDATION) || !TARGET_OS_OSX
-#define BOOST_COROSIO_WOLFSSL_APPLE_NATIVE_TRUST
+// These options drop checks of a staple's signer or dates.
+#if !defined(NO_WOLFSSL_CLIENT) && !defined(NO_ASN_TIME_CHECK) && \
+    !defined(WOLFSSL_NO_OCSP_ISSUER_CHECK) && \
+    !defined(WOLFSSL_NO_OCSP_DATE_CHECK)
+#define BOOST_COROSIO_WOLFSSL_OCSP_CLIENT
 #endif
 #endif
 
@@ -343,8 +329,7 @@ wolfssl_verify_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
 // The trampoline of a client that requires a staple: the callback may
 // reject a certificate, but not accept one that WolfSSL rejected. WolfSSL
 // adds a CA that the callback accepts to the ones that may sign the
-// staple, and before 5.8.4, over TLS 1.3, it skips the staple check of a
-// server certificate that only the callback accepted.
+// staple.
 static int
 wolfssl_reject_only_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
 {
@@ -1217,7 +1202,8 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
     bool const wants_ocsp =
         role == tls_role::client ? require_staple : !cd.ocsp_staple.empty();
     bool unenforceable = cd.revocation != tls_revocation_policy::disabled;
-#if defined(BOOST_COROSIO_WOLFSSL_APPLE_NATIVE_TRUST)
+#if defined(WOLFSSL_SYS_CA_CERTS) && \
+    defined(WOLFSSL_APPLE_NATIVE_CERT_VALIDATION)
     // Apple's validation does not give WolfSSL the anchors, without which
     // it cannot verify the staple's signer. Before 5.9.0 it also skips
     // the check.

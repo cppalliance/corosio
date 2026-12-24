@@ -51,9 +51,7 @@ On WolfSSL, some features depend on how the library was built:
 * CRL checking needs `HAVE_CRL` (`--enable-crl`) and WolfSSL 5.7.4 or
   later.
 * OCSP stapling needs `HAVE_OCSP` and `HAVE_CERTIFICATE_STATUS_REQUEST`
-  (`--enable-ocsp --enable-ocspstapling`). A client that requires a
-  staple also needs WolfSSL 5.7.2 or later, and a server that staples
-  needs 5.8.4 or later.
+  (`--enable-ocsp --enable-ocspstapling`) and WolfSSL 5.8.4 or later.
 * Verifying an IP literal passed to `tls_stream::set_hostname()` needs
   both `OPENSSL_EXTRA` and `WOLFSSL_IP_ALT_NAME`
   (`--enable-opensslextra --enable-ip-alt-name`).

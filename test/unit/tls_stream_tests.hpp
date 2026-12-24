@@ -1509,9 +1509,7 @@ testCrlRevocation(
          by the root CA or by its delegated responder, one of nearly the
          largest size a context takes included.
       2. It rejects every staple in run_bad_staple_tests.
-      3. It checks the staple under tls_verify_mode::none as well. (WolfSSL
-         before 5.8.4 rejects even a good one there, but such a build
-         cannot staple, so this branch does not run on it.)
+      3. It checks the staple under tls_verify_mode::none as well.
       4. A good staple seen once does not excuse a later server that
          sends none.
       5. A client that does not require a staple ignores one.

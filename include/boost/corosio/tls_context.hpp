@@ -1095,9 +1095,7 @@ public:
         @note Over TLS 1.3, a server may also staple responses for its
             intermediate certificates. OpenSSL ignores them. WolfSSL
             checks them too, and rejects the handshake if one is not
-            valid. Older versions, such as 5.7.2, keep only the last
-            response sent, and so reject every server that staples one
-            for an intermediate.
+            valid.
 
         @note WolfSSL rejects a good response that identifies the
             certificate with SHA-256 hashes. It accepts only SHA-1 ones,
@@ -1111,8 +1109,7 @@ public:
 
         @note Under @ref tls_verify_mode::none, the default, WolfSSL
             rejects a good staple if an intermediate CA that is not a
-            trust anchor issued the server's certificate. Before 5.8.4
-            it rejects every good staple there. Set
+            trust anchor issued the server's certificate. Set
             @ref tls_verify_mode::peer to avoid this.
 
         @par Example
