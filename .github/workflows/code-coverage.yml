@@ -125,7 +125,7 @@ jobs:
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: ${{ github.workspace }}/vcpkg
-          vcpkgGitCommitId: bd52fac7114fdaa2208de8dd1227212a6683e562
+          vcpkgGitCommitId: 9eec002df1cd109f8f104cd966a763daf9751489 # 2026.10.16
           vcpkgJsonGlob: '**/corosio-root/vcpkg.json'
           runVcpkgInstall: true
 
@@ -357,7 +357,7 @@ jobs:
           VCPKG_DEFAULT_TRIPLET: x64-mingw-static
         with:
           vcpkgDirectory: ${{ github.workspace }}/vcpkg
-          vcpkgGitCommitId: bd52fac7114fdaa2208de8dd1227212a6683e562
+          vcpkgGitCommitId: 9eec002df1cd109f8f104cd966a763daf9751489 # 2026.10.16
           vcpkgJsonGlob: '**/corosio-root/vcpkg.json'
           runVcpkgInstall: true
 
