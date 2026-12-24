@@ -188,6 +188,9 @@ using proc_t = void (*)();
     X(CreateWaitableTimerW, HANDLE, nullptr, WINAPI,                           \
       (LPSECURITY_ATTRIBUTES sa, BOOL manual, LPCWSTR name),                   \
       (sa, manual, name))                                                      \
+    X(CreateWaitableTimerExW, HANDLE, nullptr, WINAPI,                         \
+      (LPSECURITY_ATTRIBUTES sa, LPCWSTR name, DWORD flags, DWORD access),     \
+      (sa, name, flags, access))                                               \
     X(SetWaitableTimer, BOOL, FALSE, WINAPI,                                   \
       (HANDLE h, LARGE_INTEGER const* due, LONG period, PTIMERAPCROUTINE apc,  \
        LPVOID arg, BOOL resume),                                               \

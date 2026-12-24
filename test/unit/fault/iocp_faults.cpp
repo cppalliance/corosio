@@ -90,6 +90,21 @@ stop_guard(io_context& ioc, bool& expired)
     ioc.stop();
 }
 
+// Run a 1 ms delay on `ioc` and say whether it completed. The run is
+// bounded so that a lost wakeup fails rather than hangs.
+bool
+run_delay(io_context& ioc)
+{
+    bool done = false;
+    auto body = [&]() -> capy::task<> {
+        auto [ec] = co_await corosio::delay(std::chrono::milliseconds(1));
+        done      = !ec;
+    };
+    capy::run_async(ioc.get_executor())(body());
+    ioc.run_for(std::chrono::seconds(10));
+    return done;
+}
+
 // Wait until the provider reports the error condition on `s`, and say
 // whether it ever did. A round that never carried it is a premise the
 // caller did not have rather than a failure of the code under test.
@@ -164,10 +179,15 @@ struct iocp_faults
                             std::chrono::milliseconds(1));
                         done = !ec;
                     };
+                    // The high-resolution creation comes first; the
+                    // plain one is reached only once that is refused.
+                    fault_scope flag(
+                        sys::CreateWaitableTimerExW, ERROR_INVALID_PARAMETER);
                     fault_scope f(which, err);
                     capy::run_async(ioc.get_executor())(body());
                     // Bounds a hang, not a timing assertion.
                     ioc.run_for(std::chrono::seconds(10));
+                    BOOST_TEST(flag.fired());
                     BOOST_TEST(f.fired());
                     BOOST_TEST(done);
                 },
@@ -178,6 +198,21 @@ struct iocp_faults
         // closed, not left open and unwatched.
         if (hook_is_live(sys::pthread_create))
             delay_completes(sys::pthread_create, ERROR_MAX_THRDS_REACHED);
+    }
+
+    // A system older than Windows 10 version 1803 refuses the
+    // high-resolution flag; the plain timer serves there.
+    void testTimerWithoutHighResolution()
+    {
+        io_context ioc(iocp);
+        fault_scope flag(sys::CreateWaitableTimerExW, ERROR_INVALID_PARAMETER);
+        // Counts this thread's calls; the one it would fail is never
+        // reached.
+        fault_scope plain(
+            sys::CreateWaitableTimerW, ERROR_NOT_ENOUGH_MEMORY, 1u << 30);
+        BOOST_TEST(run_delay(ioc));
+        BOOST_TEST(flag.fired());
+        BOOST_TEST_EQ(plain.count(), 1u);
     }
 
     void testTimerThreadWaitFails()
@@ -1972,6 +2007,7 @@ struct iocp_faults
     {
         testSchedulerConstructFails();
         testFirstTimerWithoutTimerThread();
+        testTimerWithoutHighResolution();
         testTimerThreadWaitFails();
         testStopPostFails();
         testStopPostZeroLastErrorReported();

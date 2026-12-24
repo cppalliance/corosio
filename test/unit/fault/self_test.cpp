@@ -1314,6 +1314,11 @@ struct self_test
             return ::CreateWaitableTimerW(nullptr, TRUE, nullptr) == nullptr &&
                 err_is(test_err);
         });
+        expect(sys::CreateWaitableTimerExW, "CreateWaitableTimerExW", [&] {
+            return ::CreateWaitableTimerExW(
+                       nullptr, nullptr, 0, TIMER_ALL_ACCESS) == nullptr &&
+                err_is(test_err);
+        });
         expect(sys::SetWaitableTimer, "SetWaitableTimer", [&] {
             return ::SetWaitableTimer(port, &big, 0, nullptr, nullptr, FALSE) ==
                 FALSE &&

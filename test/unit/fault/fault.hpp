@@ -158,6 +158,7 @@ enum class sys
     FlushFileBuffers,
     DeleteFileA,
     CreateWaitableTimerW,
+    CreateWaitableTimerExW,
     SetWaitableTimer,
     WaitForSingleObject,
     GetComputerNameExW,
