@@ -54,7 +54,10 @@ enum completion_key : ULONG_PTR
 
     /** A socket's poll request completed. OVERLAPPED* points to its
         win_afd_request. */
-    key_poll = 6
+    key_poll = 6,
+
+    /** The timers' wait packet: the waitable timer fired. */
+    key_timer = 7
 };
 
 } // namespace boost::corosio::detail

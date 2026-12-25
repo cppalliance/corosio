@@ -215,6 +215,7 @@ BOOST_COROSIO_MSVC_WARNING_POP
       - key_posted: Carries a scheduler_op* in the OVERLAPPED pointer
       - key_continuation: Carries a capy::work_node* in the OVERLAPPED pointer
       - key_poll: A socket's poll request, dispatch via the poller
+      - key_timer: The timers' wait packet, attached again on dequeue
 */
 
 namespace iocp {
@@ -672,9 +673,9 @@ win_scheduler::do_one(unsigned long timeout_ms)
 {
     bool took_wake = false;
     std::size_t n  = do_one_wait(timeout_ms, took_wake);
-    // Without the timer thread, the wake is all that tells a thread
-    // blocked with no timeout about a new earliest timer; leaving
-    // with it would strand those threads.
+    // Without a wait packet or timer thread, the wake is all that
+    // tells a thread blocked with no timeout about a new earliest
+    // timer; leaving with it would strand those threads.
     if (took_wake && !timers_)
     {
         auto* tsvc = timers();
@@ -834,6 +835,16 @@ win_scheduler::do_one_wait(unsigned long timeout_ms, bool& took_wake)
                 took_wake = true;
                 continue;
 
+            case key_timer:
+                if (auto err = timers_->on_packet())
+                {
+                    // No later timer would wake the loop, so the next
+                    // run call tries again.
+                    ::PostQueuedCompletionStatus(iocp_, 0, key_timer, nullptr);
+                    detail::throw_system_error(make_err(err));
+                }
+                continue;
+
             case key_shutdown:
                 stop_event_posted_.store(0, std::memory_order_release);
                 if (stopped())
@@ -896,12 +907,11 @@ win_scheduler::timer_timeout_ms(
 inline void
 win_scheduler::on_timer_service_attached(timer_service& svc)
 {
-    // Without the timer thread the completion-port wait timeout drives
-    // timers instead. The first timer is often made inside a delay's
-    // await_suspend, where a throw could only terminate.
-    auto timers = make_win_timers(iocp_, &dispatch_required_);
-    if (timers->start())
-        timers_ = std::move(timers);
+    // Without a wait packet or timer thread the completion-port wait
+    // timeout drives timers instead. The first timer is often made
+    // inside a delay's await_suspend, where a throw could only
+    // terminate.
+    timers_ = make_win_timers(iocp_, &dispatch_required_);
     svc.set_on_earliest_changed(
         timer_service::callback{this, &on_timer_changed});
 }
@@ -1081,8 +1091,8 @@ win_scheduler::sweep_port() noexcept
 
 inline win_scheduler::~win_scheduler()
 {
-    // A timer made after shutdown starts a thread that posts to the
-    // port, so it is joined before the port closes.
+    // A first timer made after shutdown still starts the timers, and
+    // they use the port, so they go before it closes.
     timers_.reset();
     afd_poller_.reset();
 

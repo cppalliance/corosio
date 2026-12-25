@@ -1314,6 +1314,11 @@ struct self_test
             return ::CreateWaitableTimerW(nullptr, TRUE, nullptr) == nullptr &&
                 err_is(test_err);
         });
+        expect(sys::CreateWaitableTimerExW, "CreateWaitableTimerExW", [&] {
+            return ::CreateWaitableTimerExW(
+                       nullptr, nullptr, 0, TIMER_ALL_ACCESS) == nullptr &&
+                err_is(test_err);
+        });
         expect(sys::SetWaitableTimer, "SetWaitableTimer", [&] {
             return ::SetWaitableTimer(port, &big, 0, nullptr, nullptr, FALSE) ==
                 FALSE &&
@@ -1618,6 +1623,34 @@ struct self_test
                 device_ioctl(
                     INVALID_HANDLE_VALUE, nullptr, nullptr, nullptr, nullptr, 0,
                     nullptr, 0, nullptr, 0) != 0);
+            BOOST_TEST(f.fired());
+        }
+
+        // The two the timers attach their wait packet through. Absent
+        // before Windows 8; there is nothing to substitute then.
+        using nt_create_packet_fn = LONG(NTAPI*)(HANDLE*, ACCESS_MASK, void*);
+        auto const create_packet =
+            reinterpret_cast<nt_create_packet_fn>(reinterpret_cast<void (*)()>(
+                ::GetProcAddress(ntdll, "NtCreateWaitCompletionPacket")));
+        if (create_packet)
+        {
+            fault_scope f(sys::NtCreateWaitCompletionPacket, test_err);
+            HANDLE h = nullptr;
+            BOOST_TEST(create_packet(&h, 0, nullptr) != 0);
+            BOOST_TEST(f.fired());
+        }
+        using nt_associate_packet_fn = LONG(NTAPI*)(
+            HANDLE, HANDLE, HANDLE, void*, void*, LONG, ULONG_PTR, BOOLEAN*);
+        auto const associate_packet = reinterpret_cast<nt_associate_packet_fn>(
+            reinterpret_cast<void (*)()>(
+                ::GetProcAddress(ntdll, "NtAssociateWaitCompletionPacket")));
+        if (associate_packet)
+        {
+            fault_scope f(sys::NtAssociateWaitCompletionPacket, test_err);
+            BOOST_TEST(
+                associate_packet(
+                    nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0,
+                    nullptr) != 0);
             BOOST_TEST(f.fired());
         }
 

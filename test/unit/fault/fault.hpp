@@ -158,6 +158,7 @@ enum class sys
     FlushFileBuffers,
     DeleteFileA,
     CreateWaitableTimerW,
+    CreateWaitableTimerExW,
     SetWaitableTimer,
     WaitForSingleObject,
     GetComputerNameExW,
@@ -176,6 +177,8 @@ enum class sys
     NtFlushBuffersFileEx,
     NtCreateFile,
     NtDeviceIoControlFile,
+    NtCreateWaitCompletionPacket,
+    NtAssociateWaitCompletionPacket,
     count_
 };
 

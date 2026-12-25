@@ -188,6 +188,9 @@ using proc_t = void (*)();
     X(CreateWaitableTimerW, HANDLE, nullptr, WINAPI,                           \
       (LPSECURITY_ATTRIBUTES sa, BOOL manual, LPCWSTR name),                   \
       (sa, manual, name))                                                      \
+    X(CreateWaitableTimerExW, HANDLE, nullptr, WINAPI,                         \
+      (LPSECURITY_ATTRIBUTES sa, LPCWSTR name, DWORD flags, DWORD access),     \
+      (sa, name, flags, access))                                               \
     X(SetWaitableTimer, BOOL, FALSE, WINAPI,                                   \
       (HANDLE h, LARGE_INTEGER const* due, LONG period, PTIMERAPCROUTINE apc,  \
        LPVOID arg, BOOL resume),                                               \
@@ -460,6 +463,8 @@ proc_t real_nt_set_information_file   = nullptr;
 proc_t real_nt_flush_buffers_file_ex  = nullptr;
 proc_t real_nt_create_file            = nullptr;
 proc_t real_nt_device_io_control_file = nullptr;
+proc_t real_nt_create_wait_packet     = nullptr;
+proc_t real_nt_associate_wait_packet  = nullptr;
 
 BOOL PASCAL
 hooked_AcceptEx(
@@ -566,6 +571,35 @@ hooked_NtDeviceIoControlFile(
         h, event, apc, apc_context, iosb, code, in, in_len, out, out_len);
 }
 
+LONG NTAPI
+hooked_NtCreateWaitCompletionPacket(
+    HANDLE* packet, ACCESS_MASK access, void* attr)
+{
+    if (should_fail(sys::NtCreateWaitCompletionPacket))
+        return status_unsuccessful;
+    return reinterpret_cast<LONG(NTAPI*)(HANDLE*, ACCESS_MASK, void*)>(
+        real_nt_create_wait_packet)(packet, access, attr);
+}
+
+LONG NTAPI
+hooked_NtAssociateWaitCompletionPacket(
+    HANDLE packet,
+    HANDLE port,
+    HANDLE target,
+    void* key,
+    void* apc,
+    LONG status,
+    ULONG_PTR info,
+    BOOLEAN* signaled)
+{
+    if (should_fail(sys::NtAssociateWaitCompletionPacket))
+        return status_unsuccessful;
+    return reinterpret_cast<LONG(NTAPI*)(
+        HANDLE, HANDLE, HANDLE, void*, void*, LONG, ULONG_PTR, BOOLEAN*)>(
+        real_nt_associate_wait_packet)(
+        packet, port, target, key, apc, status, info, signaled);
+}
+
 bool
 same_guid(void const* lhs, GUID const& rhs) noexcept
 {
@@ -644,6 +678,18 @@ hooked_GetProcAddress(HMODULE mod, LPCSTR name)
         real_nt_device_io_control_file = reinterpret_cast<proc_t>(p);
         return reinterpret_cast<FARPROC>(
             reinterpret_cast<proc_t>(&hooked_NtDeviceIoControlFile));
+    }
+    if (std::strcmp(name, "NtCreateWaitCompletionPacket") == 0)
+    {
+        real_nt_create_wait_packet = reinterpret_cast<proc_t>(p);
+        return reinterpret_cast<FARPROC>(
+            reinterpret_cast<proc_t>(&hooked_NtCreateWaitCompletionPacket));
+    }
+    if (std::strcmp(name, "NtAssociateWaitCompletionPacket") == 0)
+    {
+        real_nt_associate_wait_packet = reinterpret_cast<proc_t>(p);
+        return reinterpret_cast<FARPROC>(
+            reinterpret_cast<proc_t>(&hooked_NtAssociateWaitCompletionPacket));
     }
     return p;
 }
@@ -1116,6 +1162,8 @@ hook_is_live(sys which) noexcept
     case sys::NtFlushBuffersFileEx:
     case sys::NtCreateFile:
     case sys::NtDeviceIoControlFile:
+    case sys::NtCreateWaitCompletionPacket:
+    case sys::NtAssociateWaitCompletionPacket:
         return hooks[h_GetProcAddress].bound != 0;
     default:
         break;

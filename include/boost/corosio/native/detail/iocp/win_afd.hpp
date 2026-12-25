@@ -52,6 +52,7 @@ namespace win_afd {
 
 using win_nt::io_status_block;
 using win_nt::ntstatus;
+using win_nt::status_to_error;
 
 inline constexpr ULONG ioctl_poll = 0x00012024;
 
@@ -122,7 +123,6 @@ using device_io_control_file_fn = ntstatus(NTAPI*)(
     ULONG,
     void*,
     ULONG);
-using status_to_dos_error_fn = ULONG(NTAPI*)(ntstatus);
 
 inline create_file_fn
 create_file() noexcept
@@ -138,15 +138,6 @@ device_io_control_file() noexcept
     static device_io_control_file_fn const fn =
         win_nt::ntdll_proc<device_io_control_file_fn>("NtDeviceIoControlFile");
     return fn;
-}
-
-inline DWORD
-status_to_error(ntstatus st) noexcept
-{
-    static status_to_dos_error_fn const fn =
-        win_nt::ntdll_proc<status_to_dos_error_fn>("RtlNtStatusToDosError");
-    DWORD const err = fn ? fn(st) : static_cast<DWORD>(ERROR_GEN_FAILURE);
-    return err != 0 ? err : static_cast<DWORD>(ERROR_GEN_FAILURE);
 }
 
 /** Open a handle on the driver to issue poll requests on.

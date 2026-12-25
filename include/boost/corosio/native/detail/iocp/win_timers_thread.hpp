@@ -63,7 +63,7 @@ inline win_timers_thread::~win_timers_thread()
 inline bool
 win_timers_thread::start()
 {
-    waitable_timer_ = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    waitable_timer_ = create_waitable_timer();
     if (!waitable_timer_)
         return false;
     try
@@ -112,34 +112,8 @@ win_timers_thread::stop()
 inline void
 win_timers_thread::update_timeout(time_point next_expiry)
 {
-    if (!waitable_timer_)
-        return;
-
-    auto now = std::chrono::steady_clock::now();
-    LARGE_INTEGER due_time;
-
-    if (next_expiry <= now)
-    {
-        // Already expired - fire immediately
-        due_time.QuadPart = 0;
-    }
-    else if (next_expiry == (time_point::max)())
-    {
-        // No timers - set far future (max 49 days in 100ns units)
-        due_time.QuadPart = -LONGLONG(49) * 24 * 60 * 60 * 10000000LL;
-    }
-    else
-    {
-        // Convert duration to 100ns units (negative = relative)
-        auto duration = next_expiry - now;
-        auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(duration)
-                      .count();
-        due_time.QuadPart = -(ns / 100);
-        if (due_time.QuadPart == 0)
-            due_time.QuadPart = -1; // At least 100ns
-    }
-
-    ::SetWaitableTimer(waitable_timer_, &due_time, 0, nullptr, nullptr, FALSE);
+    if (waitable_timer_)
+        set_waitable_timer(waitable_timer_, next_expiry);
 }
 
 inline void
