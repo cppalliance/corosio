@@ -1238,11 +1238,13 @@ engine::perform(engine_op op, void* data, std::size_t len)
             ret == WOLFSSL_SUCCESS ? 0 : wolfSSL_get_error(ssl_, ret);
         bool const in_progress = herr == WOLFSSL_ERROR_WANT_READ ||
             herr == WOLFSSL_ERROR_WANT_WRITE;
-        // A handshake that requires a staple needs the CAs it learned only
+        // A client that requires a staple needs the CAs it learned only
         // within one step, so its context drops them after each: a server
         // that stalls must not keep them trusted. Steps that run at the
         // same time do share them, freshly verified.
-        if (!in_progress || native_->require_ocsp_staple_)
+        if (!in_progress ||
+            (op == engine_op::handshake_client &&
+             native_->require_ocsp_staple_))
             native_->forget_peer_cas();
         break;
     }
