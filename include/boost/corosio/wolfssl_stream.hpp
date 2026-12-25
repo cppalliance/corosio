@@ -284,9 +284,9 @@ BOOST_COROSIO_DECL bool wolfssl_supports_alpn() noexcept;
 
 /** Report whether this WolfSSL build can check certificate revocation.
 
-    CRL checking requires a WolfSSL built with `HAVE_CRL`. On a build
-    without it, a revocation policy other than `disabled` fails the
-    handshake with `std::errc::function_not_supported` rather than
+    CRL checking requires WolfSSL 5.7.4 or later, built with `HAVE_CRL`.
+    On any other build, a revocation policy other than `disabled` fails
+    the handshake with `std::errc::function_not_supported` rather than
     silently skipping revocation.
 
     @return `true` if revocation checking is supported by this build.
@@ -294,6 +294,38 @@ BOOST_COROSIO_DECL bool wolfssl_supports_alpn() noexcept;
     @see @ref tls_context::add_crl, @ref tls_context::set_revocation_policy
 */
 BOOST_COROSIO_DECL bool wolfssl_supports_crl() noexcept;
+
+/** Report whether this WolfSSL build supports OCSP stapling in a role.
+
+    Both roles need WolfSSL 5.9.4 or later, built with `HAVE_OCSP` and
+    `HAVE_CERTIFICATE_STATUS_REQUEST`.
+
+    A client that requires a staple also needs a build that checks the
+    staple in full. `WOLFSSL_NO_OCSP_ISSUER_CHECK`,
+    `WOLFSSL_NO_OCSP_DATE_CHECK` and `NO_ASN_TIME_CHECK` each drop a check.
+    WolfSSL's options for Apache httpd set the first.
+
+    Neither role is supported if the WolfSSL loaded at run time is older
+    than the one that Corosio was compiled against.
+
+    Where a role is not supported, a handshake in that role that would use
+    stapling fails with `std::errc::function_not_supported`.
+
+    @warning Corosio reads the build options from `wolfssl/options.h`. That
+        file does not list an option passed to WolfSSL's own build by
+        other means, such as `CMAKE_C_FLAGS`. Define such an option when
+        you compile Corosio too. Otherwise this function may return `true`
+        for a WolfSSL that does not check who signed a staple or whether
+        it is current.
+
+    @param role The handshake role to query.
+
+    @return `true` if this build supports OCSP stapling in @p role.
+
+    @see @ref tls_context::set_ocsp_staple,
+        @ref tls_context::set_require_ocsp_staple
+*/
+BOOST_COROSIO_DECL bool wolfssl_supports_ocsp(tls_role role) noexcept;
 
 /** Report whether this WolfSSL build can verify IP-literal hostnames.
 

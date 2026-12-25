@@ -242,6 +242,21 @@ struct openssl_stream_test
         BOOST_TEST(serverHandshakeFails(ctx));
     }
 
+    // A good staple must also expire: one without a nextUpdate is
+    // refused. (WolfSSL accepts it, as its documentation notes.)
+    void testOcspStapleWithoutExpiryRejected()
+    {
+        for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+        {
+            io_context ioc;
+            test::run_tls_test_fail(
+                ioc, test::make_stapling_client_context(v),
+                test::make_stapling_server_context(
+                    test::as_bytes(test::ocsp_no_next_update_response)),
+                make_stream, make_stream);
+        }
+    }
+
     void testDuplicateCaTolerated()
     {
         io_context ioc;
@@ -738,6 +753,20 @@ struct openssl_stream_test
         test::testDefaultVerifyPaths(make_stream);
         test::testCrlRevocation(
             make_stream, /*crl_supported=*/true, /*intermediate_crls=*/true);
+        // An OpenSSL built with no-ocsp fails closed in both roles, and
+        // version 3.6.0 as a server.
+        test::testOcspStapling(
+            make_stream, openssl_supports_ocsp(tls_role::client),
+            openssl_supports_ocsp(tls_role::server),
+            /*crl_with_staple=*/true, /*unverified_chain=*/true,
+            /*sha256_certid=*/true, /*tls12_staple=*/true);
+        if (openssl_supports_ocsp(tls_role::client) &&
+            openssl_supports_ocsp(tls_role::server))
+        {
+            testOcspStapleWithoutExpiryRejected();
+            test::testOcspStapleWithVerifyCallback(
+                make_stream, make_stream, /*tls12_staple=*/true);
+        }
         test::testVerifyCallback(make_stream);
         test::testVerifyCallbackOnSuccess(make_stream);
         test::testSniCallbackNotOnClient(make_stream);
