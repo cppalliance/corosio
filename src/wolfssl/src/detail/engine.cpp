@@ -129,7 +129,9 @@ bool
 wolfssl_supports_crl() noexcept
 {
 #if defined(BOOST_COROSIO_WOLFSSL_CRL)
-    return true;
+    // The headers' version is not enough: 5.7.0 and 5.7.2 share the soname
+    // of 5.7.4, so one of them may be loaded instead.
+    return wolfSSL_lib_version_hex() >= 0x05007004;
 #else
     return false;
 #endif
@@ -700,8 +702,10 @@ public:
 
 #if defined(BOOST_COROSIO_WOLFSSL_CRL)
         // Certificate revocation via CRLs (fuller builds only; on any
-        // other build, engine::init fails closed instead).
-        if (cd.revocation != tls_revocation_policy::disabled)
+        // other build, or with an older library loaded, engine::init fails
+        // closed instead).
+        if (cd.revocation != tls_revocation_policy::disabled &&
+            wolfssl_supports_crl())
         {
             // Every certificate in the chain: a revoked intermediate CA
             // must not keep issuing trusted certificates.
@@ -1064,20 +1068,19 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
 #endif
     }
 
-#if !defined(BOOST_COROSIO_WOLFSSL_CRL)
     // Revocation via CRL requires WolfSSL 5.7.4 with HAVE_CRL. When a
     // policy actually requests checking, fail closed rather than skip it
     // silently. Gate on the policy alone: a CRL supplied while the policy
     // stays disabled is inert by contract (consulted only when the policy
     // is not disabled), so that config must work here as it does
     // everywhere else.
-    if (cd.revocation != tls_revocation_policy::disabled)
+    if (cd.revocation != tls_revocation_policy::disabled &&
+        !wolfssl_supports_crl())
     {
         wolfSSL_free(ssl_);
         ssl_ = nullptr;
         return std::make_error_code(std::errc::function_not_supported);
     }
-#endif
 
     // OCSP stapling. A build that cannot staple or check a staple in
     // this role fails closed rather than skip what was configured. So

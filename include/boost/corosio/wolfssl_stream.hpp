@@ -285,6 +285,8 @@ BOOST_COROSIO_DECL bool wolfssl_supports_alpn() noexcept;
 /** Report whether this WolfSSL build can check certificate revocation.
 
     CRL checking requires WolfSSL 5.7.4 or later, built with `HAVE_CRL`.
+    Both the WolfSSL that Corosio was compiled against and the one loaded
+    at run time must be that recent.
     On any other build, a revocation policy other than `disabled` fails
     the handshake with `std::errc::function_not_supported` rather than
     silently skipping revocation.
