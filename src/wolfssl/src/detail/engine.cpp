@@ -32,8 +32,7 @@
 #error "corosio's WolfSSL backend requires WolfSSL 5.7.0 or later"
 #endif
 
-// CRL checking. The soft-fail policy needs wolfSSL_CTX_SetCRL_ErrorCb,
-// which first appeared in 5.7.4.
+// The soft-fail CRL policy needs wolfSSL_CTX_SetCRL_ErrorCb, new in 5.7.4.
 #if defined(HAVE_CRL) && LIBWOLFSSL_VERSION_HEX >= 0x05007004
 #define BOOST_COROSIO_WOLFSSL_CRL
 #endif
@@ -129,8 +128,7 @@ bool
 wolfssl_supports_crl() noexcept
 {
 #if defined(BOOST_COROSIO_WOLFSSL_CRL)
-    // The headers' version is not enough: 5.7.0 and 5.7.2 share the soname
-    // of 5.7.4, so one of them may be loaded instead.
+    // 5.7.0 and 5.7.2 share the soname of 5.7.4, so one may be loaded.
     return wolfSSL_lib_version_hex() >= 0x05007004;
 #else
     return false;
@@ -140,9 +138,8 @@ wolfssl_supports_crl() noexcept
 bool
 wolfssl_supports_ocsp(tls_role role) noexcept
 {
-    // The version checks in this file are those of the headers. Releases
-    // share an soname, so an older library may be loaded, with the defects
-    // that the checks rule out.
+    // An older library with the same soname may be loaded, with the defects
+    // that the check of the headers rules out.
     if (wolfSSL_lib_version_hex() < LIBWOLFSSL_VERSION_HEX)
         return false;
 #if defined(BOOST_COROSIO_WOLFSSL_OCSP_CLIENT)
@@ -197,8 +194,7 @@ wolfssl_sni_callback(WOLFSSL* ssl, int* /* alert */, void* arg)
 }
 
 #if defined(BOOST_COROSIO_WOLFSSL_OCSP_SERVER)
-// Status callback for a server that staples: hands WolfSSL a copy of the
-// configured response, which it frees with the session.
+// Staple a copy of the response, which WolfSSL frees with the session.
 static int
 wolfssl_ocsp_status_callback(WOLFSSL* ssl, void* arg)
 {
@@ -317,10 +313,9 @@ wolfssl_verify_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
     return cd->verify_callback(preverified != 0, vc) ? 1 : 0;
 }
 
-// The trampoline of a client that requires a staple: the callback may
-// reject a certificate, but not accept one that WolfSSL rejected. WolfSSL
-// adds a CA that the callback accepts to the ones that may sign the
-// staple.
+// Trampoline for a client that requires a staple. The callback can only
+// reject certificates, because WolfSSL would let a CA that the callback
+// accepts sign the staple.
 static int
 wolfssl_reject_only_callback(int preverified, WOLFSSL_X509_STORE_CTX* store)
 {
@@ -351,10 +346,9 @@ wolfssl_min_version_const(tls_version v) noexcept
     return v == tls_version::tls_1_3 ? WOLFSSL_TLSV1_3 : WOLFSSL_TLSV1_2;
 }
 
-// The lowest version a client offers. One that requires an OCSP staple
-// offers TLS 1.3 only. Over TLS 1.2, the staple follows the certificates in
-// a message of its own, and WolfSSL checks it against the intermediates
-// it learned from them. By then forget_peer_cas may have dropped those.
+// A client that requires a staple offers only TLS 1.3. Over TLS 1.2, the
+// staple arrives in a message after the certificates, and by then
+// forget_peer_cas may have dropped the intermediates needed to check it.
 inline tls_version
 client_min_version(tls_context_data const& cd) noexcept
 {
@@ -388,8 +382,7 @@ public:
     // / server candidates); caching it avoids rebuilding per connection.
     std::string alpn_list_;
 
-    // Whether a client requires an OCSP staple, fixed with the
-    // must-staple setting so the two cannot disagree.
+    // Set along with must-staple, so that the two cannot disagree.
     bool require_ocsp_staple_ = false;
 
     // WolfSSL adds every CA certificate a peer sends, once it verifies,
@@ -701,9 +694,8 @@ public:
         }
 
 #if defined(BOOST_COROSIO_WOLFSSL_CRL)
-        // Certificate revocation via CRLs (fuller builds only; on any
-        // other build, or with an older library loaded, engine::init fails
-        // closed instead).
+        // Certificate revocation via CRLs. Where it is not supported,
+        // engine::init fails closed instead.
         if (cd.revocation != tls_revocation_policy::disabled &&
             wolfssl_supports_crl())
         {
@@ -800,13 +792,9 @@ public:
                 wolfSSL_CTX_set_session_cache_mode(
                     server_ctx_, WOLFSSL_SESS_CACHE_OFF);
 
-            // OCSP stapling. A client asks for a staple per session, in
-            // engine::init; must-staple fails a handshake without a
-            // usable one. OCSP lookups stay off: with them on, WolfSSL
-            // would accept a missing staple after an online check, or
-            // assume good for a certificate that names no responder. A
-            // role that is not supported is left alone, for engine::init
-            // to refuse.
+            // Keep OCSP lookups off: with them, WolfSSL would accept a
+            // missing staple after an online check, or if the certificate
+            // names no responder.
             require_ocsp_staple_ = cd.require_ocsp_staple;
 #if defined(BOOST_COROSIO_WOLFSSL_OCSP_CLIENT)
             if (client_ctx_ && require_ocsp_staple_ &&
@@ -1082,10 +1070,7 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
         return std::make_error_code(std::errc::function_not_supported);
     }
 
-    // OCSP stapling. A build that cannot staple or check a staple in
-    // this role fails closed rather than skip what was configured. So
-    // does a client whose other settings would lose a check. With a
-    // revocation policy, WolfSSL skips the CRL check of a certificate
+    // With a revocation policy, WolfSSL skips the CRL check of a certificate
     // whose status it asked to be stapled. A staple needs TLS 1.3; see
     // client_min_version.
     bool const require_staple =
@@ -1096,8 +1081,8 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
         cd.max_version < tls_version::tls_1_3;
 #if defined(WOLFSSL_SYS_CA_CERTS) && \
     defined(WOLFSSL_APPLE_NATIVE_CERT_VALIDATION)
-    // Apple's validation does not give WolfSSL the anchors, without which
-    // it cannot verify the staple's signer.
+    // With Apple's validation, WolfSSL has no anchors to verify the staple's
+    // signer.
     unenforceable = unenforceable || cd.use_default_verify_paths;
 #endif
     if ((wants_ocsp && !wolfssl_supports_ocsp(role)) ||
@@ -1242,9 +1227,8 @@ engine::perform(engine_op op, void* data, std::size_t len)
         bool const in_progress = herr == WOLFSSL_ERROR_WANT_READ ||
             herr == WOLFSSL_ERROR_WANT_WRITE;
         // A client that requires a staple needs the CAs it learned only
-        // within one step, so its context drops them after each: a server
-        // that stalls must not keep them trusted. Steps that run at the
-        // same time do share them, freshly verified.
+        // within one step. Drop them after each, so that a server that
+        // stalls cannot keep them trusted.
         if (!in_progress ||
             (op == engine_op::handshake_client &&
              native_->require_ocsp_staple_))
