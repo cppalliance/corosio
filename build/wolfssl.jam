@@ -53,7 +53,7 @@ library-id = 0 ;
 #   # Find wolfssl in the default system location
 #   using wolfssl ;
 #   # Find wolfssl in /usr/local
-#   using wolfssl : 5.6.0
+#   using wolfssl : 5.7.0
 #     : <include>/usr/local/include <search>/usr/local/lib ;
 #
 rule init (

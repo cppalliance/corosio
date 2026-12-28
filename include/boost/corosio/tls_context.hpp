@@ -1053,76 +1053,69 @@ public:
         @param require `true` to require a valid staple. The default,
             `false`, neither asks for nor checks a staple.
 
-        @note The response is checked against this context's trust
-            anchors, so set them before requiring a staple. Set
-            @ref tls_verify_mode::peer as well: the staple vouches for
-            a certificate, and only peer verification authenticates
-            the server that presents it.
+        @note Set the trust anchors of this context before you require a
+            staple, because the staple is checked against them. Set
+            @ref tls_verify_mode::peer as well. The staple vouches for a
+            certificate, and only peer verification authenticates the
+            server that presents it.
 
-        @note On OpenSSL, requiring a staple needs a build for which
-            `openssl_supports_ocsp( tls_role::client )` returns `true`,
-            as it does unless OpenSSL was built with `no-ocsp`. On
-            another build, a client handshake from such a context fails
-            with `std::errc::function_not_supported`.
+        @par OpenSSL
+        The client needs a build for which
+        `openssl_supports_ocsp( tls_role::client )` returns `true`, as it
+        does unless OpenSSL was built with `no-ocsp`. On another build,
+        the handshake fails with `std::errc::function_not_supported`.
 
-        @note On OpenSSL, the security level applies to the staple as it
-            does to certificates. It covers the response's signature, the
-            signer's key, and the certificate of a responder. OpenSSL 3
-            rejects MD5 and SHA-1 signatures at its default level. The
-            hash that identifies the certificate in the response is not a
-            signature, and may be SHA-1.
+        The security level applies to the staple as it does to
+        certificates. It covers the response's signature, the signer's
+        key, and the certificate of a responder. OpenSSL 3 rejects MD5
+        and SHA-1 signatures at its default level. The hash that
+        identifies the certificate in the response is not a signature,
+        and may be SHA-1.
 
-        @note On WolfSSL, requiring a staple needs a build for which
-            `wolfssl_supports_ocsp( tls_role::client )` returns `true`.
-            On another build, a client handshake from such a context
-            fails with `std::errc::function_not_supported`. It fails the
-            same way with a setting that would make WolfSSL lose a check:
+        @par WolfSSL
+        The handshake fails with `std::errc::function_not_supported` in
+        each of these cases. In the last three, WolfSSL would lose a
+        check.
 
-            - A maximum protocol version below TLS 1.3. The client offers
-              only TLS 1.3, so the handshake also fails with a server
-              that is limited to TLS 1.2.
-            - A revocation policy other than `disabled`. WolfSSL skips
-              the CRL check of a certificate whose status it asked to be
-              stapled.
-            - @ref set_default_verify_paths, where WolfSSL leaves the
-              system trust store to Apple's own validation, as it does on
-              iOS. WolfSSL then lacks the trust anchors to check the
-              staple against.
+        - `wolfssl_supports_ocsp( tls_role::client )` returns `false`.
+        - The maximum protocol version is below TLS 1.3. The client
+          offers only TLS 1.3, so the handshake also fails with a server
+          that is limited to TLS 1.2.
+        - The revocation policy is not `disabled`. WolfSSL skips the CRL
+          check of a certificate whose status it asked to be stapled.
+        - The context uses @ref set_default_verify_paths, and WolfSSL
+          leaves the system trust store to Apple's own validation, as it
+          does on iOS. WolfSSL then lacks the trust anchors to check the
+          staple against.
 
-        @note On WolfSSL, a verify callback of a client that requires a
-            staple can only reject certificates. If it returns `true` for
-            a certificate that failed verification, the handshake still
-            fails. WolfSSL would otherwise let a CA that only the callback
-            accepted sign the staple. On OpenSSL, the callback can accept
-            such a certificate, and the staple is still checked.
+        WolfSSL also differs from OpenSSL in these ways:
 
-        @note If a response holds several statuses for the server's
-            certificate, OpenSSL requires each to be good. WolfSSL reads
-            only the first.
-
-        @note Over TLS 1.3, a server may also staple responses for its
-            intermediate certificates. OpenSSL ignores them. WolfSSL
-            checks them too, and rejects the handshake if one is not
-            valid.
-
-        @note WolfSSL rejects a good response that identifies the
-            certificate with SHA-256 hashes. It accepts only SHA-1 ones,
-            which the `openssl ocsp` command asks for by default. A
-            WolfSSL built without SHA-1 accepts only SHA-256 ones.
-
-        @note WolfSSL accepts a response without a `nextUpdate` time.
-
-        @note WolfSSL can reject a good staple if several trust anchors
-            have the same subject name, as when a CA replaces its key. If
-            the response identifies its signer by that name, WolfSSL
-            tries only one of the anchors. To avoid this, trust only the
-            anchor in use, or have the CA identify the signer by the hash
-            of its key.
-
-        @note Under @ref tls_verify_mode::none, the default, WolfSSL
-            rejects a good staple if an intermediate CA that is not a
-            trust anchor issued the server's certificate. Set
-            @ref tls_verify_mode::peer to avoid this.
+        - A verify callback can only reject certificates. If it returns
+          `true` for a certificate that failed verification, the
+          handshake still fails. WolfSSL would otherwise let a CA that
+          only the callback accepted sign the staple. On OpenSSL, the
+          callback can accept such a certificate, and the staple is
+          still checked.
+        - Under @ref tls_verify_mode::none, the default, WolfSSL rejects a
+          good staple if an intermediate CA that is not a trust anchor
+          issued the server's certificate. Set `tls_verify_mode::peer` to
+          avoid this.
+        - Over TLS 1.3, a server may also staple responses for its
+          intermediate certificates. WolfSSL checks them too, and rejects
+          the handshake if one is not valid. OpenSSL ignores them.
+        - If a response holds several statuses for the server's
+          certificate, WolfSSL reads only the first. OpenSSL requires
+          each to be good.
+        - WolfSSL rejects a good response that identifies the certificate
+          with SHA-256 hashes. It accepts only SHA-1 ones, which the
+          `openssl ocsp` command asks for by default. A WolfSSL built
+          without SHA-1 accepts only SHA-256 ones.
+        - WolfSSL accepts a response without a `nextUpdate` time.
+        - WolfSSL can reject a good staple if several trust anchors have
+          the same subject name, as when a CA replaces its key. If the
+          response identifies its signer by that name, WolfSSL tries only
+          one of the anchors. To avoid this, trust only the anchor in
+          use, or have the CA identify the signer by the hash of its key.
 
         @par Example
         @par !example set_require_ocsp_staple

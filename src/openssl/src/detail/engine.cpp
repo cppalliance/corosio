@@ -31,6 +31,11 @@
 #include <openssl/rsa.h>
 #endif
 
+// OCSP_id_cmp takes pointers to const since 1.1.1c.
+#if OPENSSL_VERSION_NUMBER < 0x1010103fL
+#error "corosio's OpenSSL backend requires OpenSSL 1.1.1c or later"
+#endif
+
 #include <cstring>
 #include <vector>
 
@@ -486,6 +491,7 @@ static bool
 signature_is_strong(
     SSL* ssl, OCSP_BASICRESP* bs, STACK_OF(X509)* certs, X509* issuer)
 {
+    // Like OpenSSL's ssl_security(), pass no SSL_CTX for a connection's check.
     auto allowed = [ssl](int op, int bits, int nid, X509* cert) {
         return SSL_get_security_callback(ssl)(
                    ssl, nullptr, op, bits, nid, cert,
@@ -556,6 +562,7 @@ staple_is_valid(SSL* ssl)
     {
         X509* issuer          = sk_X509_value(issuers, i);
         STACK_OF(X509)* certs = sk_X509_dup(chain);
+        // sk_X509_insert returns the new number of elements, or 0 on failure.
         good = certs && sk_X509_insert(certs, issuer, 0) > 0 &&
             OCSP_basic_verify(bs, certs, store, OCSP_NOEXPLICIT) > 0 &&
             signature_is_strong(ssl, bs, certs, issuer) &&

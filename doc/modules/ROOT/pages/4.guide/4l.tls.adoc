@@ -56,10 +56,34 @@ revocation (`add_crl()` / `add_crl_file()` with
 `set_revocation_policy()`), and OCSP stapling (`set_ocsp_staple()` /
 `set_require_ocsp_staple()`).
 
+[#tls-versions]
+The OpenSSL backend requires OpenSSL 1.1.1c or later, and the WolfSSL backend
+requires WolfSSL 5.7.0 or later. Some features need a later version:
+
+[cols="2,2,3"]
+|===
+| Feature | OpenSSL | WolfSSL
+
+| CRL checking
+| 1.1.1c
+| 5.7.4
+
+| OCSP stapling, client
+| 1.1.1c
+| 5.9.4
+
+| OCSP stapling, server
+| 1.1.1c, except 3.6.0
+| 5.9.4
+
+| All others
+| 1.1.1c
+| 5.7.0
+|===
+
 [NOTE]
 ====
-The WolfSSL backend requires WolfSSL 5.7.0 or later. Some features depend on
-how the library was built:
+On WolfSSL, some features also depend on how the library was built:
 
 * `set_default_verify_paths()` needs `WOLFSSL_SYS_CA_CERTS`
   (`--enable-sys-ca-certs`, on by default) to load the system store;
