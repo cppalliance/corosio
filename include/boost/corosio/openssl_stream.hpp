@@ -257,6 +257,30 @@ private:
 */
 BOOST_COROSIO_DECL std::error_category const& openssl_category() noexcept;
 
+/** Report whether OpenSSL supports OCSP stapling in a role.
+
+    Both roles need an OpenSSL built without the `no-ocsp` option. A
+    server also needs a version other than 3.6.0. Over TLS 1.3 that
+    version adds an empty response to each intermediate certificate it
+    sends, which clients such as GnuTLS and BoringSSL reject.
+
+    Where a role is not supported, a client that requires a staple, or a
+    server that has one to staple, fails the handshake with
+    `std::errc::function_not_supported`. The handshake never proceeds
+    without the staple or the check that was configured.
+
+    The build option is that of the OpenSSL that Corosio was compiled
+    against. The version is that of the OpenSSL loaded at run time.
+
+    @param role The handshake role to query.
+
+    @return `true` if OCSP stapling is supported in @p role.
+
+    @see @ref tls_context::set_ocsp_staple,
+        @ref tls_context::set_require_ocsp_staple
+*/
+BOOST_COROSIO_DECL bool openssl_supports_ocsp(tls_role role) noexcept;
+
 } // namespace boost::corosio
 
 #endif

@@ -59,6 +59,8 @@ struct tls_context_test
         BOOST_TEST_EQ(data.verify_depth, 100);
         BOOST_TEST(!data.use_default_verify_paths);
         BOOST_TEST(data.revocation == tls_revocation_policy::disabled);
+        BOOST_TEST(data.ocsp_staple.empty());
+        BOOST_TEST(!data.require_ocsp_staple);
     }
 
     // A moved-from context is empty; configuring it starts over from
@@ -512,11 +514,13 @@ struct tls_context_test
         BOOST_TEST(ctx.use_pkcs12(big, "") == too_large);
         BOOST_TEST(ctx.add_certificate_authority(big) == too_large);
         BOOST_TEST(ctx.add_crl(big) == too_large);
+        BOOST_TEST(ctx.set_ocsp_staple(big) == too_large);
 
         auto const& data = detail::get_tls_context_data(ctx);
         BOOST_TEST(data.entity_certificate.empty());
         BOOST_TEST(data.ca_certificates.empty());
         BOOST_TEST(data.crls.empty());
+        BOOST_TEST(data.ocsp_staple.empty());
 
 #ifdef _WIN32
         ::VirtualFree(p, 0, MEM_RELEASE);
@@ -566,6 +570,39 @@ struct tls_context_test
             tls_revocation_policy::disabled);
     }
 
+    void testOcspStaple()
+    {
+        tls_context ctx;
+        auto const& data = detail::get_tls_context_data(ctx);
+
+        // Binary DER: embedded NULs survive.
+        std::string_view const der("\x30\x03\x0a\x01\x00", 5);
+        BOOST_TEST(!ctx.set_ocsp_staple(der));
+        BOOST_TEST_EQ(data.ocsp_staple, std::string(der));
+
+        // A rejected response changes nothing.
+        BOOST_TEST(
+            ctx.set_ocsp_staple(std::string(16381, 'x')) ==
+            std::errc::value_too_large);
+        BOOST_TEST_EQ(data.ocsp_staple, std::string(der));
+        BOOST_TEST(!ctx.set_ocsp_staple(std::string(16380, 'x')));
+        BOOST_TEST_EQ(data.ocsp_staple.size(), std::size_t{16380});
+
+        // Empty turns stapling off.
+        BOOST_TEST(!ctx.set_ocsp_staple({}));
+        BOOST_TEST(data.ocsp_staple.empty());
+    }
+
+    void testRequireOcspStaple()
+    {
+        tls_context ctx;
+        ctx.set_require_ocsp_staple(true);
+        BOOST_TEST(detail::get_tls_context_data(ctx).require_ocsp_staple);
+
+        ctx.set_require_ocsp_staple(false);
+        BOOST_TEST(!detail::get_tls_context_data(ctx).require_ocsp_staple);
+    }
+
     void run()
     {
         testDefaultConstruction();
@@ -596,6 +633,8 @@ struct tls_context_test
         testAddCrl();
         testAddCrlFile();
         testRevocationPolicy();
+        testOcspStaple();
+        testRequireOcspStaple();
         testOversizeInputRejected();
     }
 };

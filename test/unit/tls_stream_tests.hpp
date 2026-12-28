@@ -1273,11 +1273,11 @@ testMovedFromContextFailsHandshake(StreamFactory make_stream)
 
     The server presents a leaf that a CRL revokes.
 
-    When @p crl_supported (OpenSSL, or WolfSSL built with HAVE_CRL):
+    When @p crl_supported (OpenSSL, or WolfSSL 5.7.4 with HAVE_CRL):
       1. hard_fail with the CRL loaded rejects the revoked leaf.
       2. soft_fail with no CRL loaded accepts (status unknown is allowed).
       3. Every CRL of a PEM bundle is loaded, not just the first.
-    Otherwise (WolfSSL without HAVE_CRL): any revocation request fails the
+    Otherwise (any other WolfSSL): any revocation request fails the
     handshake with function_not_supported rather than skip the check.
 
     When @p intermediate_crls also holds (OpenSSL), revocation covers the
@@ -1496,6 +1496,281 @@ testCrlRevocation(
             client_ctx.add_crl(revoked_crl_pem); // policy left disabled
         auto server_ctx = make_server_context();
         run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
+    }
+}
+
+/** Test OCSP stapling.
+
+    The server presents ocsp_leaf_cert_pem, which the root CA issued, and
+    staples a response. The client trusts the root CA.
+
+    When both roles are supported, for TLS 1.3, and for TLS 1.2 where
+    tls12_staple holds:
+      1. A client that requires a staple accepts a good response signed
+         by the root CA or by its delegated responder, one of nearly the
+         largest size a context takes included.
+      2. It rejects every staple in run_bad_staple_tests.
+      3. It checks the staple under tls_verify_mode::none as well.
+      4. A good staple seen once does not excuse a later server that
+         sends none.
+      5. A client that does not require a staple ignores one.
+      6. A leaf issued by an intermediate CA is checked the same way.
+         Under tls_verify_mode::none, a good staple for it is accepted
+         where unverified_chain holds and rejected elsewhere.
+    A client with no trust anchors rejects even a good staple.
+
+    Where crl_with_staple holds, a revocation policy covers the
+    certificates but not the staple's signer, and a good staple does not
+    excuse a leaf a CRL revokes. Elsewhere a client that combines the two
+    fails closed with function_not_supported.
+
+    Where sha256_certid holds, a good response may identify the leaf with
+    SHA-256 hashes. Elsewhere the client rejects it.
+
+    Where tls12_staple does not hold, a client that requires a staple but
+    allows no more than TLS 1.2 fails closed with function_not_supported.
+
+    A client-only build still rejects a server that never answers the
+    request. A role the build cannot support fails closed with
+    function_not_supported, and a context's OCSP settings for one role
+    do not affect a handshake in the other.
+*/
+template<typename StreamFactory>
+void
+testOcspStapling(
+    StreamFactory make_stream,
+    bool client_supported,
+    bool server_supported,
+    bool crl_with_staple,
+    bool unverified_chain,
+    bool sha256_certid,
+    bool tls12_staple)
+{
+    std::string_view const good = as_bytes(ocsp_good_response);
+    auto const v12      = tls_version::tls_1_2;
+    auto const v13      = tls_version::tls_1_3;
+    auto const versions = tls12_staple ? std::vector{v12, v13}
+                                       : std::vector{v13};
+
+    // Expect the handshake to succeed exactly when `ok` holds.
+    auto expect = [&](bool ok, tls_context client_ctx, tls_context server_ctx) {
+        io_context ioc;
+        if (ok)
+            run_tls_test(ioc, client_ctx, server_ctx, make_stream, make_stream);
+        else
+            run_tls_test_fail(
+                ioc, client_ctx, server_ctx, make_stream, make_stream);
+    };
+
+    if (client_supported && server_supported)
+    {
+        for (auto v : versions)
+        {
+            auto const client_ctx = make_stapling_client_context(v);
+            std::string const large = make_large_ocsp_response();
+            BOOST_TEST(large.size() > 15000);
+            for (std::string_view staple :
+                 {good, as_bytes(ocsp_delegated_response),
+                  std::string_view(large)})
+                expect(true, client_ctx, make_stapling_server_context(staple));
+            // A good staple does not excuse a later server without one.
+            expect(false, client_ctx, make_stapling_server_context({}));
+            expect(
+                sha256_certid, client_ctx,
+                make_stapling_server_context(
+                    as_bytes(ocsp_sha256_certid_response)));
+
+            run_bad_staple_tests(v, make_stream, make_stream);
+            // The largest response a context takes.
+            expect(
+                false, client_ctx,
+                make_stapling_server_context(std::string(16380, 'x')));
+
+            auto unverified_ctx = make_stapling_client_context(v);
+            require_ok(unverified_ctx.set_verify_mode(tls_verify_mode::none));
+            expect(true, unverified_ctx, make_stapling_server_context(good));
+            for (std::string_view staple :
+                 {std::string_view(), as_bytes(ocsp_revoked_response)})
+                expect(
+                    false, unverified_ctx,
+                    make_stapling_server_context(staple));
+
+            expect(
+                true, make_stapling_client_context(v, false),
+                make_stapling_server_context(good));
+
+            // Through an intermediate CA: only the leaf's status is
+            // stapled, and its issuer signs it.
+            auto const chain_ctx = make_chain_stapling_server_context(
+                as_bytes(ocsp_chain_good_response));
+            expect(true, client_ctx, chain_ctx);
+            expect(
+                false, client_ctx,
+                make_chain_stapling_server_context(
+                    as_bytes(ocsp_chain_revoked_response)));
+            expect(unverified_chain, unverified_ctx, chain_ctx);
+
+            if (crl_with_staple)
+            {
+                // The policy covers the certificates, not the staple's
+                // signer: a good staple passes without any CRL...
+                auto crl_ctx = make_stapling_client_context(v);
+                crl_ctx.set_revocation_policy(tls_revocation_policy::soft_fail);
+                expect(true, crl_ctx, make_stapling_server_context(good));
+                // ...and with the root's CRL under hard_fail...
+                crl_ctx = make_stapling_client_context(v);
+                require_ok(crl_ctx.add_crl(revoked_crl_pem));
+                crl_ctx.set_revocation_policy(tls_revocation_policy::hard_fail);
+                expect(true, crl_ctx, make_stapling_server_context(good));
+                // ...but does not excuse a leaf the CRL revokes.
+                crl_ctx = make_stapling_client_context(v);
+                require_ok(crl_ctx.add_crl(ocsp_leaf_revoked_crl_pem));
+                crl_ctx.set_revocation_policy(tls_revocation_policy::hard_fail);
+                expect(false, crl_ctx, make_stapling_server_context(good));
+            }
+        }
+
+        tls_context no_anchors;
+        no_anchors.set_require_ocsp_staple(true);
+        expect(false, no_anchors, make_stapling_server_context(good));
+    }
+
+    if (client_supported && !server_supported)
+        for (auto v : versions)
+            expect(
+                false, make_stapling_client_context(v),
+                make_stapling_server_context({}));
+
+    if (!tls12_staple)
+    {
+        io_context ioc;
+        std::error_code client_ec;
+        run_tls_test_fail(
+            ioc, make_stapling_client_context(v12),
+            make_stapling_server_context({}), make_stream, make_stream,
+            &client_ec);
+        BOOST_TEST(client_ec == std::errc::function_not_supported);
+        // One that does not require a staple still uses TLS 1.2.
+        if (server_supported)
+            expect(
+                true, make_stapling_client_context(v12, false),
+                make_stapling_server_context(good));
+    }
+
+    if (!client_supported || !crl_with_staple)
+    {
+        io_context ioc;
+        std::error_code client_ec;
+        auto client_ctx = make_stapling_client_context(v13);
+        if (client_supported)
+            client_ctx.set_revocation_policy(tls_revocation_policy::soft_fail);
+        run_tls_test_fail(
+            ioc, client_ctx, make_stapling_server_context({}), make_stream,
+            make_stream, &client_ec);
+        BOOST_TEST(client_ec == std::errc::function_not_supported);
+    }
+
+    if (!server_supported)
+    {
+        io_context ioc;
+        std::error_code server_ec;
+        run_tls_test_fail(
+            ioc, make_stapling_client_context(v13, false),
+            make_stapling_server_context(good), make_stream, make_stream,
+            nullptr, &server_ec);
+        BOOST_TEST(server_ec == std::errc::function_not_supported);
+    }
+
+    auto client_ctx = make_stapling_client_context(v13, false);
+    require_ok(client_ctx.set_ocsp_staple(good));
+    auto server_ctx = make_stapling_server_context({});
+    server_ctx.set_require_ocsp_staple(true);
+    expect(true, client_ctx, server_ctx);
+}
+
+/** A verify callback cannot accept a staple the client rejects.
+
+    The callback here accepts every certificate, yet a revoked staple or
+    a missing one still fails the handshake.
+*/
+template<typename ClientStreamFactory, typename ServerStreamFactory>
+void
+testOcspStapleWithVerifyCallback(
+    ClientStreamFactory make_client_stream,
+    ServerStreamFactory make_server_stream,
+    bool tls12_staple)
+{
+    for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+    {
+        if (v == tls_version::tls_1_2 && !tls12_staple)
+            continue;
+        auto make_client = [v] {
+            auto ctx = make_stapling_client_context(v);
+            ctx.set_verify_callback(
+                [](bool, verify_context&) -> bool { return true; });
+            return ctx;
+        };
+        {
+            io_context ioc;
+            run_tls_test_no_shutdown(
+                ioc, make_client(),
+                make_stapling_server_context(as_bytes(ocsp_good_response)),
+                make_client_stream, make_server_stream);
+        }
+        for (std::string_view staple :
+             {std::string_view(), as_bytes(ocsp_revoked_response)})
+        {
+            io_context ioc;
+            run_tls_test_fail(
+                ioc, make_client(), make_stapling_server_context(staple),
+                make_client_stream, make_server_stream);
+        }
+
+        // The callback accepts a chain from a CA that the client does not
+        // trust, but that CA cannot vouch for its own certificate.
+        auto make_untrusting_client = [v](bool require) {
+            tls_context ctx;
+            require_ok(ctx.add_certificate_authority(ca_cert_pem));
+            require_ok(ctx.set_verify_mode(tls_verify_mode::peer));
+            require_ok(ctx.set_min_protocol_version(v));
+            require_ok(ctx.set_max_protocol_version(v));
+            ctx.set_require_ocsp_staple(require);
+            ctx.set_verify_callback(
+                [](bool, verify_context&) -> bool { return true; });
+            return ctx;
+        };
+        auto const untrusted_chain = make_chain_stapling_server_context(
+            as_bytes(ocsp_chain_good_response));
+        {
+            io_context ioc;
+            run_tls_test_no_shutdown(
+                ioc, make_untrusting_client(false), untrusted_chain,
+                make_client_stream, make_server_stream);
+        }
+        {
+            io_context ioc;
+            run_tls_test_fail(
+                ioc, make_untrusting_client(true), untrusted_chain,
+                make_client_stream, make_server_stream);
+        }
+
+        // Nor can a CA that names a trusted issuer in a forged signature.
+        std::string forged_ca = intermediate_cert_pem;
+        auto const last_line  = forged_ca.find("\n-----END") - 10;
+        forged_ca[last_line]  = forged_ca[last_line] == 'A' ? 'B' : 'A';
+        tls_context forged_chain;
+        require_ok(forged_chain.use_certificate_chain(
+            std::string(ocsp_chain_leaf_cert_pem) + forged_ca));
+        require_ok(forged_chain.use_private_key(
+            ocsp_chain_leaf_key_pem, tls_file_format::pem));
+        require_ok(forged_chain.set_ocsp_staple(
+            as_bytes(ocsp_chain_good_response)));
+        {
+            io_context ioc;
+            run_tls_test_fail(
+                ioc, make_client(), forged_chain, make_client_stream,
+                make_server_stream);
+        }
     }
 }
 

@@ -21,12 +21,23 @@
 
 #include "src/openssl/src/detail/engine.hpp"
 
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+// Vendor-free, so they can join the real OpenSSL headers here.
+#include <boost/corosio/wolfssl_stream.hpp>
+#include "src/wolfssl/src/detail/engine.hpp"
+#endif
+
 // The engine header is vendor-free; this single-vendor TU pulls in
 // the real headers itself for the native-handle tests (key update,
 // renegotiation).
 #include <openssl/err.h>
+#ifndef OPENSSL_NO_OCSP
+#include <openssl/ocsp.h>
+#endif
 #include <openssl/pem.h>
+#include <openssl/rsa.h>
 #include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
 #include "engine_shuttle.hpp"
 #include "test_utils.hpp"
@@ -35,6 +46,7 @@
 #include <boost/capy/error.hpp>
 
 #include <atomic>
+#include <ctime>
 #include <string>
 #include <thread>
 #include <vector>
@@ -572,6 +584,502 @@ struct openssl_engine_test
         BOOST_TEST(test::run_engine_handshake(client, server));
     }
 
+    /** A malformed staple does not fail a client that ignores staples.
+
+        The client here asks for a staple but checks none. OpenSSL 3.6
+        parses the response as the server staples it.
+    */
+    void testGarbageStapleFailsNoHandshakeByItself()
+    {
+        if (!openssl_supports_ocsp(tls_role::server))
+            return;
+        for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+        {
+            auto client_ctx = test::make_stapling_client_context(v, false);
+            auto server_ctx =
+                test::make_stapling_server_context("not an OCSP response");
+            ossl_engine client;
+            ossl_engine server;
+            BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+            SSL* ssl = client.native_handle();
+            SSL_CTX_set_tlsext_status_cb(SSL_get_SSL_CTX(ssl), nullptr);
+            BOOST_TEST_EQ(
+                SSL_set_tlsext_status_type(ssl, TLSEXT_STATUSTYPE_ocsp), 1);
+            BOOST_TEST(test::run_engine_handshake(client, server));
+        }
+    }
+
+#ifndef OPENSSL_NO_OCSP
+    /** A stream reused as a client does not pass on a peer's request.
+
+        The engine is first a server for a client whose staple request
+        names a responder and carries an extension.
+    */
+    void testStatusRequestNotCarriedIntoClientRole()
+    {
+        auto peer_ctx =
+            test::make_stapling_client_context(tls_version::tls_1_3);
+        auto ctx = test::make_stapling_server_context(
+            test::as_bytes(test::ocsp_good_response));
+        ctx.set_require_ocsp_staple(true);
+        ossl_engine peer;
+        ossl_engine engine;
+        BOOST_TEST(init_pair(peer, engine, peer_ctx, ctx));
+
+        SSL* ssl        = peer.native_handle();
+        OCSP_RESPID* id = OCSP_RESPID_new();
+        BOOST_TEST_EQ(
+            OCSP_RESPID_set_by_name(
+                id, SSL_get_certificate(engine.native_handle())),
+            1);
+        STACK_OF(OCSP_RESPID)* ids = sk_OCSP_RESPID_new_null();
+        sk_OCSP_RESPID_push(ids, id);
+        STACK_OF(X509_EXTENSION)* exts = sk_X509_EXTENSION_new_null();
+        sk_X509_EXTENSION_push(
+            exts,
+            X509V3_EXT_conf_nid(
+                nullptr, nullptr, NID_basic_constraints, "CA:FALSE"));
+        SSL_set_tlsext_status_type(ssl, TLSEXT_STATUSTYPE_ocsp);
+        SSL_set_tlsext_status_ids(ssl, ids);
+        SSL_set_tlsext_status_exts(ssl, exts);
+        BOOST_TEST(test::run_engine_handshake(peer, engine));
+
+        // The server role keeps what it parsed, past a reset.
+        engine.reset();
+        ids  = nullptr;
+        exts = nullptr;
+        SSL_get_tlsext_status_ids(engine.native_handle(), &ids);
+        SSL_get_tlsext_status_exts(engine.native_handle(), &exts);
+        BOOST_TEST(ids != nullptr);
+        BOOST_TEST(exts != nullptr);
+
+        BOOST_TEST(!engine.prepare(ctx, tls_role::client, ""));
+        SSL_get_tlsext_status_ids(engine.native_handle(), &ids);
+        SSL_get_tlsext_status_exts(engine.native_handle(), &exts);
+        BOOST_TEST(ids == nullptr);
+        BOOST_TEST(exts == nullptr);
+    }
+
+    // A P-256 key, owned by the caller.
+    static EVP_PKEY* make_key()
+    {
+        EVP_PKEY* key     = nullptr;
+        EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+        BOOST_TEST(
+            ctx && EVP_PKEY_keygen_init(ctx) == 1 &&
+            EVP_PKEY_CTX_set_ec_paramgen_curve_nid(
+                ctx, NID_X9_62_prime256v1) == 1 &&
+            EVP_PKEY_keygen(ctx, &key) == 1);
+        EVP_PKEY_CTX_free(ctx);
+        return key;
+    }
+
+    // An RSA key, owned by the caller.
+    static EVP_PKEY* make_rsa_key(int bits)
+    {
+        EVP_PKEY* key     = nullptr;
+        EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
+        BOOST_TEST(
+            ctx && EVP_PKEY_keygen_init(ctx) == 1 &&
+            EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits) == 1 &&
+            EVP_PKEY_keygen(ctx, &key) == 1);
+        EVP_PKEY_CTX_free(ctx);
+        return key;
+    }
+
+    // An Ed25519 key, owned by the caller.
+    static EVP_PKEY* make_ed25519_key()
+    {
+        EVP_PKEY* key     = nullptr;
+        EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr);
+        BOOST_TEST(
+            ctx && EVP_PKEY_keygen_init(ctx) == 1 &&
+            EVP_PKEY_keygen(ctx, &key) == 1);
+        EVP_PKEY_CTX_free(ctx);
+        return key;
+    }
+
+    // A certificate, valid for the hour around now, owned by the caller.
+    // A `responder` may sign OCSP responses for its issuer.
+    static X509* make_cert(
+        char const* subject,
+        EVP_PKEY* key,
+        char const* issuer,
+        EVP_PKEY* issuer_key,
+        long serial,
+        bool ca,
+        EVP_MD const* md = EVP_sha256(),
+        bool responder   = false)
+    {
+        X509* cert = X509_new();
+        X509_set_version(cert, 2);
+        ASN1_INTEGER_set(X509_get_serialNumber(cert), serial);
+        X509_gmtime_adj(X509_getm_notBefore(cert), -3600);
+        X509_gmtime_adj(X509_getm_notAfter(cert), 3600);
+        auto set_name = [cert](auto set, char const* cn) {
+            X509_NAME* name = X509_NAME_new();
+            X509_NAME_add_entry_by_txt(
+                name, "CN", MBSTRING_ASC,
+                reinterpret_cast<unsigned char const*>(cn), -1, -1, 0);
+            set(cert, name);
+            X509_NAME_free(name);
+        };
+        set_name(X509_set_subject_name, subject);
+        set_name(X509_set_issuer_name, issuer);
+        X509_set_pubkey(cert, key);
+        X509_EXTENSION* ext = X509V3_EXT_conf_nid(
+            nullptr, nullptr, NID_basic_constraints,
+            ca ? "critical,CA:TRUE" : "critical,CA:FALSE");
+        X509_add_ext(cert, ext, -1);
+        X509_EXTENSION_free(ext);
+        if (responder)
+        {
+            ext = X509V3_EXT_conf_nid(
+                nullptr, nullptr, NID_ext_key_usage, "OCSPSigning");
+            X509_add_ext(cert, ext, -1);
+            X509_EXTENSION_free(ext);
+        }
+        BOOST_TEST(X509_sign(cert, issuer_key, md) > 0);
+        return cert;
+    }
+
+    // What `write` writes to a BIO.
+    template<class Write>
+    static std::string to_pem(Write write)
+    {
+        BIO* bio = BIO_new(BIO_s_mem());
+        write(bio);
+        char* p      = nullptr;
+        long const n = BIO_get_mem_data(bio, &p);
+        std::string out(p, static_cast<std::size_t>(n));
+        BIO_free(bio);
+        return out;
+    }
+
+    static std::string to_pem(X509* cert)
+    {
+        return to_pem([cert](BIO* bio) { PEM_write_bio_X509(bio, cert); });
+    }
+
+    static std::string to_pem(EVP_PKEY* key)
+    {
+        return to_pem([key](BIO* bio) {
+            PEM_write_bio_PrivateKey(
+                bio, key, nullptr, nullptr, 0, nullptr, nullptr);
+        });
+    }
+
+    // A response, signed by `ca`, that reports `leaf` as `status`.
+    static std::string
+    make_staple(X509* leaf, X509* ca, EVP_PKEY* ca_key, int status)
+    {
+        return make_staple(leaf, ca, status, ca, ca_key, EVP_sha256());
+    }
+
+    // A response, signed by `signer`, that reports `leaf`, which `ca`
+    // issued, as `status`. It holds the signer's certificate unless that
+    // is `ca`. `pss` signs with RSA-PSS.
+    static std::string make_staple(
+        X509* leaf,
+        X509* ca,
+        int status,
+        X509* signer,
+        EVP_PKEY* signer_key,
+        EVP_MD const* md,
+        bool pss = false)
+    {
+        OCSP_BASICRESP* bs         = OCSP_BASICRESP_new();
+        OCSP_CERTID* id            = OCSP_cert_to_id(nullptr, leaf, ca);
+        ASN1_GENERALIZEDTIME* from = ASN1_GENERALIZEDTIME_adj(
+            nullptr, std::time(nullptr), 0, -60);
+        ASN1_GENERALIZEDTIME* to = ASN1_GENERALIZEDTIME_adj(
+            nullptr, std::time(nullptr), 0, 3600);
+        OCSP_basic_add1_status(bs, id, status, 0, from, from, to);
+        EVP_MD_CTX* md_ctx    = EVP_MD_CTX_new();
+        EVP_PKEY_CTX* key_ctx = nullptr;
+        BOOST_TEST_EQ(
+            EVP_DigestSignInit(md_ctx, &key_ctx, md, nullptr, signer_key), 1);
+        if (pss)
+            BOOST_TEST(
+                EVP_PKEY_CTX_set_rsa_padding(
+                    key_ctx, RSA_PKCS1_PSS_PADDING) > 0);
+        BOOST_TEST_EQ(
+            OCSP_basic_sign_ctx(
+                bs, signer, md_ctx, nullptr,
+                signer == ca ? OCSP_NOCERTS : 0),
+            1);
+        EVP_MD_CTX_free(md_ctx);
+        OCSP_RESPONSE* resp =
+            OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, bs);
+        unsigned char* der = nullptr;
+        int const n        = i2d_OCSP_RESPONSE(resp, &der);
+        std::string out(
+            reinterpret_cast<char*>(der), static_cast<std::size_t>(n));
+        OPENSSL_free(der);
+        OCSP_RESPONSE_free(resp);
+        OCSP_BASICRESP_free(bs);
+        OCSP_CERTID_free(id);
+        ASN1_GENERALIZEDTIME_free(from);
+        ASN1_GENERALIZEDTIME_free(to);
+        return out;
+    }
+
+    /** A server may send another copy of the CA that issued its leaf.
+
+        Here an old CA the client does not trust cross-signed the CA.
+        The leaf chains to the trusted copy, and so must the signer of
+        a good staple; one that is not good is still rejected.
+    */
+    void testStapleWithCrossSignedIssuer()
+    {
+        if (!openssl_supports_ocsp(tls_role::server))
+            return;
+        EVP_PKEY* ca_key   = make_key();
+        EVP_PKEY* old_key  = make_key();
+        EVP_PKEY* leaf_key = make_key();
+        X509* ca    = make_cert("New CA", ca_key, "New CA", ca_key, 1, true);
+        X509* cross = make_cert("New CA", ca_key, "Old CA", old_key, 2, true);
+        X509* leaf  = make_cert("leaf", leaf_key, "New CA", ca_key, 3, false);
+
+        for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+            for (int status :
+                 {V_OCSP_CERTSTATUS_GOOD, V_OCSP_CERTSTATUS_UNKNOWN})
+            {
+                auto client_ctx = test::make_stapling_client_context(v);
+                test::require_ok(
+                    client_ctx.add_certificate_authority(to_pem(ca)));
+
+                tls_context server_ctx;
+                test::require_ok(server_ctx.use_certificate_chain(
+                    to_pem(leaf) + to_pem(cross)));
+                test::require_ok(server_ctx.use_private_key(
+                    to_pem(leaf_key), tls_file_format::pem));
+                test::require_ok(server_ctx.set_ocsp_staple(
+                    make_staple(leaf, ca, ca_key, status)));
+
+                ossl_engine client;
+                ossl_engine server;
+                BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+                BOOST_TEST(
+                    !client.prepare(client_ctx, tls_role::client, ""));
+                BOOST_TEST(
+                    !server.prepare(server_ctx, tls_role::server, ""));
+                BOOST_TEST_EQ(
+                    test::run_engine_handshake(client, server),
+                    status == V_OCSP_CERTSTATUS_GOOD);
+            }
+
+        X509_free(leaf);
+        X509_free(cross);
+        X509_free(ca);
+        EVP_PKEY_free(leaf_key);
+        EVP_PKEY_free(old_key);
+        EVP_PKEY_free(ca_key);
+    }
+
+    /** A certificate that is not a CA cannot vouch for one it signed.
+
+        The issuer here chains to a trusted CA, but may not issue
+        certificates. The client accepts the chain, through a verify
+        callback or because it verifies none, but not the staple.
+    */
+    void testStapleFromNonCaIssuer()
+    {
+        if (!openssl_supports_ocsp(tls_role::server))
+            return;
+        EVP_PKEY* ca_key   = make_key();
+        EVP_PKEY* mid_key  = make_key();
+        EVP_PKEY* leaf_key = make_key();
+        X509* ca   = make_cert("CA", ca_key, "CA", ca_key, 1, true);
+        X509* leaf = make_cert("leaf", leaf_key, "mid", mid_key, 3, false);
+
+        for (bool mid_is_ca : {true, false})
+        {
+            X509* mid = make_cert("mid", mid_key, "CA", ca_key, 2, mid_is_ca);
+            for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+                for (auto mode : {tls_verify_mode::none, tls_verify_mode::peer})
+                    for (bool require : {false, true})
+                    {
+                        auto client_ctx =
+                            test::make_stapling_client_context(v, require);
+                        test::require_ok(
+                            client_ctx.add_certificate_authority(to_pem(ca)));
+                        test::require_ok(client_ctx.set_verify_mode(mode));
+                        client_ctx.set_verify_callback(
+                            [](bool, verify_context&) { return true; });
+
+                        tls_context server_ctx;
+                        test::require_ok(server_ctx.use_certificate_chain(
+                            to_pem(leaf) + to_pem(mid)));
+                        test::require_ok(server_ctx.use_private_key(
+                            to_pem(leaf_key), tls_file_format::pem));
+                        test::require_ok(server_ctx.set_ocsp_staple(make_staple(
+                            leaf, mid, mid_key, V_OCSP_CERTSTATUS_GOOD)));
+
+                        ossl_engine client;
+                        ossl_engine server;
+                        BOOST_TEST(
+                            init_pair(client, server, client_ctx, server_ctx));
+                        BOOST_TEST(
+                            !client.prepare(client_ctx, tls_role::client, ""));
+                        BOOST_TEST(
+                            !server.prepare(server_ctx, tls_role::server, ""));
+                        BOOST_TEST_EQ(
+                            test::run_engine_handshake(client, server),
+                            mid_is_ca || !require);
+                    }
+            X509_free(mid);
+        }
+
+        X509_free(leaf);
+        X509_free(ca);
+        EVP_PKEY_free(leaf_key);
+        EVP_PKEY_free(mid_key);
+        EVP_PKEY_free(ca_key);
+    }
+
+    /** A staple must be as strong as the security level asks.
+
+        The level applies to the response's signature, to the key that
+        made it and to the certificate of a responder. At level 0, the
+        client accepts the same staples, so only the level rejects them.
+    */
+    void testStapleSecurityLevel()
+    {
+        if (!openssl_supports_ocsp(tls_role::server))
+            return;
+        EVP_PKEY* ca_key   = make_rsa_key(2048);
+        EVP_PKEY* ed_key   = make_ed25519_key();
+        EVP_PKEY* leaf_key = make_key();
+        EVP_PKEY* resp_key = make_key();
+        EVP_PKEY* weak_key = make_rsa_key(1024);
+        X509* ca   = make_cert("CA", ca_key, "CA", ca_key, 1, true);
+        X509* leaf = make_cert("leaf", leaf_key, "CA", ca_key, 2, false);
+        X509* ed_ca =
+            make_cert("Ed CA", ed_key, "Ed CA", ed_key, 3, true, nullptr);
+        X509* ed_leaf = make_cert(
+            "leaf", leaf_key, "Ed CA", ed_key, 4, false, nullptr);
+        X509* responder = make_cert(
+            "responder", resp_key, "CA", ca_key, 5, false, EVP_sha256(), true);
+        X509* sha1_responder = make_cert(
+            "responder", resp_key, "CA", ca_key, 6, false, EVP_sha1(), true);
+        X509* weak_responder = make_cert(
+            "responder", weak_key, "CA", ca_key, 7, false, EVP_sha256(), true);
+
+        auto expect = [&](bool strong, X509* issuer, X509* cert,
+                          std::string const& staple) {
+            for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+                for (int level : {0, 2})
+                {
+                    auto client_ctx = test::make_stapling_client_context(v);
+                    test::require_ok(
+                        client_ctx.add_certificate_authority(to_pem(issuer)));
+                    test::require_ok(client_ctx.set_ciphersuites(
+                        "DEFAULT:@SECLEVEL=" + std::to_string(level)));
+
+                    tls_context server_ctx;
+                    test::require_ok(
+                        server_ctx.use_certificate_chain(to_pem(cert)));
+                    test::require_ok(server_ctx.use_private_key(
+                        to_pem(leaf_key), tls_file_format::pem));
+                    test::require_ok(server_ctx.set_ocsp_staple(staple));
+
+                    ossl_engine client;
+                    ossl_engine server;
+                    BOOST_TEST(
+                        init_pair(client, server, client_ctx, server_ctx));
+                    BOOST_TEST(
+                        !client.prepare(client_ctx, tls_role::client, ""));
+                    BOOST_TEST(
+                        !server.prepare(server_ctx, tls_role::server, ""));
+                    BOOST_TEST_EQ(
+                        test::run_engine_handshake(client, server),
+                        strong || level == 0);
+                }
+        };
+        auto staple = [&](X509* signer, EVP_PKEY* key, EVP_MD const* md,
+                          bool pss = false) {
+            return make_staple(
+                leaf, ca, V_OCSP_CERTSTATUS_GOOD, signer, key, md, pss);
+        };
+
+        expect(true, ca, leaf, staple(ca, ca_key, EVP_sha256()));
+        expect(false, ca, leaf, staple(ca, ca_key, EVP_sha1()));
+        expect(false, ca, leaf, staple(ca, ca_key, EVP_md5()));
+        expect(true, ca, leaf, staple(ca, ca_key, EVP_sha256(), true));
+        expect(false, ca, leaf, staple(ca, ca_key, EVP_sha1(), true));
+
+        expect(true, ca, leaf, staple(responder, resp_key, EVP_sha256()));
+        expect(false, ca, leaf, staple(responder, resp_key, EVP_sha1()));
+        expect(false, ca, leaf, staple(sha1_responder, resp_key, EVP_sha256()));
+        expect(false, ca, leaf, staple(weak_responder, weak_key, EVP_sha256()));
+
+        // Ed25519 has no separate digest.
+        expect(
+            true, ed_ca, ed_leaf,
+            make_staple(
+                ed_leaf, ed_ca, V_OCSP_CERTSTATUS_GOOD, ed_ca, ed_key,
+                nullptr));
+
+        for (X509* x : {ca, leaf, ed_ca, ed_leaf, responder, sha1_responder,
+                        weak_responder})
+            X509_free(x);
+        for (EVP_PKEY* k : {ca_key, ed_key, leaf_key, resp_key, weak_key})
+            EVP_PKEY_free(k);
+    }
+#endif
+
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+    /** A WolfSSL server staples over TLS 1.2.
+
+        A WolfSSL client requires a staple only over TLS 1.3, so the client
+        here is OpenSSL. It refuses a TLS 1.2 server that sends no
+        renegotiation_info, as CMake builds of WolfSSL 5.9 do not, unless
+        told otherwise through its session. So this test is here and not
+        in the cross-backend suites, which cannot use the OpenSSL headers.
+    */
+    void testWolfsslServerStaplesOverTls12()
+    {
+        if (!openssl_supports_ocsp(tls_role::client) ||
+            !wolfssl_supports_ocsp(tls_role::server))
+            return;
+        auto expect = [](bool ok, tls_context const& server_ctx) {
+            auto client_ctx =
+                test::make_stapling_client_context(tls_version::tls_1_2);
+            ossl_engine client;
+            detail::wolfssl::engine server;
+            BOOST_TEST(!client.init(client_ctx));
+            BOOST_TEST(!client.prepare(client_ctx, tls_role::client, ""));
+            SSL_set_options(
+                client.native_handle(), SSL_OP_LEGACY_SERVER_CONNECT);
+            BOOST_TEST(
+                !server.init(server_ctx, tls_role::server, std::string()));
+            BOOST_TEST_EQ(test::run_engine_handshake(client, server), ok);
+            if (ok)
+                BOOST_TEST_EQ(
+                    SSL_version(client.native_handle()), TLS1_2_VERSION);
+        };
+
+        expect(
+            true,
+            test::make_stapling_server_context(
+                test::as_bytes(test::ocsp_good_response)));
+        expect(
+            true,
+            test::make_stapling_server_context(
+                test::make_large_ocsp_response()));
+        expect(
+            true,
+            test::make_chain_stapling_server_context(
+                test::as_bytes(test::ocsp_chain_good_response)));
+        expect(false, test::make_stapling_server_context({}));
+        expect(
+            false,
+            test::make_stapling_server_context(
+                test::as_bytes(test::ocsp_revoked_response)));
+    }
+#endif
+
     void run()
     {
         testConcurrentContextInit();
@@ -605,6 +1113,16 @@ struct openssl_engine_test
         testInvalidCipherListFailsSetup();
         testInvalidTls13CiphersuitesFailsSetup();
         testInvalidCipherClearsErrorQueue();
+        testGarbageStapleFailsNoHandshakeByItself();
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+        testWolfsslServerStaplesOverTls12();
+#endif
+#ifndef OPENSSL_NO_OCSP
+        testStatusRequestNotCarriedIntoClientRole();
+        testStapleWithCrossSignedIssuer();
+        testStapleFromNonCaIssuer();
+        testStapleSecurityLevel();
+#endif
     }
 
     // Convert a PEM cert/key fixture to DER with OpenSSL itself so the

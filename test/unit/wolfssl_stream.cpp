@@ -243,6 +243,20 @@ struct wolfssl_stream_test
         test::testCrlRevocation(
             make_stream, wolfssl_supports_crl(),
             /*intermediate_crls=*/false);
+        // OCSP stapling is build-gated per role; an unsupported role
+        // fails closed instead of skipping the staple or its check. A
+        // required staple cannot be combined with CRL checking, and needs
+        // TLS 1.3.
+        test::testOcspStapling(
+            make_stream, wolfssl_supports_ocsp(tls_role::client),
+            wolfssl_supports_ocsp(tls_role::server),
+            /*crl_with_staple=*/false, /*unverified_chain=*/false,
+            /*sha256_certid=*/false, /*tls12_staple=*/false);
+        if (wolfssl_supports_verify_callback() &&
+            wolfssl_supports_ocsp(tls_role::client) &&
+            wolfssl_supports_ocsp(tls_role::server))
+            test::testOcspStapleWithVerifyCallback(
+                make_stream, make_stream, /*tls12_staple=*/false);
         test::testMtls(make_stream);
         test::testMoveSemantics(make_stream);
         test::testAbruptClose(make_stream);

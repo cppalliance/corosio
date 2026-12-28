@@ -51,7 +51,9 @@ namespace corosio = boost::corosio;
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -403,6 +405,36 @@ crl_load(corosio::tls_context& ctx, std::string_view crl_url)
 }
 
 void
+ocsp_staple(corosio::tls_context& ctx)
+{
+    // tag::ocsp_staple[]
+    // Server: staple the certificate's current OCSP response (DER),
+    // fetched beforehand from the issuer's OCSP responder
+    std::ifstream in("server.ocsp", std::ios::binary);
+    std::string const response(
+        (std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (response.empty())
+        return; // report the missing response
+    if (auto ec = ctx.set_ocsp_staple(response))
+        return; // report the error
+    // end::ocsp_staple[]
+}
+
+void
+ocsp_require(corosio::tls_context& ctx)
+{
+    // tag::ocsp_require[]
+    // Client: fail the handshake unless the server staples a valid,
+    // good response for its certificate
+    if (auto ec = ctx.load_verify_file("/path/to/ca.pem"))
+        return;
+    if (auto ec = ctx.set_verify_mode(corosio::tls_verify_mode::peer))
+        return;
+    ctx.set_require_ocsp_staple(true);
+    // end::ocsp_require[]
+}
+
+void
 bootstrap_hardened()
 {
     // tag::bootstrap_hardened[]
@@ -520,6 +552,8 @@ struct tls_context_3d_test
         verify_callback(ctx);
         revocation_policy(ctx);
         crl_load(ctx, {});
+        ocsp_staple(ctx);
+        ocsp_require(ctx);
         bootstrap_hardened();
         password_callback(ctx);
         password_env(ctx);

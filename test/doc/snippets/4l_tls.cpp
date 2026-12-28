@@ -638,6 +638,28 @@ struct tls_test
         BOOST_TEST(true);
     }
 
+    void testOcspStapling()
+    {
+        std::string ocsp_response; // stands in for a fetched DER response
+        // tag::ocsp_stapling[]
+        // Server: staple the certificate's current OCSP response
+        corosio::tls_context server_ctx;
+        server_ctx.use_certificate_chain_file("server-fullchain.pem");
+        server_ctx.use_private_key_file(
+            "server.key", corosio::tls_file_format::pem);
+        if (auto ec = server_ctx.set_ocsp_staple(ocsp_response))
+            return; // report the error
+
+        // Client: require a valid staple; it is checked against the
+        // trust anchors
+        corosio::tls_context client_ctx;
+        client_ctx.set_default_verify_paths();
+        client_ctx.set_verify_mode(corosio::tls_verify_mode::peer);
+        client_ctx.set_require_ocsp_staple(true);
+        // end::ocsp_stapling[]
+        BOOST_TEST(true);
+    }
+
     void testMutualTlsServer()
     {
         // tag::mtls_server[]
@@ -685,6 +707,7 @@ struct tls_test
         testVerifyDepth();
         testVerifyCallback();
         testRevocation();
+        testOcspStapling();
         testMutualTlsServer();
         testMutualTlsClient();
     }

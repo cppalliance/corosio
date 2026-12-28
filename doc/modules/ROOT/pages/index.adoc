@@ -79,6 +79,8 @@ and xref:4.guide/4b.concurrent-programming.adoc[Concurrent Programming] for back
 
 * C++20 compiler with coroutine support
 * Boost libraries: Capy
+* For TLS (optional): OpenSSL 1.1.1c or later, or WolfSSL 5.7.0 or later.
+  Some xref:4.guide/4l.tls.adoc#tls-versions[TLS features] need a later version.
 
 === Tested Compilers
 

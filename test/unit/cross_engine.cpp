@@ -19,6 +19,9 @@
 // exist: the real OpenSSL and WolfSSL headers cannot coexist in one
 // TU (WolfSSL's OpenSSL-compat layer clashes with genuine OpenSSL
 // declarations on some builds).
+#include <boost/corosio/openssl_stream.hpp>
+#include <boost/corosio/wolfssl_stream.hpp>
+
 #include "src/openssl/src/detail/engine.hpp"
 #include "src/wolfssl/src/detail/engine.hpp"
 
@@ -35,9 +38,11 @@
 
 #include <boost/capy/error.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace boost::corosio {
 
@@ -167,6 +172,72 @@ struct cross_engine_test
         exchange(client, server);
     }
 
+    /** A WolfSSL client that requires a staple never leaves an
+        intermediate trusted.
+
+        The server's flight is fed in pieces. After each, two more clients
+        use the same context: one completes a handshake, and one must
+        reject a server that sends its leaf alone.
+    */
+    void testWolfsslStapleArrivesInPieces()
+    {
+        if (!openssl_supports_ocsp(tls_role::server) ||
+            !wolfssl_supports_ocsp(tls_role::client))
+            return;
+        auto const good = test::as_bytes(test::ocsp_chain_good_response);
+        auto client_ctx =
+            test::make_stapling_client_context(tls_version::tls_1_3);
+        auto server_ctx = test::make_chain_stapling_server_context(good);
+        tls_context leaf_only;
+        test::require_ok(leaf_only.use_certificate(
+            test::ocsp_chain_leaf_cert_pem, tls_file_format::pem));
+        test::require_ok(leaf_only.use_private_key(
+            test::ocsp_chain_leaf_key_pem, tls_file_format::pem));
+        test::require_ok(leaf_only.set_ocsp_staple(good));
+
+        auto handshake = [&](tls_context const& ctx) {
+            detail::wolfssl::engine client;
+            detail::openssl::engine server;
+            BOOST_TEST(
+                !client.init(client_ctx, tls_role::client, std::string()));
+            BOOST_TEST(!server.init(ctx));
+            return test::run_engine_handshake(client, server);
+        };
+
+        detail::wolfssl::engine client;
+        detail::openssl::engine server;
+        BOOST_TEST(!client.init(client_ctx, tls_role::client, std::string()));
+        BOOST_TEST(!server.init(server_ctx));
+        BOOST_TEST(!client.perform(engine_op::handshake_client, nullptr, 0).ec);
+
+        // The first flight may be a HelloRetryRequest, so feed two.
+        for (int round = 0; round < 2; ++round)
+        {
+            test::shuttle_bytes(client, server);
+            BOOST_TEST(
+                !server.perform(engine_op::handshake_server, nullptr, 0).ec);
+            std::vector<unsigned char> flight;
+            unsigned char buf[4096];
+            for (std::size_t n; (n = server.get_output(buf, sizeof(buf))) > 0;)
+                flight.insert(flight.end(), buf, buf + n);
+
+            // Twenty pieces, cut anywhere, even inside a record.
+            std::size_t const piece = flight.size() / 20 + 1;
+            for (std::size_t off = 0; off < flight.size(); off += piece)
+            {
+                std::size_t const len = (std::min)(piece, flight.size() - off);
+                BOOST_TEST_EQ(client.put_input(flight.data() + off, len), len);
+                BOOST_TEST(
+                    !client.perform(engine_op::handshake_client, nullptr, 0)
+                         .ec);
+                BOOST_TEST(!handshake(leaf_only));
+                BOOST_TEST(handshake(server_ctx));
+                BOOST_TEST(!handshake(leaf_only));
+            }
+        }
+        BOOST_TEST(test::run_engine_handshake(client, server));
+    }
+
     /** Every meaningful `map_fill_error` cell, direct.
 
         A pure function, cheap to exhaust exactly rather than sample
@@ -282,6 +353,7 @@ struct cross_engine_test
     {
         testOpensslClientWolfsslServer();
         testWolfsslClientOpensslServer();
+        testWolfsslStapleArrivesInPieces();
         testMapFillErrorTable();
         testBackendParity();
     }

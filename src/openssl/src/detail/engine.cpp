@@ -10,7 +10,8 @@
 
 #include "engine.hpp"
 
-// openssl_category is declared alongside the public stream class
+// openssl_category and openssl_supports_ocsp are declared alongside the
+// public stream class
 #include <boost/corosio/openssl_stream.hpp>
 #include <boost/capy/error.hpp>
 
@@ -20,9 +21,20 @@
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/bio.h>
+#ifndef OPENSSL_NO_OCSP
+#include <openssl/ocsp.h>
+#endif
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <openssl/pkcs12.h>
+#ifndef OPENSSL_NO_OCSP
+#include <openssl/rsa.h>
+#endif
+
+// OCSP_id_cmp takes pointers to const since 1.1.1c.
+#if OPENSSL_VERSION_NUMBER < 0x1010103fL
+#error "corosio's OpenSSL backend requires OpenSSL 1.1.1c or later"
+#endif
 
 #include <cstring>
 #include <vector>
@@ -150,6 +162,21 @@ openssl_category() noexcept
 {
     static openssl_category_impl instance;
     return instance;
+}
+
+bool
+openssl_supports_ocsp([[maybe_unused]] tls_role role) noexcept
+{
+#ifndef OPENSSL_NO_OCSP
+    // Over TLS 1.3, a 3.6.0 server also staples an empty response to each
+    // intermediate, which some clients reject. Check the library loaded at
+    // run time. The shift drops the release status in the low four bits.
+    constexpr unsigned long openssl_3_6_0 = 0x30600000UL >> 4;
+    return role == tls_role::client ||
+        (OpenSSL_version_num() >> 4) != openssl_3_6_0;
+#else
+    return false;
+#endif
 }
 
 //
@@ -329,6 +356,267 @@ sni_callback(SSL* ssl, int* /* alert */, void* /* arg */)
     return SSL_TLSEXT_ERR_OK;
 }
 
+#ifndef OPENSSL_NO_OCSP
+// Whether `cand` is a CA that issued `leaf`. OpenSSL verifies a staple's
+// signer as an end entity, so nothing else checks that it is a CA.
+static bool
+issued(X509* cand, X509* leaf)
+{
+    return cand != leaf && X509_check_ca(cand) != 0 &&
+        X509_check_issued(cand, leaf) == X509_V_OK &&
+        X509_verify(leaf, X509_get0_pubkey(cand)) == 1;
+}
+
+// The certificates that issued `leaf`, trust anchors first. There may be
+// several, such as a cross-signed copy that does not chain to an anchor.
+// The caller owns the stack and its references.
+static STACK_OF(X509)*
+find_issuers(X509* leaf, STACK_OF(X509)* peer_chain, X509_STORE* store)
+{
+    X509_STORE_CTX* sctx    = X509_STORE_CTX_new();
+    STACK_OF(X509)* anchors = sctx &&
+            X509_STORE_CTX_init(sctx, store, leaf, nullptr) == 1
+        ? X509_STORE_CTX_get1_certs(sctx, X509_get_issuer_name(leaf))
+        : nullptr;
+    STACK_OF(X509)* issuers = sk_X509_new_null();
+    bool ok                 = issuers != nullptr;
+    for (STACK_OF(X509)* from : {anchors, peer_chain})
+        for (int i = 0; ok && i < sk_X509_num(from); ++i)
+        {
+            X509* cand = sk_X509_value(from, i);
+            if (!issued(cand, leaf))
+                continue;
+            ok = X509_up_ref(cand) == 1;
+            if (ok && sk_X509_push(issuers, cand) <= 0)
+            {
+                X509_free(cand);
+                ok = false;
+            }
+        }
+    sk_X509_pop_free(anchors, X509_free);
+    X509_STORE_CTX_free(sctx);
+    if (!ok)
+    {
+        sk_X509_pop_free(issuers, X509_free);
+        return nullptr;
+    }
+    return issuers;
+}
+
+static ASN1_OBJECT*
+certid_hash(OCSP_SINGLERESP* single)
+{
+    ASN1_OBJECT* md_oid = nullptr;
+    OCSP_id_get0_info(
+        nullptr, &md_oid, nullptr, nullptr,
+        const_cast<OCSP_CERTID*>(OCSP_SINGLERESP_get0_id(single)));
+    return md_oid;
+}
+
+// Whether `bs` reports `leaf` good and is current. It may hold several
+// statuses for the leaf, under different hashes, and each must be good.
+static bool
+leaf_is_good(OCSP_BASICRESP* bs, X509* leaf, X509* issuer)
+{
+    bool found = false;
+    for (int i = 0; i < OCSP_resp_count(bs); ++i)
+    {
+        OCSP_SINGLERESP* single = OCSP_resp_get0(bs, i);
+        ASN1_OBJECT* md_oid     = certid_hash(single);
+
+        EVP_MD const* md = md_oid ? EVP_get_digestbyobj(md_oid) : nullptr;
+        OCSP_CERTID* id  = md ? OCSP_cert_to_id(md, leaf, issuer) : nullptr;
+        // An entry that cannot be matched might be the leaf's.
+        if (!id)
+            return false;
+        bool const mine =
+            OCSP_id_cmp(id, OCSP_SINGLERESP_get0_id(single)) == 0;
+        OCSP_CERTID_free(id);
+        if (!mine)
+            continue;
+        ASN1_GENERALIZEDTIME* this_up = nullptr;
+        ASN1_GENERALIZEDTIME* next_up = nullptr;
+        // A response without a nextUpdate never expires, so refuse it.
+        constexpr long clock_skew_seconds = 300;
+        if (OCSP_single_get0_status(
+                single, nullptr, nullptr, &this_up, &next_up) !=
+                V_OCSP_CERTSTATUS_GOOD ||
+            !next_up ||
+            OCSP_check_validity(
+                this_up, next_up, clock_skew_seconds, -1) != 1)
+            return false;
+        found = true;
+    }
+    return found;
+}
+
+// Sets `md_nid` to NID_undef for an algorithm without a separate digest,
+// such as Ed25519. Returns false for an unknown algorithm.
+static bool
+signature_digest(OCSP_BASICRESP* bs, int& md_nid)
+{
+    X509_ALGOR const* alg  = OCSP_resp_get0_tbs_sigalg(bs);
+    ASN1_OBJECT const* oid = nullptr;
+    int param_type         = V_ASN1_UNDEF;
+    void const* param      = nullptr;
+    X509_ALGOR_get0(&oid, &param_type, &param, alg);
+    int const sig_nid = OBJ_obj2nid(oid);
+    if (!OBJ_find_sigid_algs(sig_nid, &md_nid, nullptr))
+        return false;
+    if (sig_nid != NID_rsassaPss)
+        return true;
+
+    // RSA-PSS names its digest in the parameters. The default is SHA-1.
+    if (param_type != V_ASN1_SEQUENCE)
+        return false;
+    auto* pss = static_cast<RSA_PSS_PARAMS*>(ASN1_item_unpack(
+        static_cast<ASN1_STRING const*>(param),
+        ASN1_ITEM_rptr(RSA_PSS_PARAMS)));
+    if (!pss)
+        return false;
+    md_nid = NID_sha1;
+    if (pss->hashAlgorithm)
+    {
+        X509_ALGOR_get0(&oid, nullptr, nullptr, pss->hashAlgorithm);
+        md_nid = OBJ_obj2nid(oid);
+    }
+    RSA_PSS_PARAMS_free(pss);
+    return md_nid != NID_undef;
+}
+
+// Whether the response's signature meets the connection's security level,
+// which OCSP_basic_verify does not check. `certs` must be the ones passed
+// to OCSP_basic_verify, so that both find the same signer.
+static bool
+signature_is_strong(
+    SSL* ssl, OCSP_BASICRESP* bs, STACK_OF(X509)* certs, X509* issuer)
+{
+    // Like OpenSSL's ssl_security(), pass no SSL_CTX for a connection's check.
+    auto allowed = [ssl](int op, int bits, int nid, X509* cert) {
+        return SSL_get_security_callback(ssl)(
+                   ssl, nullptr, op, bits, nid, cert,
+                   SSL_get0_security_ex_data(ssl)) != 0;
+    };
+
+    X509* signer = nullptr;
+    int md_nid   = NID_undef;
+    if (OCSP_resp_get0_signer(bs, &signer, certs) != 1 ||
+        !signature_digest(bs, md_nid))
+        return false;
+
+    if (md_nid != NID_undef)
+    {
+        EVP_MD const* md = EVP_get_digestbynid(md_nid);
+        if (!md)
+            return false;
+        // OpenSSL 3 rates certificate digests by these strengths.
+        int const bits = md_nid == NID_md5 ? 39
+            : md_nid == NID_sha1           ? 63
+                                           : EVP_MD_size(md) * 4;
+        if (!allowed(SSL_SECOP_PEER_CA_MD, bits, md_nid, nullptr))
+            return false;
+    }
+
+    EVP_PKEY* key = X509_get0_pubkey(signer);
+    if (!key ||
+        !allowed(
+            SSL_SECOP_PEER_EE_KEY, EVP_PKEY_security_bits(key), 0, signer))
+        return false;
+
+    // The handshake checks the issuer's own certificate with the leaf's
+    // chain, but it never sees a responder's.
+    if (signer == issuer)
+        return true;
+    int cert_md   = NID_undef;
+    int cert_bits = -1;
+    return X509_get_signature_info(
+               signer, &cert_md, nullptr, &cert_bits, nullptr) == 1 &&
+        allowed(SSL_SECOP_PEER_CA_MD, cert_bits, cert_md, signer);
+}
+
+static bool
+staple_is_valid(SSL* ssl)
+{
+    unsigned char const* der = nullptr;
+    long const der_len =
+        SSL_get_tlsext_status_ocsp_resp(ssl, static_cast<void*>(&der));
+    STACK_OF(X509)* chain    = SSL_get_peer_cert_chain(ssl);
+    if (der_len <= 0 || !der || sk_X509_num(chain) <= 0)
+        return false;
+    X509* leaf = sk_X509_value(chain, 0); // the client's chain starts there
+
+    OCSP_RESPONSE* resp = d2i_OCSP_RESPONSE(nullptr, &der, der_len);
+    OCSP_BASICRESP* bs  = resp &&
+            OCSP_response_status(resp) == OCSP_RESPONSE_STATUS_SUCCESSFUL
+         ? OCSP_response_get1_basic(resp)
+         : nullptr;
+    X509_STORE* store = SSL_CTX_get_cert_store(SSL_get_SSL_CTX(ssl));
+    STACK_OF(X509)* issuers =
+        bs ? find_issuers(leaf, chain, store) : nullptr;
+
+    // OCSP_basic_verify does not look for the signer in the store, and takes
+    // the first match, so put the issuer in front. With OCSP_NOEXPLICIT, a
+    // root that the store trusts for OCSP signing cannot sign for others.
+    bool good = false;
+    for (int i = 0; !good && i < sk_X509_num(issuers); ++i)
+    {
+        X509* issuer          = sk_X509_value(issuers, i);
+        STACK_OF(X509)* certs = sk_X509_dup(chain);
+        // sk_X509_insert returns the new number of elements, or 0 on failure.
+        good = certs && sk_X509_insert(certs, issuer, 0) > 0 &&
+            OCSP_basic_verify(bs, certs, store, OCSP_NOEXPLICIT) > 0 &&
+            signature_is_strong(ssl, bs, certs, issuer) &&
+            leaf_is_good(bs, leaf, issuer);
+        sk_X509_free(certs);
+    }
+
+    sk_X509_pop_free(issuers, X509_free);
+    OCSP_BASICRESP_free(bs);
+    OCSP_RESPONSE_free(resp);
+    return good;
+}
+
+// Staple a copy of the response, which OpenSSL frees with the session.
+static int
+give_staple(SSL* ssl, std::string const& staple)
+{
+    auto* copy = static_cast<unsigned char*>(
+        OPENSSL_memdup(staple.data(), staple.size()));
+    if (!copy)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    // Avoid SSL_set0_tlsext_status_ocsp_resp_ex, new in 3.6. With 3.6
+    // headers, freeing its stack of responses needs OPENSSL_sk_set_thunks,
+    // so the program would not start with an older library.
+    if (SSL_set_tlsext_status_ocsp_resp(
+            ssl, copy, static_cast<long>(staple.size())) != 1)
+    {
+        OPENSSL_free(copy);
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    return SSL_TLSEXT_ERR_OK;
+}
+
+// Serves both roles, which share one SSL_CTX. `arg` is the response that a
+// server staples, or null.
+static int
+ocsp_status_callback(SSL* ssl, void* arg)
+{
+    // Either role may queue errors and still succeed. Drop them, because
+    // SSL_get_error would read them as a failed handshake.
+    ERR_set_mark();
+    int result;
+    if (!SSL_is_server(ssl))
+        // OpenSSL calls this only if prepare() asked for a staple.
+        result = staple_is_valid(ssl) ? 1 : 0;
+    else if (arg)
+        result = give_staple(ssl, *static_cast<std::string const*>(arg));
+    else
+        result = SSL_TLSEXT_ERR_NOACK;
+    ERR_pop_to_mark();
+    return result;
+}
+#endif
+
 class openssl_native_context : public native_context_base
 {
 public:
@@ -359,11 +647,21 @@ public:
         if (!ctx_)
             return;
 
-        SSL_CTX_set_ex_data(
-            ctx_, sni_ctx_data_index(), const_cast<tls_context_data*>(&cd));
+        if (!SSL_CTX_set_ex_data(
+                ctx_, sni_ctx_data_index(),
+                const_cast<tls_context_data*>(&cd)))
+            setup_failed_ = true; // LCOV_EXCL_LINE allocation failure
 
         if (cd.servername_callback)
             SSL_CTX_set_tlsext_servername_callback(ctx_, sni_callback);
+
+#ifndef OPENSSL_NO_OCSP
+        SSL_CTX_set_tlsext_status_cb(ctx_, ocsp_status_callback);
+        SSL_CTX_set_tlsext_status_arg(
+            ctx_,
+            cd.ocsp_staple.empty() ? nullptr
+                                   : const_cast<std::string*>(&cd.ocsp_staple));
+#endif
 
         // ALPN server-side selection. The callback only fires when this
         // context is used as a server; the client offer (encoded once here)
@@ -701,8 +999,12 @@ public:
                 ERR_clear_error();
                 BIO_free(bio);
             }
-            X509_STORE_set_flags(
-                store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+            // Set these on the context, not the store. OCSP_basic_verify
+            // applies the store's flags to a staple's signer, which the
+            // policy does not cover.
+            X509_VERIFY_PARAM_set_flags(
+                SSL_CTX_get0_param(ctx_),
+                X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
             ERR_clear_error();
         }
 
@@ -886,6 +1188,33 @@ engine::prepare(
     // silently.
     if (role == tls_role::client && !apply_alpn_offer())
         return std::make_error_code(std::errc::invalid_argument);
+
+    bool const wants_ocsp = role == tls_role::client
+        ? nc_->cd_->require_ocsp_staple
+        : !nc_->cd_->ocsp_staple.empty();
+    if (wants_ocsp && !openssl_supports_ocsp(role))
+        return std::make_error_code(std::errc::function_not_supported);
+
+#ifndef OPENSSL_NO_OCSP
+    // Set the request on every client handshake, because an earlier server
+    // handshake leaves its peer's request in the session after a reset().
+    constexpr int no_status_request = -1;
+    if (role == tls_role::client)
+    {
+        STACK_OF(OCSP_RESPID)* ids     = nullptr;
+        STACK_OF(X509_EXTENSION)* exts = nullptr;
+        SSL_get_tlsext_status_ids(ssl_, static_cast<void*>(&ids));
+        SSL_get_tlsext_status_exts(ssl_, static_cast<void*>(&exts));
+        SSL_set_tlsext_status_ids(ssl_, nullptr); // does not free the old
+        SSL_set_tlsext_status_exts(ssl_, nullptr);
+        sk_OCSP_RESPID_pop_free(ids, OCSP_RESPID_free);
+        sk_X509_EXTENSION_pop_free(exts, X509_EXTENSION_free);
+        if (SSL_set_tlsext_status_type(
+                ssl_,
+                wants_ocsp ? TLSEXT_STATUSTYPE_ocsp : no_status_request) != 1)
+            return std::make_error_code(std::errc::invalid_argument);
+    }
+#endif
 
     return {};
 }
