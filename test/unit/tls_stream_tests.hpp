@@ -36,6 +36,8 @@
 #include <memory>
 #include <optional>
 #include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -3046,6 +3048,551 @@ testMtls(StreamFactory make_stream)
         run_tls_test_fail(
             ioc, client_ctx, server_ctx, make_stream, make_stream);
     }
+}
+
+//
+// Session Resumption Tests
+//
+
+/// How a connection of a resumption test ends.
+enum class resumption_end
+{
+    shutdown, ///< With close_notify alerts, after an echo.
+    close,    ///< By closing the socket, after an echo.
+    drop      ///< By closing the socket, right after the handshake.
+};
+
+/// What one connection of a resumption test observed.
+struct resumption_round
+{
+    std::error_code client_ec;
+    std::error_code server_ec;
+    bool client_reused = false;
+    bool server_reused = false;
+    bool echoed        = false; // the client's data came back
+    std::string alpn;           // the client's protocol
+    tls_session session;        // the client's, taken after the close
+    tls_session server_session;
+
+    /// Expect a connection that worked, and resumed a session or not.
+    void expect_ok(bool reused) const
+    {
+        test::expect_ok(client_ec, "resumption_round client handshake");
+        test::expect_ok(server_ec, "resumption_round server handshake");
+        BOOST_TEST(echoed);
+        BOOST_TEST_EQ(client_reused, reused);
+        BOOST_TEST_EQ(server_reused, reused);
+        BOOST_TEST(!server_session);
+    }
+
+    /// Expect the client to reject the server in a full handshake.
+    void expect_rejected() const
+    {
+        BOOST_TEST(client_ec != std::error_code());
+        BOOST_TEST(!client_reused);
+        BOOST_TEST(!session);
+    }
+};
+
+/** Connect, offer @p saved, echo some data, and close.
+
+    A side whose handshake fails closes its socket, so that the other
+    does not wait for it. Checks nothing, so any thread can call it.
+*/
+template<typename ClientStreamFactory, typename ServerStreamFactory>
+resumption_round
+run_resumption_round(
+    tls_context client_ctx,
+    tls_context server_ctx,
+    ClientStreamFactory make_client,
+    ServerStreamFactory make_server,
+    tls_session saved         = {},
+    std::string_view hostname = "www.example.com",
+    resumption_end end        = resumption_end::shutdown)
+{
+    bool const shutdown = end == resumption_end::shutdown;
+    io_context ioc;
+    auto [s1, s2] = must(corosio::test::make_socket_pair(ioc));
+    auto client   = make_client(s1, client_ctx);
+    auto server   = make_server(s2, server_ctx);
+    client.set_hostname(hostname);
+    client.set_session(saved);
+
+    resumption_round r;
+    auto client_task = [&]() -> capy::task<> {
+        auto [ec]   = co_await client.handshake(tls_role::client);
+        r.client_ec = ec;
+        if (!ec && end != resumption_end::drop)
+        {
+            std::ignore =
+                co_await client.write_some(capy::const_buffer("ping", 4));
+            char buf[8];
+            auto [rec, n] = co_await client.read_some(
+                capy::mutable_buffer(buf, sizeof(buf)));
+            r.echoed = !rec && std::string_view(buf, n) == "ping";
+            if (shutdown)
+                std::ignore = co_await client.shutdown();
+        }
+        s1.close();
+    };
+    auto server_task = [&]() -> capy::task<> {
+        auto [ec]   = co_await server.handshake(tls_role::server);
+        r.server_ec = ec;
+        while (!ec)
+        {
+            char buf[8];
+            auto [rec, n] = co_await server.read_some(
+                capy::mutable_buffer(buf, sizeof(buf)));
+            ec = rec;
+            if (!ec)
+                std::ignore =
+                    co_await server.write_some(capy::const_buffer(buf, n));
+            else if (shutdown)
+                std::ignore = co_await server.shutdown();
+        }
+        s2.close();
+    };
+    capy::run_async(ioc.get_executor())(client_task());
+    capy::run_async(ioc.get_executor())(server_task());
+    ioc.run();
+
+    r.client_reused  = client.session_reused();
+    r.server_reused  = server.session_reused();
+    r.alpn           = client.alpn_protocol();
+    r.session        = client.session();
+    r.server_session = server.session();
+    return r;
+}
+
+/** Make a round with the certificates for mutual TLS.
+
+    It checks no hostname, because OpenSSL 4 finds none in the server's.
+*/
+template<typename ClientStreamFactory, typename ServerStreamFactory>
+resumption_round
+run_mtls_resumption_round(
+    tls_context client_ctx,
+    tls_context server_ctx,
+    ClientStreamFactory make_client,
+    ServerStreamFactory make_server,
+    tls_session saved = {})
+{
+    return run_resumption_round(
+        client_ctx, server_ctx, make_client, make_server, saved, "");
+}
+
+/** Resume a session, then the session of the resumed connection.
+
+    @param required Whether these backends resume in every build. If not,
+        full handshakes are also correct.
+*/
+template<typename ClientStreamFactory, typename ServerStreamFactory>
+void
+testSessionResumption(
+    ClientStreamFactory make_client,
+    ServerStreamFactory make_server,
+    tls_version v,
+    bool required = true)
+{
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    require_ok(client_ctx.set_max_protocol_version(v));
+
+    auto const first =
+        run_resumption_round(client_ctx, server_ctx, make_client, make_server);
+    first.expect_ok(false);
+    auto const second = run_resumption_round(
+        client_ctx, server_ctx, make_client, make_server, first.session);
+    second.expect_ok(required || second.client_reused);
+    auto const third = run_resumption_round(
+        client_ctx, server_ctx, make_client, make_server, second.session);
+    third.expect_ok(second.client_reused);
+}
+
+/** A client falls back to a full handshake when a server declines its
+    session, and then checks that server like any other. */
+template<typename ClientStreamFactory, typename ServerStreamFactory>
+void
+testSessionDeclined(
+    ClientStreamFactory make_client,
+    ServerStreamFactory make_server,
+    tls_version v)
+{
+    // It trusts the certificate of a server with another name.
+    auto client_ctx = make_client_context();
+    require_ok(client_ctx.add_certificate_authority(wrong_host_cert_pem));
+    require_ok(client_ctx.set_max_protocol_version(v));
+    auto const server_ctx = make_server_context();
+
+    // Servers with contexts of their own decline each other's sessions.
+    auto offer_to = [&](tls_context const& other_ctx) {
+        auto const first = run_resumption_round(
+            client_ctx, server_ctx, make_client, make_server);
+        first.expect_ok(false);
+        return run_resumption_round(
+            client_ctx, other_ctx, make_client, make_server, first.session);
+    };
+    offer_to(make_server_context()).expect_ok(false);
+    offer_to(make_wrong_host_server_context()).expect_rejected();
+    offer_to(make_expired_server_context()).expect_rejected();
+}
+
+/** A session is offered only where the checks of its handshake hold. */
+template<typename StreamFactory>
+void
+testSessionNotOffered(StreamFactory make_stream, tls_version v)
+{
+    constexpr char const* name  = "www.example.com";
+    constexpr char const* other = "api.example.com";
+
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    require_ok(client_ctx.set_max_protocol_version(v));
+    auto connect = [&](tls_context const& ctx, tls_session const& saved,
+                       std::string_view hostname) {
+        return run_resumption_round(
+            ctx, server_ctx, make_stream, make_stream, saved, hostname);
+    };
+    auto const named   = connect(client_ctx, {}, name).session;
+    auto const unnamed = connect(client_ctx, {}, "").session;
+
+    // Not where the server's name was not checked, or was another.
+    connect(client_ctx, unnamed, name).expect_ok(false);
+    connect(client_ctx, named, "").expect_ok(false);
+    connect(client_ctx, named, other).expect_rejected();
+
+    // Not with another context, even one with the same settings.
+    auto other_ctx = make_client_context();
+    require_ok(other_ctx.set_max_protocol_version(v));
+    connect(other_ctx, named, name).expect_ok(false);
+
+    // None of these used the session, and a copied context is the same one.
+    tls_context const copy = client_ctx;
+    connect(copy, named, name).expect_ok(static_cast<bool>(named));
+
+    // A new hostname does not apply to the handshake in progress, nor to
+    // the session it makes.
+    {
+        io_context ioc;
+        auto [m1, m2]   = must(corosio::test::make_mocket_pair(ioc));
+        auto client     = make_stream(m1, client_ctx);
+        auto rename_ctx = make_server_context();
+        rename_ctx.set_servername_callback([&](std::string_view) -> bool {
+            client.set_hostname(other);
+            return true;
+        });
+        auto server = make_stream(m2, rename_ctx);
+        client.set_hostname(name);
+        hostname_test_detail::run_hostname_round(
+            ioc, client, server, m1, m2, true);
+        // This server would resume it.
+        run_resumption_round(
+            client_ctx, rename_ctx, make_stream, make_stream, client.session(),
+            other)
+            .expect_rejected();
+    }
+
+    // Not by a server, even with the client's context. If that server's
+    // handshake fails, the session is still good.
+    {
+        auto const ctx = make_contexts(context_mode::shared_cert).first;
+        auto const first =
+            run_resumption_round(ctx, ctx, make_stream, make_stream);
+        first.expect_ok(false);
+        auto make_server = [&](tcp_socket& s, tls_context const& c) {
+            auto server = make_stream(s, c);
+            server.set_hostname(name);
+            server.set_session(first.session);
+            return server;
+        };
+        run_resumption_round(ctx, ctx, make_stream, make_server)
+            .expect_ok(false);
+        run_resumption_round(
+            make_wrong_ca_context(), ctx, make_stream, make_server)
+            .expect_rejected();
+        run_resumption_round(ctx, ctx, make_stream, make_stream, first.session)
+            .expect_ok(static_cast<bool>(first.session));
+    }
+}
+
+/** A session is not offered again once a handshake that offered it fails. */
+template<typename StreamFactory>
+void
+testSessionAfterFailure(StreamFactory make_stream, tls_version v)
+{
+    auto client_ctx = make_client_context();
+    require_ok(client_ctx.set_max_protocol_version(v));
+    auto connect = [&](tls_context const& server_ctx, tls_session const& saved,
+                       std::string_view hostname = "www.example.com") {
+        return run_resumption_round(
+            client_ctx, server_ctx, make_stream, make_stream, saved, hostname);
+    };
+    auto const server_ctx = make_server_context();
+    tls_context const no_certificate;
+    auto const saved = connect(server_ctx, {}).session;
+    bool const has   = static_cast<bool>(saved);
+
+    // This handshake does not offer it, because of the hostname.
+    connect(no_certificate, saved, "api.example.com").expect_rejected();
+    connect(server_ctx, saved).expect_ok(has);
+
+    connect(no_certificate, saved).expect_rejected();
+    connect(server_ctx, saved).expect_ok(false);
+}
+
+/** A server that changed its TLS version costs one attempt at most.
+
+    The full handshake checks both sides' certificates.
+
+    @param falls_back Whether the client falls back to a full handshake at
+        once. WolfSSL may fail the handshake that offers the session.
+*/
+template<typename ClientStreamFactory, typename ServerStreamFactory>
+void
+testSessionVersionChange(
+    ClientStreamFactory make_client,
+    ServerStreamFactory make_server,
+    bool falls_back)
+{
+    auto const client_ctx = make_mtls_client_context();
+    for (bool upgrade : {true, false})
+    {
+        auto pin = [](tls_context ctx, bool v13) {
+            if (v13)
+                require_ok(ctx.set_min_protocol_version(tls_version::tls_1_3));
+            else
+                require_ok(ctx.set_max_protocol_version(tls_version::tls_1_2));
+            return ctx;
+        };
+        auto const before = pin(make_mtls_server_context(), !upgrade);
+        auto const after  = pin(make_mtls_server_context(), upgrade);
+        auto connect      = [&](tls_context const& ctx, tls_session saved) {
+            return run_mtls_resumption_round(
+                client_ctx, ctx, make_client, make_server, saved);
+        };
+
+        auto const first = connect(before, {});
+        first.expect_ok(false);
+        auto const second = connect(after, first.session);
+        if (falls_back)
+            second.expect_ok(false);
+        connect(after, first.session).expect_ok(false);
+
+        auto const other = pin(make_expired_server_context(), upgrade);
+        connect(other, connect(before, {}).session).expect_rejected();
+    }
+}
+
+/** Which handshake uses a session, and what a reset clears. */
+template<typename StreamFactory>
+void
+testSessionLifetime(StreamFactory make_stream, tls_version v)
+{
+    io_context ioc;
+    auto [m1, m2] = must(corosio::test::make_mocket_pair(ioc));
+    tls_session saved;
+    {
+        auto client_ctx = make_client_context();
+        require_ok(client_ctx.set_max_protocol_version(v));
+        auto client  = make_stream(m1, client_ctx);
+        auto server  = make_stream(m2, make_server_context());
+        auto connect = [&] {
+            hostname_test_detail::run_hostname_round(
+                ioc, client, server, m1, m2, true);
+        };
+        BOOST_TEST(!client.session());
+        BOOST_TEST(!client.session_reused());
+
+        // The client reads nothing but the shutdown.
+        connect();
+        saved          = client.session();
+        bool const has = static_cast<bool>(saved);
+        BOOST_TEST(!client.session_reused());
+        client.reset();
+        BOOST_TEST(!client.session());
+
+        // The next handshake uses the session, also after a reset.
+        client.set_session(saved);
+        client.reset();
+        connect();
+        BOOST_TEST_EQ(client.session_reused(), has);
+        BOOST_TEST_EQ(server.session_reused(), has);
+        client.reset();
+        BOOST_TEST(!client.session_reused());
+
+        // Later ones do not, nor one that is told otherwise.
+        connect();
+        BOOST_TEST(!client.session_reused());
+        client.set_session(saved);
+        client.set_session({});
+        connect();
+        BOOST_TEST(!client.session_reused());
+    }
+    // The session outlives its stream and the caller's context.
+    saved = {};
+
+    // A client that becomes a server no longer has a session.
+    {
+        auto const ctx = make_contexts(context_mode::shared_cert).first;
+        auto a         = make_stream(m1, ctx);
+        auto b         = make_stream(m2, ctx);
+        hostname_test_detail::run_hostname_round(ioc, a, b, m1, m2, true);
+        bool const has = static_cast<bool>(a.session());
+        BOOST_TEST(!b.session());
+        hostname_test_detail::run_hostname_round(ioc, b, a, m2, m1, true);
+        BOOST_TEST(!a.session());
+        BOOST_TEST_EQ(static_cast<bool>(b.session()), has);
+    }
+}
+
+/** A session outlives a connection that ends without a close_notify. */
+template<typename StreamFactory>
+void
+testSessionWithoutShutdown(StreamFactory make_stream, tls_version v)
+{
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    require_ok(client_ctx.set_max_protocol_version(v));
+    auto connect = [&](tls_session const& saved, resumption_end end) {
+        return run_resumption_round(
+            client_ctx, server_ctx, make_stream, make_stream, saved,
+            "www.example.com", end);
+    };
+    tls_session saved;
+    for (int i = 0; i < 3; ++i)
+    {
+        auto const r = connect(saved, resumption_end::close);
+        r.expect_ok(static_cast<bool>(saved));
+        saved = r.session;
+    }
+
+    // A connection does not change the session it offers.
+    bool const has = static_cast<bool>(saved);
+    BOOST_TEST_EQ(connect(saved, resumption_end::drop).client_reused, has);
+    connect(saved, resumption_end::close).expect_ok(has);
+}
+
+/** A server that verifies its clients also resumes their sessions. */
+template<typename StreamFactory>
+void
+testSessionResumptionMtls(StreamFactory make_stream, tls_version v)
+{
+    auto client_ctx = make_mtls_client_context();
+    auto server_ctx = make_mtls_server_context();
+    require_ok(client_ctx.set_max_protocol_version(v));
+
+    auto const first = run_mtls_resumption_round(
+        client_ctx, server_ctx, make_stream, make_stream);
+    first.expect_ok(false);
+    run_mtls_resumption_round(
+        client_ctx, server_ctx, make_stream, make_stream, first.session)
+        .expect_ok(static_cast<bool>(first.session));
+}
+
+/** A resumed handshake negotiates ALPN again. */
+template<typename StreamFactory>
+void
+testSessionAlpn(StreamFactory make_stream, tls_version v)
+{
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    require_ok(client_ctx.set_max_protocol_version(v));
+    require_ok(client_ctx.set_alpn({"h2", "http/1.1"}));
+    require_ok(server_ctx.set_alpn({"h2", "http/1.1"}));
+
+    auto const first =
+        run_resumption_round(client_ctx, server_ctx, make_stream, make_stream);
+    first.expect_ok(false);
+    BOOST_TEST_EQ(first.alpn, "h2");
+    auto const second = run_resumption_round(
+        client_ctx, server_ctx, make_stream, make_stream, first.session);
+    second.expect_ok(static_cast<bool>(first.session));
+    BOOST_TEST_EQ(second.alpn, "h2");
+}
+
+/** A resumed handshake has no certificate for a verify callback. */
+template<typename StreamFactory>
+void
+testSessionVerifyCallback(StreamFactory make_stream, tls_version v)
+{
+    int client_calls = 0;
+    int server_calls = 0;
+    auto client_ctx  = make_mtls_client_context();
+    auto server_ctx  = make_mtls_server_context();
+    require_ok(client_ctx.set_max_protocol_version(v));
+    client_ctx.set_verify_callback([&](bool ok, verify_context&) -> bool {
+        ++client_calls;
+        return ok;
+    });
+    server_ctx.set_verify_callback([&](bool ok, verify_context&) -> bool {
+        ++server_calls;
+        return ok;
+    });
+
+    auto const first = run_mtls_resumption_round(
+        client_ctx, server_ctx, make_stream, make_stream);
+    first.expect_ok(false);
+    BOOST_TEST(client_calls > 0);
+    BOOST_TEST(server_calls > 0);
+    client_calls = 0;
+    server_calls = 0;
+    if (first.session)
+    {
+        run_mtls_resumption_round(
+            client_ctx, server_ctx, make_stream, make_stream, first.session)
+            .expect_ok(true);
+        BOOST_TEST_EQ(client_calls, 0);
+        BOOST_TEST_EQ(server_calls, 0);
+    }
+}
+
+/** A client that requires a staple resumes without a new one, but needs
+    one if the server declines the session. */
+template<typename ClientStreamFactory, typename ServerStreamFactory>
+void
+testSessionOcspStaple(
+    ClientStreamFactory make_client,
+    ServerStreamFactory make_server,
+    tls_version v)
+{
+    auto const client_ctx = make_stapling_client_context(v);
+    auto const server_ctx =
+        make_stapling_server_context(as_bytes(ocsp_good_response));
+
+    auto const first =
+        run_resumption_round(client_ctx, server_ctx, make_client, make_server);
+    first.expect_ok(false);
+    run_resumption_round(
+        client_ctx, server_ctx, make_client, make_server, first.session)
+        .expect_ok(static_cast<bool>(first.session));
+    run_resumption_round(
+        client_ctx, make_stapling_server_context({}), make_client, make_server,
+        first.session)
+        .expect_rejected();
+}
+
+/** Streams on several threads can offer one session at the same time. */
+template<typename StreamFactory>
+void
+testSessionSharedByThreads(StreamFactory make_stream, tls_version v)
+{
+    auto client_ctx = make_client_context();
+    auto server_ctx = make_server_context();
+    require_ok(client_ctx.set_max_protocol_version(v));
+    auto const first =
+        run_resumption_round(client_ctx, server_ctx, make_stream, make_stream);
+
+    std::array<resumption_round, 4> rounds;
+    std::vector<std::thread> threads;
+    for (auto& r : rounds)
+        threads.emplace_back([&, saved = first.session] {
+            r = run_resumption_round(
+                client_ctx, server_ctx, make_stream, make_stream, saved);
+        });
+    for (auto& t : threads)
+        t.join();
+    for (auto const& r : rounds)
+        r.expect_ok(static_cast<bool>(first.session));
 }
 
 //

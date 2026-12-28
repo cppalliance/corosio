@@ -14,6 +14,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/tls_context.hpp>
+#include <boost/corosio/tls_session.hpp>
 #include <boost/corosio/tls_stream.hpp>
 #include <boost/capy/concept/stream.hpp>
 #include <boost/capy/io/any_stream.hpp>
@@ -179,9 +180,9 @@ public:
 
         Clears internal buffers and session data so the stream
         can perform a new handshake on the same underlying
-        connection. The previous session is discarded and never
-        resumed, so a handshake after `reset()` is always a full
-        handshake.
+        connection. The previous session is discarded. The next
+        handshake is a full handshake, unless `set_session()`
+        provided a session to resume.
 
         @pre No TLS operation may be in progress on this stream.
 
@@ -209,6 +210,18 @@ public:
 
     /// Return the ALPN protocol negotiated during the handshake, or empty.
     std::string_view alpn_protocol() const noexcept override;
+
+    /// Return the TLS session for a later connection to resume, or empty.
+    tls_session session() const override;
+
+    /** Offer a saved session in the next handshake.
+
+        @param saved The session to offer, or an empty handle to offer none.
+    */
+    void set_session(tls_session saved) override;
+
+    /// Return `true` if the last handshake resumed a session.
+    bool session_reused() const noexcept override;
 
 protected:
     /// @copydoc tls_stream::do_read_some

@@ -200,6 +200,57 @@ struct cross_ssl_stream_test
         }
     }
 
+    void testCrossImplSessionResumption()
+    {
+        using namespace test;
+        auto const v12 = tls_version::tls_1_2;
+        auto const v13 = tls_version::tls_1_3;
+
+        // An OpenSSL server resumes a TLS 1.2 session by ID, which every
+        // WolfSSL client that can resume offers. TLS 1.3 takes a ticket,
+        // which not every WolfSSL build supports.
+        testSessionResumption(
+            make_wolfssl, make_openssl, v12,
+            wolfssl_supports_session_resumption());
+        testSessionResumption(
+            make_wolfssl, make_openssl, v13, /*required=*/false);
+        testSessionDeclined(make_wolfssl, make_openssl, v12);
+        testSessionDeclined(make_wolfssl, make_openssl, v13);
+        testSessionVersionChange(
+            make_wolfssl, make_openssl, /*falls_back=*/false);
+
+        // TLS 1.3 only: an OpenSSL client refuses TLS 1.2 with CMake
+        // builds of WolfSSL 5.9, which send no renegotiation_info.
+        testSessionResumption(
+            make_openssl, make_wolfssl, v13, /*required=*/false);
+        testSessionDeclined(make_openssl, make_wolfssl, v13);
+
+        if (wolfssl_supports_ocsp(tls_role::client) &&
+            openssl_supports_ocsp(tls_role::server))
+            testSessionOcspStaple(make_wolfssl, make_openssl, v13);
+        if (openssl_supports_ocsp(tls_role::client) &&
+            wolfssl_supports_ocsp(tls_role::server))
+            testSessionOcspStaple(make_openssl, make_wolfssl, v13);
+
+        // One client context serves both backends, but neither offers a
+        // session from the other.
+        auto const client_ctx   = make_client_context();
+        auto const server_ctx   = make_server_context();
+        auto const from_openssl = run_resumption_round(
+            client_ctx, server_ctx, make_openssl, make_openssl);
+        auto const from_wolfssl = run_resumption_round(
+            client_ctx, server_ctx, make_wolfssl, make_openssl);
+        BOOST_TEST(from_openssl.session);
+        run_resumption_round(
+            client_ctx, server_ctx, make_wolfssl, make_openssl,
+            from_openssl.session)
+            .expect_ok(false);
+        run_resumption_round(
+            client_ctx, server_ctx, make_openssl, make_openssl,
+            from_wolfssl.session)
+            .expect_ok(false);
+    }
+
     void testCrossImplFailure()
     {
         using namespace test;
@@ -250,6 +301,7 @@ struct cross_ssl_stream_test
 #if defined(BOOST_COROSIO_HAS_OPENSSL) && defined(BOOST_COROSIO_HAS_WOLFSSL)
         testCrossImplSuccess();
         testCrossImplOcspStapling();
+        testCrossImplSessionResumption();
         // Failure tests disabled: cancelling the underlying socket doesn't
         // propagate to TLS handshake operations - they have their own async
         // state machines that don't respond to socket cancellation. When one

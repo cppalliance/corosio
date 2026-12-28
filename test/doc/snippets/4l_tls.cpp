@@ -265,6 +265,25 @@ tls_shutdown(corosio::tls_stream& secure, corosio::tcp_socket& sock)
     // end::graceful_shutdown[]
 }
 
+// tag::session_resumption[]
+// Makes one connection. `saved` keeps the session for the next one.
+capy::task<>
+connect_with_session(corosio::tls_stream& secure, corosio::tls_session& saved)
+{
+    secure.set_hostname("api.example.com");
+
+    // Offer the last connection's session, if there is one
+    secure.set_session(std::exchange(saved, {}));
+    if (auto [ec] = co_await secure.handshake(corosio::tls_role::client); ec)
+        co_return;
+
+    // Send requests and read responses here
+
+    std::ignore = co_await secure.shutdown();
+    saved       = secure.session();
+}
+// end::session_resumption[]
+
 // tag::stream_overloads[]
 capy::task<void>
 send_request(corosio::io_stream& stream)

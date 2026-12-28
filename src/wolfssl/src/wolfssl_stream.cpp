@@ -150,4 +150,22 @@ wolfssl_stream::alpn_protocol() const noexcept
     return impl_->alpn_protocol();
 }
 
+tls_session
+wolfssl_stream::session() const
+{
+    return impl_->session();
+}
+
+void
+wolfssl_stream::set_session(tls_session saved)
+{
+    impl_->set_session(std::move(saved));
+}
+
+bool
+wolfssl_stream::session_reused() const noexcept
+{
+    return impl_->session_reused();
+}
+
 } // namespace boost::corosio

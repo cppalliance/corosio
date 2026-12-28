@@ -302,13 +302,13 @@ See xref:4.guide/4l.tls.adoc[TLS Encryption] and xref:3.tutorials/3d.tls-context
 | Kind | Names
 
 | Types
-| cpp:tls_context[], cpp:tls_stream[], cpp:openssl_stream[], cpp:wolfssl_stream[], cpp:verify_context[]
+| cpp:tls_context[], cpp:tls_stream[], cpp:openssl_stream[], cpp:wolfssl_stream[], cpp:tls_session[], cpp:verify_context[]
 
 | Enum Types
 | cpp:tls_role[], cpp:tls_version[], cpp:tls_verify_mode[], cpp:tls_file_format[], cpp:tls_password_purpose[], cpp:tls_revocation_policy[]
 
 | Functions
-| cpp:openssl_supports_ocsp[], cpp:wolfssl_supports_alpn[], cpp:wolfssl_supports_crl[], cpp:wolfssl_supports_ip_alt_name[], cpp:wolfssl_supports_ocsp[], cpp:wolfssl_supports_verify_callback[]
+| cpp:openssl_supports_ocsp[], cpp:wolfssl_supports_alpn[], cpp:wolfssl_supports_crl[], cpp:wolfssl_supports_ip_alt_name[], cpp:wolfssl_supports_ocsp[], cpp:wolfssl_supports_session_resumption[], cpp:wolfssl_supports_verify_callback[]
 |===
 
 [#errors]

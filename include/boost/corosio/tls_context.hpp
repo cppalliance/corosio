@@ -804,6 +804,10 @@ public:
         the certificate portably via `verify_context::certificate()` (its
         DER encoding) — for example to pin a specific certificate.
 
+        The callback does not run in a handshake that resumes a session, on
+        a client or a server. The peer sends no certificate then. See
+        @ref tls_stream::set_session.
+
         @par Backend Support
 
         The exact set of certificates the callback sees differs by backend:

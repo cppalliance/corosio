@@ -56,6 +56,7 @@
 
 #include <boost/corosio/tls_context.hpp>
 #include <boost/corosio/openssl_stream.hpp>
+#include <boost/corosio/tls_session.hpp>
 #include <boost/corosio/tls_stream.hpp>
 #include <boost/corosio/wolfssl_stream.hpp>
 

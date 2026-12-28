@@ -13,6 +13,7 @@
 #define BOOST_COROSIO_TLS_STREAM_HPP
 
 #include <boost/corosio/detail/config.hpp>
+#include <boost/corosio/tls_session.hpp>
 #include <boost/capy/buffers.hpp>
 #include <boost/capy/io/any_stream.hpp>
 #include <boost/capy/results.hpp>
@@ -373,6 +374,77 @@ public:
     {
         return {};
     } // LCOV_EXCL_LINE every concrete stream overrides this; the base default is never called
+
+    /** Return the TLS session, for a later connection to resume.
+
+        Only a client has a session to return, from when its handshake
+        succeeds until `reset()`. The session returned stays valid after
+        this stream is reset or destroyed.
+
+        A TLS 1.3 server sends its sessions after the handshake, and the
+        stream receives them only while it reads. Call this function after
+        reading the server's response, or after `shutdown()`.
+
+        @par Thread Safety
+        Same as the class: call this from the strand that the stream's
+        operations run in.
+
+        @return The session, or an empty handle if there is none that a
+        later connection could resume. The server may still decline it.
+
+        @see @ref set_session
+    */
+    virtual tls_session session() const
+    {
+        return {};
+    }
+
+    /** Offer a saved session in the next handshake.
+
+        If the server accepts the session, the handshake resumes it. If the
+        server declines it, the handshake is a full one, as it is without a
+        session. Call `session_reused()` to find out which.
+
+        A resumed handshake relies on the checks that the original
+        handshake made. It does not check the server's certificate, name,
+        revocation status or OCSP staple again, or call the verify callback.
+        A session is therefore offered only on the same backend, with the
+        same `tls_context` and the same hostname. Copies of a context count
+        as the same one. Otherwise the handshake is a full one.
+
+        A session from a resumed connection relies on those same checks. A
+        client that always resumes never checks the server again. To check
+        it, connect without a session from time to time.
+
+        Only the next handshake uses the session, and only in the client
+        role. Until then it persists across `reset()`.
+
+        If a handshake that offers a session fails, no stream offers that
+        session again, so a retry makes a full handshake. On WolfSSL, such a
+        handshake can fail because the server no longer supports the
+        session's TLS version or key exchange group.
+
+        @param saved The session to offer, or an empty handle to offer none.
+
+        @par Example
+        @par !example set_session
+
+        @see @ref session, @ref session_reused
+    */
+    virtual void set_session([[maybe_unused]] tls_session saved) {}
+
+    /** Report whether the last handshake resumed a session.
+
+        @return `true` if the last handshake succeeded by resuming an
+        earlier session, in either role. `false` before a handshake
+        succeeds and after `reset()`.
+
+        @see @ref set_session
+    */
+    virtual bool session_reused() const noexcept
+    {
+        return false;
+    }
 
 protected:
     /// Default construct; a derived class supplies the session.

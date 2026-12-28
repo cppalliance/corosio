@@ -47,6 +47,7 @@
 
 #include <atomic>
 #include <ctime>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -401,6 +402,48 @@ struct openssl_engine_test
         BOOST_TEST(r.ec);
         BOOST_TEST(r.ec.category() == openssl_category());
         BOOST_TEST_EQ(r.bytes, 0u);
+        // Nor can the session of a failed connection be resumed.
+        BOOST_TEST(!client.save_session());
+    }
+
+    /** A TLS 1.2 server may give a client no session ID and no ticket. */
+    void testServerWithoutSessions()
+    {
+        auto client_ctx = test::make_client_context();
+        auto server_ctx = test::make_server_context();
+        test::require_ok(
+            client_ctx.set_max_protocol_version(tls_version::tls_1_2));
+        auto start_server = [&](ossl_engine& server) {
+            BOOST_TEST(!server.init(server_ctx));
+            SSL_set_options(server.native_handle(), SSL_OP_NO_TICKET);
+            SSL_CTX_set_session_cache_mode(
+                SSL_get_SSL_CTX(server.native_handle()), SSL_SESS_CACHE_OFF);
+        };
+        {
+            ossl_engine client;
+            ossl_engine server;
+            BOOST_TEST(!client.init(client_ctx));
+            start_server(server);
+            BOOST_TEST(test::run_engine_handshake(client, server));
+            BOOST_TEST(!client.save_session());
+        }
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+        // Not every WolfSSL build can tell, but the next handshake works.
+        std::shared_ptr<void> saved;
+        for (int i = 0; i < 2; ++i)
+        {
+            detail::wolfssl::engine client;
+            ossl_engine server;
+            BOOST_TEST(
+                !client.init(client_ctx, tls_role::client, std::string()));
+            start_server(server);
+            if (saved)
+                client.offer_session(saved.get());
+            BOOST_TEST(test::run_engine_handshake(client, server));
+            BOOST_TEST(!client.session_reused());
+            saved = client.save_session();
+        }
+#endif
     }
 
     void testPartialPutInputNoLoss()
@@ -1094,6 +1137,7 @@ struct openssl_engine_test
         testResetDrainsStaleInputAndOutput();
         testTruncatedRecordWaitsForInput();
         testCorruptRecordMapsError();
+        testServerWithoutSessions();
         testPartialPutInputNoLoss();
         testDerCertificateAndKey();
         testPasswordTruncation();

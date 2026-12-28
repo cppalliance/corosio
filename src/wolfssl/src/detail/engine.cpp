@@ -57,6 +57,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string_view>
@@ -152,6 +153,19 @@ wolfssl_supports_ocsp(tls_role role) noexcept
 #endif
     (void)role;
     return false;
+}
+
+bool
+wolfssl_supports_session_resumption() noexcept
+{
+#if defined(HAVE_SESSION_TICKET)
+    return true;
+#else
+    // Before 5.8.0, a client without ticket support that offers a session
+    // takes a full TLS 1.3 handshake for a resumed one. It then does not
+    // send the certificate that the server asks for.
+    return wolfSSL_lib_version_hex() >= 0x05008000;
+#endif
 }
 
 bool
@@ -792,6 +806,14 @@ public:
                 wolfSSL_CTX_set_session_cache_mode(
                     server_ctx_, WOLFSSL_SESS_CACHE_OFF);
 
+#if defined(HAVE_SESSION_TICKET)
+            // Ask for TLS 1.2 tickets. Before 5.9.6, a handshake fails if
+            // the server declines one, so those versions resume TLS 1.2
+            // sessions by ID only. TLS 1.3 tickets need no request.
+            if (client_ctx_ && wolfSSL_lib_version_hex() >= 0x05009006)
+                std::ignore = wolfSSL_CTX_UseSessionTicket(client_ctx_);
+#endif
+
             // Keep OCSP lookups off: with them, WolfSSL would accept a
             // missing staple after an online check, or if the certificate
             // names no responder.
@@ -999,6 +1021,11 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
     wolfSSL_SetIOReadCtx(ssl_, this);
     wolfSSL_SetIOWriteCtx(ssl_, this);
 
+#if defined(HAVE_SESSION_TICKET)
+    if (role == tls_role::client)
+        wolfSSL_set_SessionTicket_cb(ssl_, &engine::ticket_callback, this);
+#endif
+
     // Verify callback handling.
     if (cd.verify_callback)
     {
@@ -1194,6 +1221,7 @@ engine::reset()
     out_len_               = 0;
     received_close_notify_ = false;
     shutdown_dropped_data_ = false;
+    resumable_             = false;
 }
 
 void
@@ -1206,6 +1234,51 @@ engine::capture_alpn([[maybe_unused]] std::string& out) const
         sz)
         out.assign(name, sz);
 #endif
+}
+
+int
+engine::ticket_callback(WOLFSSL*, unsigned char const*, int, void* ctx)
+{
+    static_cast<engine*>(ctx)->resumable_ = true;
+    return 0;
+}
+
+std::shared_ptr<void>
+engine::save_session() const
+{
+    if (!resumable_ || !wolfssl_supports_session_resumption())
+        return {};
+    WOLFSSL_SESSION* const session = wolfSSL_get1_session(ssl_);
+#if defined(OPENSSL_EXTRA)
+    // Over TLS 1.2, the server may give neither a session ID nor a ticket.
+    bool const has_id = wolfSSL_SESSION_is_resumable(session) == 1;
+#else
+    bool const has_id = true;
+#endif
+    // A copy, because WolfSSL keeps changing the original. Not the session
+    // from wolfSSL_get_session: it is in a cache that other connections'
+    // sessions can overwrite.
+    WOLFSSL_SESSION* const copy =
+        has_id ? wolfSSL_SESSION_dup(session) : nullptr;
+    wolfSSL_SESSION_free(session);
+    return std::shared_ptr<WOLFSSL_SESSION>(copy, &wolfSSL_SESSION_free);
+}
+
+void
+engine::offer_session(void* session)
+{
+    // A copy again, because other streams may be offering the same session,
+    // and WolfSSL writes to it before it makes a copy of its own.
+    WOLFSSL_SESSION* const copy =
+        wolfSSL_SESSION_dup(static_cast<WOLFSSL_SESSION*>(session));
+    std::ignore = wolfSSL_set_session(ssl_, copy);
+    wolfSSL_SESSION_free(copy);
+}
+
+bool
+engine::session_reused() const
+{
+    return wolfSSL_session_reused(ssl_) == 1;
 }
 
 engine_result
@@ -1233,6 +1306,9 @@ engine::perform(engine_op op, void* data, std::size_t len)
             (op == engine_op::handshake_client &&
              native_->require_ocsp_staple_))
             native_->forget_peer_cas();
+        if (ret == WOLFSSL_SUCCESS &&
+            wolfSSL_GetVersion(ssl_) != WOLFSSL_TLSV1_3)
+            resumable_ = true;
         break;
     }
     case engine_op::read:
@@ -1397,6 +1473,7 @@ engine::perform(engine_op op, void* data, std::size_t len)
                 {},
                 0};
 
+        resumable_ = false;
         return {
             pending_output() > 0 ? engine_want::output_then_done
                                  : engine_want::done,
@@ -1459,7 +1536,8 @@ engine::perform(engine_op op, void* data, std::size_t len)
     }
 
     // Terminal (handshake ZERO_RETURN included): surface the library
-    // code directly.
+    // code directly. A failed connection's session must not be resumed.
+    resumable_ = false;
     return {
         pending_output() > 0 ? engine_want::output_then_done
                              : engine_want::done,

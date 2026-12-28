@@ -258,6 +258,31 @@ struct wolfssl_stream_test
             test::testOcspStapleWithVerifyCallback(
                 make_stream, make_stream, /*tls12_staple=*/false);
         test::testMtls(make_stream);
+        // Which versions a client can resume depends on the build and the
+        // WolfSSL version; the engine tests check that. A server here
+        // resumes by ticket only, so the other tests need TLS 1.3.
+        for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+        {
+            test::testSessionResumption(
+                make_stream, make_stream, v, /*required=*/false);
+            test::testSessionDeclined(make_stream, make_stream, v);
+        }
+        auto const v13 = tls_version::tls_1_3;
+        test::testSessionNotOffered(make_stream, v13);
+        test::testSessionAfterFailure(make_stream, v13);
+        test::testSessionLifetime(make_stream, v13);
+        test::testSessionWithoutShutdown(make_stream, v13);
+        test::testSessionResumptionMtls(make_stream, v13);
+        if (wolfssl_supports_alpn())
+            test::testSessionAlpn(make_stream, v13);
+        if (wolfssl_supports_verify_callback())
+            test::testSessionVerifyCallback(make_stream, v13);
+        if (wolfssl_supports_ocsp(tls_role::client) &&
+            wolfssl_supports_ocsp(tls_role::server))
+            test::testSessionOcspStaple(make_stream, make_stream, v13);
+        test::testSessionSharedByThreads(make_stream, v13);
+        test::testSessionVersionChange(
+            make_stream, make_stream, /*falls_back=*/false);
         test::testMoveSemantics(make_stream);
         test::testAbruptClose(make_stream);
         // Encrypted-key decryption is a compile-time wolfSSL feature;

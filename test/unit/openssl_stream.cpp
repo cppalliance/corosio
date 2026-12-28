@@ -775,6 +775,24 @@ struct openssl_stream_test
         test::testIoAfterFailedHandshakeFails(make_stream);
         test::testPeerIntermediatesNotTrustedLater(make_stream);
         test::testMtls(make_stream);
+        for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+        {
+            test::testSessionResumption(make_stream, make_stream, v);
+            test::testSessionDeclined(make_stream, make_stream, v);
+            test::testSessionNotOffered(make_stream, v);
+            test::testSessionAfterFailure(make_stream, v);
+            test::testSessionLifetime(make_stream, v);
+            test::testSessionWithoutShutdown(make_stream, v);
+            test::testSessionResumptionMtls(make_stream, v);
+            test::testSessionAlpn(make_stream, v);
+            test::testSessionVerifyCallback(make_stream, v);
+            if (openssl_supports_ocsp(tls_role::client) &&
+                openssl_supports_ocsp(tls_role::server))
+                test::testSessionOcspStaple(make_stream, make_stream, v);
+            test::testSessionSharedByThreads(make_stream, v);
+        }
+        test::testSessionVersionChange(
+            make_stream, make_stream, /*falls_back=*/true);
         test::testMoveSemantics(make_stream);
         test::testAbruptClose(make_stream);
         test::testEncryptedKey(make_stream);

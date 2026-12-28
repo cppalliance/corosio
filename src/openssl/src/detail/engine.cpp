@@ -37,6 +37,8 @@
 #endif
 
 #include <cstring>
+#include <memory>
+#include <tuple>
 #include <vector>
 
 namespace boost::corosio {
@@ -606,8 +608,10 @@ ocsp_status_callback(SSL* ssl, void* arg)
     ERR_set_mark();
     int result;
     if (!SSL_is_server(ssl))
-        // OpenSSL calls this only if prepare() asked for a staple.
-        result = staple_is_valid(ssl) ? 1 : 0;
+        // OpenSSL calls this only if prepare() asked for a staple. The
+        // server staples to its certificate, which it does not send when it
+        // resumes a session; the original handshake checked the staple.
+        result = SSL_session_reused(ssl) || staple_is_valid(ssl) ? 1 : 0;
     else if (arg)
         result = give_staple(ssl, *static_cast<std::string const*>(arg));
     else
@@ -705,6 +709,14 @@ public:
         SSL_CTX_set_verify(
             ctx_, verify_mode_flag,
             need_trampoline ? &verify_callback_trampoline : nullptr);
+
+        // A server that verifies its clients needs an ID context, or it fails
+        // any client that offers a session. All contexts can share one, as
+        // each SSL_CTX has its own session cache and ticket keys.
+        static constexpr unsigned char session_id_context[] = "corosio";
+        if (!SSL_CTX_set_session_id_context(
+                ctx_, session_id_context, sizeof(session_id_context)))
+            setup_failed_ = true; // LCOV_EXCL_LINE the ID is short enough
 
         // PKCS#12 bundle: decode cert + key + chain directly into the
         // context. This is an alternative credential source; the PEM/DER
@@ -1249,6 +1261,35 @@ engine::capture_alpn(std::string& out) const
     SSL_get0_alpn_selected(ssl_, &data, &len);
     if (data && len)
         out.assign(reinterpret_cast<char const*>(data), len);
+}
+
+std::shared_ptr<void>
+engine::save_session() const
+{
+    SSL_SESSION* const session = SSL_get0_session(ssl_);
+    if (!session || !SSL_SESSION_is_resumable(session))
+        return {};
+    // A copy, because OpenSSL makes the original unusable if its connection
+    // ends without a close_notify.
+    return std::shared_ptr<SSL_SESSION>(
+        SSL_SESSION_dup(session), &SSL_SESSION_free);
+}
+
+void
+engine::offer_session(void* session)
+{
+    // A copy again, so that this connection cannot make the saved session
+    // unusable in turn.
+    SSL_SESSION* const copy =
+        SSL_SESSION_dup(static_cast<SSL_SESSION*>(session));
+    std::ignore = SSL_set_session(ssl_, copy);
+    SSL_SESSION_free(copy);
+}
+
+bool
+engine::session_reused() const
+{
+    return SSL_session_reused(ssl_) == 1;
 }
 
 engine_result
