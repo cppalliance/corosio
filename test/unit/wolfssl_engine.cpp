@@ -21,6 +21,11 @@
 
 #include "src/wolfssl/src/detail/engine.hpp"
 
+#ifdef BOOST_COROSIO_HAS_OPENSSL
+// Vendor-free, so it can join the real WolfSSL headers here.
+#include "src/openssl/src/detail/engine.hpp"
+#endif
+
 // The engine header is vendor-free; this single-vendor TU pulls in
 // the real headers itself for the native-handle tests (key update).
 // WolfSSL options must precede every other WolfSSL header so feature
@@ -35,6 +40,7 @@
 #include <boost/capy/error.hpp>
 
 #include <atomic>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -579,6 +585,185 @@ struct wolfssl_engine_test
         BOOST_TEST_EQ(r.bytes, 0u);
     }
 
+    /** What a client can resume depends on the WolfSSL build and version.
+
+        The stream tests accept a full handshake from any WolfSSL; this
+        test knows what to expect. The server keeps no session cache, so
+        resuming takes a ticket, also over TLS 1.2.
+    */
+    void testSessionResumption()
+    {
+        for (auto v : {tls_version::tls_1_2, tls_version::tls_1_3})
+        {
+#if defined(HAVE_SESSION_TICKET)
+            bool const resumes = v == tls_version::tls_1_3 ||
+                wolfSSL_lib_version_hex() >= 0x05009006;
+#else
+            bool const resumes = false;
+#endif
+            auto client_ctx = test::make_client_context();
+            auto server_ctx = test::make_server_context();
+            test::require_ok(client_ctx.set_max_protocol_version(v));
+
+            wssl_engine client;
+            wssl_engine server;
+            std::shared_ptr<void> saved;
+            for (bool first : {true, false, false})
+            {
+                client.reset();
+                server.reset();
+                BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+                if (saved)
+                    client.offer_session(saved.get());
+                BOOST_TEST(test::run_engine_handshake(client, server));
+                BOOST_TEST_EQ(client.session_reused(), resumes && !first);
+                BOOST_TEST_EQ(server.session_reused(), resumes && !first);
+
+                // Over TLS 1.3, a session needs a ticket that the client read
+                // from this connection, whether or not the handshake resumed.
+                if (v == tls_version::tls_1_3)
+                    BOOST_TEST(!client.save_session());
+                std::string got;
+                BOOST_TEST(test::engine_send(server, client, "x"));
+                BOOST_TEST(test::engine_recv(client, server, got, 1));
+                saved = client.save_session();
+#if !defined(OPENSSL_EXTRA)
+                // This build cannot tell that a TLS 1.2 session has no ID.
+                if (v == tls_version::tls_1_2)
+                    continue;
+#endif
+                BOOST_TEST_EQ(saved != nullptr, resumes);
+            }
+        }
+#if defined(HAVE_SESSION_TICKET)
+        BOOST_TEST(wolfssl_supports_session_resumption());
+#else
+        BOOST_TEST_EQ(
+            wolfssl_supports_session_resumption(),
+            wolfSSL_lib_version_hex() >= 0x05008000);
+#endif
+    }
+
+#if defined(BOOST_COROSIO_HAS_OPENSSL) && defined(OPENSSL_EXTRA)
+    /** The server decides whether a TLS 1.2 session is too old to resume.
+
+        WolfSSL has a limit of its own, 500 seconds by default. Before 5.9.6,
+        a handshake can fail if the server resumes a session past that limit.
+    */
+    void testOldSession()
+    {
+        if (!wolfssl_supports_session_resumption())
+            return;
+        auto const client_ctx = test::make_client_context();
+        auto server_ctx       = test::make_server_context();
+        test::require_ok(
+            server_ctx.set_max_protocol_version(tls_version::tls_1_2));
+        std::shared_ptr<void> saved;
+        for (bool const resumes : {false, true})
+        {
+            wssl_engine client;
+            detail::openssl::engine server;
+            BOOST_TEST(
+                !client.init(client_ctx, tls_role::client, std::string()));
+            BOOST_TEST(!server.init(server_ctx));
+            if (saved)
+                client.offer_session(saved.get());
+            BOOST_TEST(test::run_engine_handshake(client, server));
+            BOOST_TEST_EQ(client.session_reused(), resumes);
+
+            // OpenSSL forgets a session that does not end with a shutdown.
+            BOOST_TEST(test::run_engine_shutdown(client, server));
+            saved = client.save_session();
+
+            // The next connection finds it an hour older.
+            auto* const session = static_cast<WOLFSSL_SESSION*>(saved.get());
+            std::ignore         = wolfSSL_SESSION_set_time(
+                session, wolfSSL_SESSION_get_time(session) - 3600);
+        }
+    }
+
+#if defined(HAVE_SESSION_TICKET)
+    /** Offering an expired session leaves none to resume over TLS 1.2.
+
+        WolfSSL does not offer it, but puts parts of it into the new one. A
+        handshake that offers the mix can fail.
+    */
+    void testExpiredSession()
+    {
+        auto const client_ctx = test::make_client_context();
+        auto const tls13_ctx  = test::make_server_context();
+        auto tls12_ctx        = test::make_server_context();
+        test::require_ok(
+            tls12_ctx.set_max_protocol_version(tls_version::tls_1_2));
+        wssl_engine client;
+        auto connect = [&](tls_context const& server_ctx, void* offered) {
+            detail::openssl::engine server;
+            client.reset();
+            BOOST_TEST(
+                !client.init(client_ctx, tls_role::client, std::string()));
+            BOOST_TEST(!server.init(server_ctx));
+            if (offered)
+                client.offer_session(offered);
+            bool const connected = test::run_engine_handshake(client, server);
+            // Before 5.9.2, it can fail because the TLS version changed.
+            BOOST_TEST(
+                connected ||
+                (offered && wolfSSL_lib_version_hex() < 0x05009002));
+            if (connected)
+                BOOST_TEST(test::run_engine_shutdown(client, server));
+            return client.save_session();
+        };
+
+        auto const saved = connect(tls13_ctx, nullptr);
+        BOOST_TEST(saved);
+        std::ignore = wolfSSL_SESSION_set_time(
+            static_cast<WOLFSSL_SESSION*>(saved.get()), 0);
+        BOOST_TEST(!connect(tls12_ctx, saved.get()));
+        BOOST_TEST(connect(tls12_ctx, nullptr));
+    }
+#endif
+#endif
+
+    /** A connection that failed leaves no session to resume.
+
+        RFC 5246 section 7.2.2 has a client forget it.
+    */
+    void testFailedConnectionHasNoSession()
+    {
+        for (auto op : {engine_op::read, engine_op::shutdown})
+        {
+            // Before 5.9.6, wolfSSL_shutdown does not report a bad record.
+            if (op == engine_op::shutdown &&
+                wolfSSL_lib_version_hex() < 0x05009006)
+                continue;
+            auto client_ctx = test::make_client_context();
+            auto server_ctx = test::make_server_context();
+            wssl_engine client;
+            wssl_engine server;
+            BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+            BOOST_TEST(test::run_engine_handshake(client, server));
+            std::string got;
+            BOOST_TEST(test::engine_send(server, client, "x"));
+            BOOST_TEST(test::engine_recv(client, server, got, 1));
+#if defined(HAVE_SESSION_TICKET)
+            BOOST_TEST(client.save_session());
+#endif
+
+            char buf[64] = {};
+            BOOST_TEST(!server.perform(engine_op::write, buf, sizeof(buf)).ec);
+            std::vector<unsigned char> wire(server.pending_output());
+            BOOST_TEST_EQ(
+                server.get_output(wire.data(), wire.size()), wire.size());
+            wire.back() ^= 0x5a;
+            if (op == engine_op::shutdown)
+                BOOST_TEST(!client.perform(op, nullptr, 0).ec);
+            BOOST_TEST_EQ(
+                client.put_input(wire.data(), wire.size()), wire.size());
+            BOOST_TEST(client.perform(op, buf, sizeof(buf)).ec);
+            BOOST_TEST(!client.save_session());
+        }
+    }
+
     void testPartialPutInputNoLoss()
     {
         auto client_ctx = test::make_client_context();
@@ -859,6 +1044,14 @@ struct wolfssl_engine_test
         testKeyUpdateDuringPartiallyOccupiedStagingWriteNoDuplication();
         testTruncatedRecordWaitsForInput();
         testCorruptRecordMapsError();
+        testSessionResumption();
+#if defined(BOOST_COROSIO_HAS_OPENSSL) && defined(OPENSSL_EXTRA)
+        testOldSession();
+#if defined(HAVE_SESSION_TICKET)
+        testExpiredSession();
+#endif
+#endif
+        testFailedConnectionHasNoSession();
         testPartialPutInputNoLoss();
         testWriteImplicitHandshakeNeedsRead();
         testShutdownWantWrite();

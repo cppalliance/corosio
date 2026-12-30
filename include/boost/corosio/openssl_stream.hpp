@@ -14,6 +14,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/tls_context.hpp>
+#include <boost/corosio/tls_session.hpp>
 #include <boost/corosio/tls_stream.hpp>
 #include <boost/capy/concept/stream.hpp>
 #include <boost/capy/io/any_stream.hpp>
@@ -179,9 +180,9 @@ public:
 
         Clears internal buffers and session data so the stream
         can perform a new handshake on the same underlying
-        connection. The previous session is discarded and never
-        resumed, so a handshake after `reset()` is always a full
-        handshake.
+        connection. The previous session is discarded. The next
+        handshake is a full handshake, unless `set_session()`
+        provided a session to resume.
 
         @pre No TLS operation may be in progress on this stream.
 
@@ -209,6 +210,18 @@ public:
 
     /// Return the ALPN protocol negotiated during the handshake, or empty.
     std::string_view alpn_protocol() const noexcept override;
+
+    /// Return the TLS session for a later connection to resume, or empty.
+    tls_session session() const override;
+
+    /** Offer a saved session in the next handshake.
+
+        @param saved The session to offer, or an empty handle to offer none.
+    */
+    void set_session(tls_session saved) override;
+
+    /// Return `true` if the last handshake resumed a session.
+    bool session_reused() const noexcept override;
 
 protected:
     /// @copydoc tls_stream::do_read_some
@@ -256,6 +269,30 @@ private:
         `"corosio.openssl"`.
 */
 BOOST_COROSIO_DECL std::error_category const& openssl_category() noexcept;
+
+/** Report whether OpenSSL supports OCSP stapling in a role.
+
+    Both roles need an OpenSSL built without the `no-ocsp` option. A
+    server also needs a version other than 3.6.0. Over TLS 1.3 that
+    version adds an empty response to each intermediate certificate it
+    sends, which clients such as GnuTLS and BoringSSL reject.
+
+    Where a role is not supported, a client that requires a staple, or a
+    server that has one to staple, fails the handshake with
+    `std::errc::function_not_supported`. The handshake never proceeds
+    without the staple or the check that was configured.
+
+    The build option is that of the OpenSSL that Corosio was compiled
+    against. The version is that of the OpenSSL loaded at run time.
+
+    @param role The handshake role to query.
+
+    @return `true` if OCSP stapling is supported in @p role.
+
+    @see @ref tls_context::set_ocsp_staple,
+        @ref tls_context::set_require_ocsp_staple
+*/
+BOOST_COROSIO_DECL bool openssl_supports_ocsp(tls_role role) noexcept;
 
 } // namespace boost::corosio
 

@@ -305,4 +305,24 @@ tls_context::set_revocation_policy(tls_revocation_policy policy)
     mutable_impl().revocation = policy;
 }
 
+std::error_code
+tls_context::set_ocsp_staple(std::string_view response)
+{
+    // OpenSSL clients refuse a TLS 1.2 status message of more than
+    // SSL3_RT_MAX_PLAIN_LENGTH, 16384 bytes, 4 of which hold the type and
+    // length. The limit is the peer's, so it applies to every backend.
+    constexpr std::size_t max_ocsp_staple = 16384 - 4;
+    if (response.size() > max_ocsp_staple)
+        return std::make_error_code(std::errc::value_too_large);
+    // See the note in use_pkcs12.
+    mutable_impl().ocsp_staple.assign(response.data(), response.size());
+    return {};
+}
+
+void
+tls_context::set_require_ocsp_staple(bool require)
+{
+    mutable_impl().require_ocsp_staple = require;
+}
+
 } // namespace boost::corosio

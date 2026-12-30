@@ -17,6 +17,7 @@
 #include "src/tls/detail/engine_types.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -188,6 +189,33 @@ public:
         @param out Receives the selected protocol.
     */
     void capture_alpn(std::string& out) const;
+
+    /// Identify the backend and the TLS context; null before `init`.
+    void const* native_context() const noexcept
+    {
+        return nc_;
+    }
+
+    /** Copy the current session, for a later handshake to resume.
+
+        @return The `SSL_SESSION`, or null when the server gave none that
+        can be resumed.
+    */
+    std::shared_ptr<void> save_session() const;
+
+    /** Offer a saved session in the client handshake about to start.
+
+        Best effort: on failure the handshake is a full one. Skips the
+        certificate and hostname checks if the server accepts, so the
+        caller must know that the original handshake made the same ones.
+
+        @param session A session from `save_session()` of an engine with
+        the same `native_context()`.
+    */
+    void offer_session(void* session);
+
+    /// Check whether the completed handshake resumed a session.
+    bool session_reused() const;
 
     /** Run one synchronous engine step and map its outcome.
 

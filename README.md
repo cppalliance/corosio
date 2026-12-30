@@ -37,6 +37,7 @@ target_link_libraries(my_app Boost::corosio)
 - CMake 3.14 or later
 - C++20 compiler (GCC 12+, Clang 17+, MSVC 14.44+)
 - Ninja (recommended) or other CMake generator
+- For TLS (optional): OpenSSL 1.1.1c or later, or WolfSSL 5.7.0 or later
 
 ## License
 

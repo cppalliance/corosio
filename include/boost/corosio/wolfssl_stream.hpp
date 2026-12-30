@@ -14,6 +14,7 @@
 
 #include <boost/corosio/detail/config.hpp>
 #include <boost/corosio/tls_context.hpp>
+#include <boost/corosio/tls_session.hpp>
 #include <boost/corosio/tls_stream.hpp>
 #include <boost/capy/concept/stream.hpp>
 #include <boost/capy/io/any_stream.hpp>
@@ -178,9 +179,9 @@ public:
 
         Clears internal buffers and session data so the stream
         can perform a new handshake on the same underlying
-        connection. The previous session is discarded and never
-        resumed, so a handshake after `reset()` is always a full
-        handshake.
+        connection. The previous session is discarded. The next
+        handshake is a full handshake, unless `set_session()`
+        provided a session to resume.
 
         @pre No TLS operation may be in progress on this stream.
     */
@@ -204,6 +205,18 @@ public:
 
     /// Return the ALPN protocol negotiated during the handshake, or empty.
     std::string_view alpn_protocol() const noexcept override;
+
+    /// Return the TLS session for a later connection to resume, or empty.
+    tls_session session() const override;
+
+    /** Offer a saved session in the next handshake.
+
+        @param saved The session to offer, or an empty handle to offer none.
+    */
+    void set_session(tls_session saved) override;
+
+    /// Return `true` if the last handshake resumed a session.
+    bool session_reused() const noexcept override;
 
 protected:
     /// @copydoc tls_stream::do_read_some
@@ -284,9 +297,11 @@ BOOST_COROSIO_DECL bool wolfssl_supports_alpn() noexcept;
 
 /** Report whether this WolfSSL build can check certificate revocation.
 
-    CRL checking requires a WolfSSL built with `HAVE_CRL`. On a build
-    without it, a revocation policy other than `disabled` fails the
-    handshake with `std::errc::function_not_supported` rather than
+    CRL checking requires WolfSSL 5.7.4 or later, built with `HAVE_CRL`.
+    Both the WolfSSL that Corosio was compiled against and the one loaded
+    at run time must be that recent.
+    On any other build, a revocation policy other than `disabled` fails
+    the handshake with `std::errc::function_not_supported` rather than
     silently skipping revocation.
 
     @return `true` if revocation checking is supported by this build.
@@ -294,6 +309,59 @@ BOOST_COROSIO_DECL bool wolfssl_supports_alpn() noexcept;
     @see @ref tls_context::add_crl, @ref tls_context::set_revocation_policy
 */
 BOOST_COROSIO_DECL bool wolfssl_supports_crl() noexcept;
+
+/** Report whether this WolfSSL build supports OCSP stapling in a role.
+
+    Both roles need WolfSSL 5.9.4 or later, built with `HAVE_OCSP` and
+    `HAVE_CERTIFICATE_STATUS_REQUEST`.
+
+    A client that requires a staple also needs a build that checks the
+    staple in full. `WOLFSSL_NO_OCSP_ISSUER_CHECK`,
+    `WOLFSSL_NO_OCSP_DATE_CHECK` and `NO_ASN_TIME_CHECK` each drop a check.
+    WolfSSL's options for Apache httpd set the first.
+
+    Neither role is supported if the WolfSSL loaded at run time is older
+    than the one that Corosio was compiled against.
+
+    Where a role is not supported, a handshake in that role that would use
+    stapling fails with `std::errc::function_not_supported`.
+
+    @warning Corosio reads the build options from `wolfssl/options.h`. That
+        file does not list an option passed to WolfSSL's own build by
+        other means, such as `CMAKE_C_FLAGS`. Define such an option when
+        you compile Corosio too. Otherwise this function may return `true`
+        for a WolfSSL that does not check who signed a staple or whether
+        it is current.
+
+    @param role The handshake role to query.
+
+    @return `true` if this build supports OCSP stapling in @p role.
+
+    @see @ref tls_context::set_ocsp_staple,
+        @ref tls_context::set_require_ocsp_staple
+*/
+BOOST_COROSIO_DECL bool wolfssl_supports_ocsp(tls_role role) noexcept;
+
+/** Report whether this WolfSSL build can resume client sessions.
+
+    Before WolfSSL 5.8.0, this needs a build with `HAVE_SESSION_TICKET`.
+    Without it, `session()` returns an empty handle and `set_session()` has
+    no effect. Each handshake is then a full one.
+
+    On a supported build, the session's protocol version decides how it can
+    be resumed:
+
+    @li Over TLS 1.3, only by ticket. WolfSSL must be built with
+        `HAVE_SESSION_TICKET`.
+    @li Over TLS 1.2, by session ID. WolfSSL 5.9.6 and later, built with
+        `HAVE_SESSION_TICKET`, can also use a ticket. Earlier versions do
+        not, because a handshake can fail if the server declines one.
+
+    @return `true` if a client can resume sessions on this build.
+
+    @see @ref tls_stream::session, @ref tls_stream::set_session
+*/
+BOOST_COROSIO_DECL bool wolfssl_supports_session_resumption() noexcept;
 
 /** Report whether this WolfSSL build can verify IP-literal hostnames.
 
