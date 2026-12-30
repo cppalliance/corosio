@@ -3085,7 +3085,7 @@ struct resumption_round
         BOOST_TEST(!server_session);
     }
 
-    /// Expect the client to reject the server in a full handshake.
+    /// Expect the client's handshake to fail, and to resume nothing.
     void expect_rejected() const
     {
         BOOST_TEST(client_ec != std::error_code());
@@ -3322,22 +3322,53 @@ testSessionAfterFailure(StreamFactory make_stream, tls_version v)
 {
     auto client_ctx = make_client_context();
     require_ok(client_ctx.set_max_protocol_version(v));
+    tcp_socket* client_socket = nullptr;
+    auto make_client          = [&](tcp_socket& s, tls_context const& ctx) {
+        client_socket = &s;
+        return make_stream(s, ctx);
+    };
     auto connect = [&](tls_context const& server_ctx, tls_session const& saved,
                        std::string_view hostname = "www.example.com") {
         return run_resumption_round(
-            client_ctx, server_ctx, make_stream, make_stream, saved, hostname);
+            client_ctx, server_ctx, make_client, make_stream, saved, hostname);
     };
     auto const server_ctx = make_server_context();
     tls_context const no_certificate;
-    auto const saved = connect(server_ctx, {}).session;
+
+    // Keep the stream, to ask it for its session again.
+    io_context ioc;
+    auto [m1, m2] = must(corosio::test::make_mocket_pair(ioc));
+    auto client   = make_stream(m1, client_ctx);
+    auto server   = make_stream(m2, server_ctx);
+    client.set_hostname("www.example.com");
+    hostname_test_detail::run_hostname_round(ioc, client, server, m1, m2, true);
+    auto const saved = client.session();
     bool const has   = static_cast<bool>(saved);
 
     // This handshake does not offer it, because of the hostname.
     connect(no_certificate, saved, "api.example.com").expect_rejected();
-    connect(server_ctx, saved).expect_ok(has);
+    auto const resumed = connect(server_ctx, saved);
+    resumed.expect_ok(has);
 
     connect(no_certificate, saved).expect_rejected();
     connect(server_ctx, saved).expect_ok(false);
+
+    // The same goes for every session that relies on the same checks.
+    BOOST_TEST(!client.session());
+    connect(server_ctx, resumed.session).expect_ok(false);
+
+    // A handshake whose last flight the client cannot send fails too.
+    bool cut     = false;
+    auto cut_ctx = make_server_context();
+    cut_ctx.set_servername_callback([&](std::string_view) -> bool {
+        if (cut)
+            BOOST_TEST(!client_socket->shutdown(shutdown_send));
+        return true;
+    });
+    auto const first = connect(cut_ctx, {});
+    first.expect_ok(false);
+    cut = true;
+    connect(cut_ctx, first.session).expect_rejected();
 }
 
 /** A server that changed its TLS version costs one attempt at most.
@@ -3403,10 +3434,14 @@ testSessionLifetime(StreamFactory make_stream, tls_version v)
         BOOST_TEST(!client.session());
         BOOST_TEST(!client.session_reused());
 
-        // The client reads nothing but the shutdown.
+        // The client reads nothing but the shutdown. That gives it a session
+        // if reading data does.
         connect();
-        saved          = client.session();
-        bool const has = static_cast<bool>(saved);
+        saved           = client.session();
+        bool const has  = static_cast<bool>(saved);
+        auto const echo = run_resumption_round(
+            client_ctx, make_server_context(), make_stream, make_stream);
+        BOOST_TEST_EQ(has, static_cast<bool>(echo.session));
         BOOST_TEST(!client.session_reused());
         client.reset();
         BOOST_TEST(!client.session());
@@ -3466,9 +3501,12 @@ testSessionWithoutShutdown(StreamFactory make_stream, tls_version v)
         saved = r.session;
     }
 
-    // A connection does not change the session it offers.
-    bool const has = static_cast<bool>(saved);
-    BOOST_TEST_EQ(connect(saved, resumption_end::drop).client_reused, has);
+    // A connection does not change the session it offers. Over TLS 1.3, one
+    // that reads nothing has no session of its own.
+    bool const has     = static_cast<bool>(saved);
+    auto const dropped = connect(saved, resumption_end::drop);
+    BOOST_TEST_EQ(dropped.client_reused, has);
+    BOOST_TEST(!dropped.session || v == tls_version::tls_1_2);
     connect(saved, resumption_end::close).expect_ok(has);
 }
 

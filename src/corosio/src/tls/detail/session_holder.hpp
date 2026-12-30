@@ -22,13 +22,12 @@ namespace boost::corosio {
 
 namespace detail {
 
-/** A client session saved for a later handshake to resume.
+/** The full handshake that a client's sessions come from.
 
     A resumed handshake shows no certificate, so it relies on the checks
-    of the handshake that created the session. The native context and the
-    hostname identify those checks.
+    of this one. The native context and the hostname identify those checks.
 */
-struct session_holder
+struct session_origin
 {
     /// Keeps `native_context` alive, so that no other can take its address.
     tls_context context;
@@ -36,27 +35,21 @@ struct session_holder
     /// The engine's native context, unique to a backend and a `tls_context`.
     void const* native_context;
 
-    /// The TLS library's own session object.
-    std::shared_ptr<void> native;
-
     /// The hostname that the server's certificate was checked against.
     std::string hostname;
 
-    /// Set when a handshake that offered this session failed.
+    /// Set when a handshake that offered one of the sessions failed.
     mutable std::atomic<bool> failed{false};
+};
 
-    /// Construct from what an engine saved and the checks it passed.
-    session_holder(
-        tls_context context_,
-        void const* native_context_,
-        std::shared_ptr<void> native_,
-        std::string hostname_)
-        : context(std::move(context_))
-        , native_context(native_context_)
-        , native(std::move(native_))
-        , hostname(std::move(hostname_))
-    {
-    }
+/// A client session saved for a later handshake to resume.
+struct session_holder
+{
+    /// The full handshake that the session comes from.
+    std::shared_ptr<session_origin const> origin;
+
+    /// The TLS library's own session object.
+    std::shared_ptr<void> native;
 };
 
 /// Give the drivers access to the session behind a public handle.

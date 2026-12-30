@@ -420,9 +420,10 @@ public:
         role. Until then it persists across `reset()`.
 
         If a handshake that offers a session fails, no stream offers that
-        session again, so a retry makes a full handshake. On WolfSSL, such a
-        handshake can fail because the server no longer supports the
-        session's TLS version or key exchange group.
+        session again, or another that relies on the same checks. A retry
+        therefore makes a full handshake. On WolfSSL, such a handshake can
+        fail because the server now uses another TLS version, cipher suite or
+        key exchange group.
 
         @param saved The session to offer, or an empty handle to offer none.
 
@@ -431,6 +432,7 @@ public:
 
         @see @ref session, @ref session_reused
     */
+    // NOLINTNEXTLINE(performance-unnecessary-value-param) — overrides keep it
     virtual void set_session([[maybe_unused]] tls_session saved) {}
 
     /** Report whether the last handshake resumed a session.

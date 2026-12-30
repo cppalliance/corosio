@@ -14,7 +14,6 @@
 
 #include "../doc_warnings.hpp"
 
-#include <boost/corosio/tls_context.hpp>
 #include <boost/corosio/tls_session.hpp>
 #include <boost/corosio/tls_stream.hpp>
 

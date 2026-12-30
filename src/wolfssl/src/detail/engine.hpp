@@ -102,6 +102,11 @@ class BOOST_COROSIO_DECL engine
     // one with this connection's secret, which the server would reject.
     bool resumable_ = false;
 
+    // WolfSSL did not offer the session it was given, because it has
+    // expired, but put parts of it into this connection's session. Over
+    // TLS 1.2 they stay there, and a handshake that offers the mix can fail.
+    bool refused_ = false;
+
     static int recv_callback(WOLFSSL*, char* buf, int sz, void* ctx);
     static int send_callback(WOLFSSL*, char* buf, int sz, void* ctx);
     static int

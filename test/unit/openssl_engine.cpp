@@ -446,6 +446,100 @@ struct openssl_engine_test
 #endif
     }
 
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+    /** A WolfSSL client can connect again after it got a large ticket.
+
+        Before 5.7.6, a handshake that offers a TLS 1.3 ticket of more than
+        1536 bytes fails. A client certificate can make a ticket that large.
+    */
+    void testLargeTicket()
+    {
+        auto const client_ctx = test::make_client_context();
+        auto const server_ctx = test::make_server_context();
+        auto enlarge          = [](SSL* ssl, void*) {
+            static constexpr char data[2000] = {};
+            return SSL_SESSION_set1_ticket_appdata(
+                SSL_get0_session(ssl), data, sizeof(data));
+        };
+        std::shared_ptr<void> saved;
+        for (int i = 0; i < 2; ++i)
+        {
+            detail::wolfssl::engine client;
+            ossl_engine server;
+            BOOST_TEST(
+                !client.init(client_ctx, tls_role::client, std::string()));
+            BOOST_TEST(!server.init(server_ctx));
+            SSL_CTX_set_session_ticket_cb(
+                SSL_get_SSL_CTX(server.native_handle()), enlarge, nullptr,
+                nullptr);
+            if (saved)
+                client.offer_session(saved.get());
+            BOOST_TEST(test::run_engine_handshake(client, server));
+            BOOST_TEST_EQ(client.session_reused(), saved != nullptr);
+            std::string got;
+            BOOST_TEST(test::engine_send(server, client, "x"));
+            BOOST_TEST(test::engine_recv(client, server, got, 1));
+            saved = client.save_session();
+        }
+    }
+#endif
+
+    /** A resumed TLS 1.3 client gets a new ticket, but not more time.
+
+        The server does not check that client's certificate again, so all its
+        tickets must expire when the first one does, after two hours.
+    */
+    void testTicketLifetime()
+    {
+        constexpr unsigned long hour = 3600;
+        auto const client_ctx        = test::make_client_context();
+        auto const server_ctx        = test::make_server_context();
+        std::shared_ptr<void> saved;
+        for (bool const resumes : {false, true, true, false})
+        {
+            ossl_engine client;
+            ossl_engine server;
+            BOOST_TEST(init_pair(client, server, client_ctx, server_ctx));
+            if (saved)
+                client.offer_session(saved.get());
+            else
+                // The next connection will use another key exchange group.
+                // OpenSSL 3 then replaces the session that its client offers.
+                SSL_set1_groups_list(server.native_handle(), "P-384");
+            if (resumes)
+            {
+                // Let an hour pass between the ticket that the server accepts
+                // and the one that it sends: move back the expiry that the
+                // accepted one carries.
+                client.perform(engine_op::handshake_client, nullptr, 0);
+                test::shuttle_bytes(client, server);
+                server.perform(engine_op::handshake_server, nullptr, 0);
+                void* expiry     = nullptr;
+                std::size_t size = 0;
+                std::ignore      = SSL_SESSION_get0_ticket_appdata(
+                    SSL_get0_session(server.native_handle()), &expiry, &size);
+                if (BOOST_TEST(size == sizeof(std::time_t)))
+                    *static_cast<std::time_t*>(expiry) -= hour;
+            }
+            BOOST_TEST(test::run_engine_handshake(client, server));
+            BOOST_TEST_EQ(server.session_reused(), resumes);
+
+            // The client receives a ticket when it reads. Until then it has
+            // none to save, not even the one that it offered.
+            BOOST_TEST(!client.save_session());
+            std::string got;
+            BOOST_TEST(test::engine_send(server, client, "x"));
+            BOOST_TEST(test::engine_recv(client, server, got, 1));
+            saved = client.save_session();
+            if (!BOOST_TEST(saved != nullptr))
+                return;
+            BOOST_TEST(
+                SSL_SESSION_get_ticket_lifetime_hint(
+                    static_cast<SSL_SESSION*>(saved.get())) <=
+                (resumes ? hour : 2 * hour));
+        }
+    }
+
     void testPartialPutInputNoLoss()
     {
         auto client_ctx = test::make_client_context();
@@ -1138,6 +1232,10 @@ struct openssl_engine_test
         testTruncatedRecordWaitsForInput();
         testCorruptRecordMapsError();
         testServerWithoutSessions();
+#ifdef BOOST_COROSIO_HAS_WOLFSSL
+        testLargeTicket();
+#endif
+        testTicketLifetime();
         testPartialPutInputNoLoss();
         testDerCertificateAndKey();
         testPasswordTruncation();

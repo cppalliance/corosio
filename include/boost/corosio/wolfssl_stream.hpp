@@ -354,8 +354,8 @@ BOOST_COROSIO_DECL bool wolfssl_supports_ocsp(tls_role role) noexcept;
     @li Over TLS 1.3, only by ticket. WolfSSL must be built with
         `HAVE_SESSION_TICKET`.
     @li Over TLS 1.2, by session ID. WolfSSL 5.9.6 and later, built with
-        `HAVE_SESSION_TICKET`, can also use a ticket. In earlier versions
-        the handshake fails if the server declines one.
+        `HAVE_SESSION_TICKET`, can also use a ticket. Earlier versions do
+        not, because a handshake can fail if the server declines one.
 
     @return `true` if a client can resume sessions on this build.
 

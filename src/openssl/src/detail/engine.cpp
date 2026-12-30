@@ -37,6 +37,7 @@
 #endif
 
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <tuple>
 #include <vector>
@@ -621,6 +622,42 @@ ocsp_status_callback(SSL* ssl, void* arg)
 }
 #endif
 
+// Make a resumed client's new TLS 1.3 ticket expire when its first one does.
+//
+// A server does not check the certificate of a client that resumes. OpenSSL
+// gives each new ticket a new lifetime, so that client could resume without
+// end. RFC 8446 section 4.6.1 recommends a limit.
+static int
+session_ticket_callback(SSL* ssl, void* /* arg */)
+{
+    // A TLS 1.2 session keeps its lifetime. It can also be in the session
+    // cache, where other connections use it, so do not write to it.
+    if (SSL_version(ssl) != TLS1_3_VERSION)
+        return 1;
+
+    // The first ticket carries its expiry, which OpenSSL copies to the new
+    // session of each connection that resumes.
+    SSL_SESSION* const session = SSL_get0_session(ssl);
+    std::time_t const now      = std::time(nullptr);
+    std::time_t expiry         = now + SSL_SESSION_get_timeout(session);
+    void* data                 = nullptr;
+    std::size_t size           = 0;
+    std::ignore = SSL_SESSION_get0_ticket_appdata(session, &data, &size);
+    if (size != sizeof(expiry))
+        return SSL_SESSION_set1_ticket_appdata(
+            session, &expiry, sizeof(expiry));
+
+    std::memcpy(&expiry, data, sizeof(expiry));
+    if (expiry > now)
+        return SSL_SESSION_set_timeout(
+                   session, static_cast<long>(expiry - now)) == 1;
+
+    // The first ticket expired during this handshake. OpenSSL cannot send a
+    // timeout of 0, so have the server decline the new ticket for its context.
+    static constexpr unsigned char expired[] = "expired";
+    return SSL_SESSION_set1_id_context(session, expired, sizeof(expired));
+}
+
 class openssl_native_context : public native_context_base
 {
 public:
@@ -717,6 +754,8 @@ public:
         if (!SSL_CTX_set_session_id_context(
                 ctx_, session_id_context, sizeof(session_id_context)))
             setup_failed_ = true; // LCOV_EXCL_LINE the ID is short enough
+        SSL_CTX_set_session_ticket_cb(
+            ctx_, &session_ticket_callback, nullptr, nullptr);
 
         // PKCS#12 bundle: decode cert + key + chain directly into the
         // context. This is an alternative credential source; the PEM/DER
@@ -1310,6 +1349,12 @@ engine::perform(engine_op op, void* data, std::size_t len)
     {
     case engine_op::handshake_client:
         ret = SSL_connect(ssl_);
+        // Over TLS 1.3, a client should offer each session only once. A
+        // resumed connection keeps the one it offered until the server sends
+        // another, so mark it as not resumable.
+        if (ret == 1 && session_reused() && SSL_version(ssl_) == TLS1_3_VERSION)
+            std::ignore =
+                SSL_CTX_remove_session(nc_->ctx_, SSL_get0_session(ssl_));
         break;
     case engine_op::handshake_server:
         ret = SSL_accept(ssl_);

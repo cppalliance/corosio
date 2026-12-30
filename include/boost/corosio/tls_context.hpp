@@ -761,6 +761,10 @@ public:
         Controls whether and how peer certificates are verified during
         the TLS handshake.
 
+        A handshake that resumes a session does not verify the peer's
+        certificate again, on a client or a server. Servers resume sessions
+        without any configuration. See @ref tls_stream::set_session.
+
         @param mode The verification mode to use.
 
         @return Success. The mode is recorded and applied when the native
@@ -1053,6 +1057,9 @@ public:
         @ref set_revocation_policy. The policy applies to the
         certificates as usual, but not to the staple's signer: a
         responder that a loaded CRL revokes can still sign one.
+
+        A handshake that resumes a session needs no staple. See
+        @ref tls_stream::set_session.
 
         @param require `true` to require a valid staple. The default,
             `false`, neither asks for nor checks a staple.

@@ -642,6 +642,10 @@ The session of a resumed connection relies on those same checks, so a client
 that always resumes never checks the server again. To check it, connect
 without a session from time to time.
 
+An OpenSSL server stops resuming a client two hours after the full handshake
+that checked its certificate. A WolfSSL server has no such limit. To make a
+server check all its clients again, give it a new cpp:tls_context[].
+
 Over TLS 1.3, offer each session only once, as the example does. Someone who
 observes the network can link the connections that offer the same session.
 
@@ -656,10 +660,14 @@ resume at all.
 * A client resumes a TLS 1.2 session by its ID. If the server supports only
   tickets, the client needs WolfSSL 5.9.6 or later, built with
   `HAVE_SESSION_TICKET`.
+* Without `OPENSSL_EXTRA`, `session()` returns a handle for each TLS 1.2
+  connection, even if the server provides no session to resume. The next
+  handshake is then a full one.
 * A handshake that offers a TLS 1.2 session can be limited to TLS 1.2, even if
-  the server also supports TLS 1.3.
-* A handshake that offers a session can fail if the server no longer supports
-  the session's TLS version or key exchange group.
+  the server also supports TLS 1.3. A client that offers its last session each
+  time then stays on TLS 1.2, until it connects without one.
+* A handshake that offers a session can fail if the server now uses another TLS
+  version, cipher suite or key exchange group.
 ====
 
 == Plain and Encrypted Connections
@@ -706,6 +714,9 @@ For client certificate authentication:
 ----
 include::example$snippets/4l_tls.cpp[tag=mtls_server,indent=0]
 ----
+
+The server does not check the certificate again when the client
+<<session-resumption,resumes a session>>.
 
 === Client Side
 

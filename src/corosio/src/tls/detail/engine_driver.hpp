@@ -30,7 +30,6 @@
 #include <cstring>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -204,9 +203,10 @@ class engine_driver
     // Set via set_session(); the next handshake takes it.
     tls_session next_session_;
 
-    // The hostname that the last handshake checked, if that handshake
-    // succeeded as a client; a session saved from it is good for no other.
-    std::optional<std::string> checked_hostname_;
+    // Where this connection's sessions come from, if the last handshake
+    // succeeded as a client. A resumed connection has the origin of the
+    // session it resumed, because it relies on the same checks.
+    std::shared_ptr<session_origin const> session_origin_;
 
     // The last handshake succeeded by resuming a session.
     bool session_reused_ = false;
@@ -589,15 +589,15 @@ public:
     /// Return the session for a later handshake to resume, if any.
     tls_session session() const
     {
-        if (!checked_hostname_)
+        if (!session_origin_ ||
+            session_origin_->failed.load(std::memory_order_relaxed))
             return {};
         auto native = eng_.save_session();
         if (!native)
             return {};
         return tls_session_access::make(
             std::make_shared<session_holder const>(
-                ctx_, eng_.native_context(), std::move(native),
-                *checked_hostname_));
+                session_origin_, std::move(native)));
     }
 
     /// Set the session that the next client handshake offers.
@@ -620,7 +620,7 @@ public:
         out_len_ = 0;
 
         alpn_selected_.clear();
-        checked_hostname_.reset();
+        session_origin_.reset();
         session_reused_   = false;
         pending_flush_ec_ = {};
         handshake_ec_     = {};
@@ -812,14 +812,15 @@ public:
     capy::task<capy::results<>> do_handshake(tls_role role)
     {
         // Taken, so that no later handshake offers it.
-        tls_session const saved       = std::exchange(next_session_, {});
-        session_holder const* offered = nullptr;
+        tls_session const saved = std::exchange(next_session_, {});
+        std::shared_ptr<session_origin const> offered;
         auto [ec] = co_await handshake_loop(role, saved, offered);
         if (ec)
         {
             handshake_ec_ = ec;
-            // The server may fail each handshake that offers this session.
-            // RFC 5077 section 3.2 also has clients delete such a ticket.
+            // The server may fail each handshake that offers this session, or
+            // another from the same origin. RFC 5077 section 3.2 also has
+            // clients delete such a ticket.
             if (offered)
                 offered->failed.store(true, std::memory_order_relaxed);
         }
@@ -827,22 +828,24 @@ public:
     }
 
     // Offer the session if a resumed handshake may rely on its checks.
-    // Return its holder, or null if it was not offered.
-    session_holder const* offer_session(
+    // Return its origin, or null if it was not offered.
+    std::shared_ptr<session_origin const> offer_session(
         tls_session const& saved, tls_role role, std::string const& hostname)
     {
         auto const* holder = tls_session_access::get(saved);
         if (!holder || role != tls_role::client ||
-            holder->native_context != eng_.native_context() ||
-            holder->hostname != hostname ||
-            holder->failed.load(std::memory_order_relaxed))
+            holder->origin->native_context != eng_.native_context() ||
+            holder->origin->hostname != hostname ||
+            holder->origin->failed.load(std::memory_order_relaxed))
             return nullptr;
         eng_.offer_session(holder->native.get());
-        return holder;
+        return holder->origin;
     }
 
     capy::task<capy::results<>> handshake_loop(
-        tls_role role, tls_session const& saved, session_holder const*& offered)
+        tls_role role,
+        tls_session const& saved,
+        std::shared_ptr<session_origin const>& offered)
     {
         // Refuse the handshake while the engine's configuration is
         // unusable, before consuming any per-connection state.
@@ -894,7 +897,10 @@ public:
                 {
                     session_reused_ = eng_.session_reused();
                     if (role == tls_role::client)
-                        checked_hostname_ = hostname;
+                        session_origin_ = session_reused_
+                            ? offered
+                            : std::make_shared<session_origin const>(
+                                  ctx_, eng_.native_context(), hostname);
                 }
                 co_return {ec};
             }

@@ -806,8 +806,15 @@ public:
                 wolfSSL_CTX_set_session_cache_mode(
                     server_ctx_, WOLFSSL_SESS_CACHE_OFF);
 
+            // Let the server decide how old a TLS 1.2 session can be: raise
+            // WolfSSL's limit from 500 seconds to a year. Before 5.9.6, a
+            // handshake can fail if the server resumes a session past it.
+            if (client_ctx_)
+                std::ignore =
+                    wolfSSL_CTX_set_timeout(client_ctx_, 365 * 24 * 60 * 60);
+
 #if defined(HAVE_SESSION_TICKET)
-            // Ask for TLS 1.2 tickets. Before 5.9.6, a handshake fails if
+            // Ask for TLS 1.2 tickets. Before 5.9.6, a handshake can fail if
             // the server declines one, so those versions resume TLS 1.2
             // sessions by ID only. TLS 1.3 tickets need no request.
             if (client_ctx_ && wolfSSL_lib_version_hex() >= 0x05009006)
@@ -1022,8 +1029,7 @@ engine::init(tls_context const& ctx, tls_role role, std::string const& hostname)
     wolfSSL_SetIOWriteCtx(ssl_, this);
 
 #if defined(HAVE_SESSION_TICKET)
-    if (role == tls_role::client)
-        wolfSSL_set_SessionTicket_cb(ssl_, &engine::ticket_callback, this);
+    wolfSSL_set_SessionTicket_cb(ssl_, &engine::ticket_callback, this);
 #endif
 
     // Verify callback handling.
@@ -1222,6 +1228,7 @@ engine::reset()
     received_close_notify_ = false;
     shutdown_dropped_data_ = false;
     resumable_             = false;
+    refused_               = false;
 }
 
 void
@@ -1237,9 +1244,11 @@ engine::capture_alpn([[maybe_unused]] std::string& out) const
 }
 
 int
-engine::ticket_callback(WOLFSSL*, unsigned char const*, int, void* ctx)
+engine::ticket_callback(WOLFSSL*, unsigned char const*, int sz, void* ctx)
 {
-    static_cast<engine*>(ctx)->resumable_ = true;
+    // Before 5.7.6, a handshake that offers a larger TLS 1.3 ticket fails.
+    static_cast<engine*>(ctx)->resumable_ =
+        sz <= 1536 || wolfSSL_lib_version_hex() >= 0x05007006;
     return 0;
 }
 
@@ -1248,20 +1257,18 @@ engine::save_session() const
 {
     if (!resumable_ || !wolfssl_supports_session_resumption())
         return {};
-    WOLFSSL_SESSION* const session = wolfSSL_get1_session(ssl_);
+    std::shared_ptr<WOLFSSL_SESSION> const session(
+        wolfSSL_get1_session(ssl_), &wolfSSL_SESSION_free);
 #if defined(OPENSSL_EXTRA)
     // Over TLS 1.2, the server may give neither a session ID nor a ticket.
-    bool const has_id = wolfSSL_SESSION_is_resumable(session) == 1;
-#else
-    bool const has_id = true;
+    if (wolfSSL_SESSION_is_resumable(session.get()) != 1)
+        return {};
 #endif
     // A copy, because WolfSSL keeps changing the original. Not the session
     // from wolfSSL_get_session: it is in a cache that other connections'
     // sessions can overwrite.
-    WOLFSSL_SESSION* const copy =
-        has_id ? wolfSSL_SESSION_dup(session) : nullptr;
-    wolfSSL_SESSION_free(session);
-    return std::shared_ptr<WOLFSSL_SESSION>(copy, &wolfSSL_SESSION_free);
+    return std::shared_ptr<WOLFSSL_SESSION>(
+        wolfSSL_SESSION_dup(session.get()), &wolfSSL_SESSION_free);
 }
 
 void
@@ -1273,6 +1280,10 @@ engine::offer_session(void* session)
         wolfSSL_SESSION_dup(static_cast<WOLFSSL_SESSION*>(session));
     std::ignore = wolfSSL_set_session(ssl_, copy);
     wolfSSL_SESSION_free(copy);
+    // Before the handshake, this tells whether WolfSSL offers the session.
+    // The result above does not: some builds report success for an expired
+    // one.
+    refused_ = !session_reused();
 }
 
 bool
@@ -1308,7 +1319,7 @@ engine::perform(engine_op op, void* data, std::size_t len)
             native_->forget_peer_cas();
         if (ret == WOLFSSL_SUCCESS &&
             wolfSSL_GetVersion(ssl_) != WOLFSSL_TLSV1_3)
-            resumable_ = true;
+            resumable_ = !refused_;
         break;
     }
     case engine_op::read:
